@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ghiaccio_core::domain::{
@@ -241,6 +242,12 @@ struct AppContext {
     database: SqliteDatabase,
     app_data_dir: PathBuf,
     database_path: PathBuf,
+}
+
+#[derive(Default)]
+struct DownloadState {
+    media_tools_active: AtomicBool,
+    cancel_media_tools: AtomicBool,
 }
 
 struct DemoPaths {
@@ -866,7 +873,14 @@ fn find_ffmpeg_asset_download_url() -> Result<String, String> {
         .ok_or_else(|| "could not find a Windows ffmpeg zip asset in the latest release".into())
 }
 
-fn download_file(url: &str, destination: &Path) -> Result<(), String> {
+fn ensure_not_cancelled(state: &DownloadState) -> Result<(), String> {
+    if state.cancel_media_tools.load(Ordering::SeqCst) {
+        return Err("download canceled".into());
+    }
+    Ok(())
+}
+
+fn download_file(url: &str, destination: &Path, state: &DownloadState) -> Result<(), String> {
     let client = reqwest::blocking::Client::builder()
         .user_agent(FFMPEG_USER_AGENT)
         .build()
@@ -888,12 +902,21 @@ fn download_file(url: &str, destination: &Path) -> Result<(), String> {
 
     let mut file = fs::File::create(destination)
         .map_err(|error| format!("failed to create {}: {error}", destination.display()))?;
-    io::copy(&mut response, &mut file)
-        .map_err(|error| format!("failed to write {}: {error}", destination.display()))?;
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        ensure_not_cancelled(state)?;
+        let read = io::Read::read(&mut response, &mut buffer)
+            .map_err(|error| format!("failed to read download stream: {error}"))?;
+        if read == 0 {
+            break;
+        }
+        io::Write::write_all(&mut file, &buffer[..read])
+            .map_err(|error| format!("failed to write {}: {error}", destination.display()))?;
+    }
     Ok(())
 }
 
-fn extract_zip_file(zip_path: &Path, destination: &Path) -> Result<(), String> {
+fn extract_zip_file(zip_path: &Path, destination: &Path, state: &DownloadState) -> Result<(), String> {
     if destination.exists() {
         fs::remove_dir_all(destination).map_err(|error| {
             format!(
@@ -915,6 +938,7 @@ fn extract_zip_file(zip_path: &Path, destination: &Path) -> Result<(), String> {
         ZipArchive::new(file).map_err(|error| format!("failed to read zip archive: {error}"))?;
 
     for index in 0..archive.len() {
+        ensure_not_cancelled(state)?;
         let mut entry = archive
             .by_index(index)
             .map_err(|error| format!("failed to read zip entry {index}: {error}"))?;
@@ -938,8 +962,17 @@ fn extract_zip_file(zip_path: &Path, destination: &Path) -> Result<(), String> {
 
         let mut output = fs::File::create(&output_path)
             .map_err(|error| format!("failed to create {}: {error}", output_path.display()))?;
-        io::copy(&mut entry, &mut output)
-            .map_err(|error| format!("failed to extract {}: {error}", output_path.display()))?;
+        let mut buffer = [0_u8; 64 * 1024];
+        loop {
+            ensure_not_cancelled(state)?;
+            let read = io::Read::read(&mut entry, &mut buffer)
+                .map_err(|error| format!("failed to read zip entry {}: {error}", output_path.display()))?;
+            if read == 0 {
+                break;
+            }
+            io::Write::write_all(&mut output, &buffer[..read])
+                .map_err(|error| format!("failed to extract {}: {error}", output_path.display()))?;
+        }
     }
 
     Ok(())
@@ -971,14 +1004,15 @@ fn find_file_recursive(root: &Path, file_name: &str) -> Result<Option<PathBuf>, 
 fn download_media_tools_internal(
     database: &SqliteDatabase,
     app_data_dir: &Path,
+    state: &DownloadState,
 ) -> Result<OperationResult, String> {
     let download_url = find_ffmpeg_asset_download_url()?;
     let tools_root = app_data_dir.join("third-party").join("ffmpeg");
     let archive_path = tools_root.join("downloads").join("ffmpeg-win64.zip");
     let install_dir = tools_root.join("current");
 
-    download_file(&download_url, &archive_path)?;
-    extract_zip_file(&archive_path, &install_dir)?;
+    download_file(&download_url, &archive_path, state)?;
+    extract_zip_file(&archive_path, &install_dir, state)?;
 
     let ffmpeg_path = find_file_recursive(&install_dir, "ffmpeg.exe")?
         .ok_or_else(|| "downloaded archive did not contain ffmpeg.exe".to_string())?;
@@ -1870,17 +1904,40 @@ fn save_media_tools_configuration(
 
 #[tauri::command]
 async fn download_media_tools(app: tauri::AppHandle) -> Result<OperationResult, String> {
+    let state = app.state::<DownloadState>();
+    if state.media_tools_active.swap(true, Ordering::SeqCst) {
+        return Err("media tool download is already running".into());
+    }
+    state.cancel_media_tools.store(false, Ordering::SeqCst);
     let app_data_dir = app
         .path()
         .app_data_dir()
         .map_err(|error| format!("failed to resolve app data dir: {error}"))?;
+    let app_handle = app.clone();
 
-    tauri::async_runtime::spawn_blocking(move || {
+    let result = tauri::async_runtime::spawn_blocking(move || {
         let context = ensure_ready_from_dir(app_data_dir)?;
-        download_media_tools_internal(&context.database, &context.app_data_dir)
+        let state = app_handle.state::<DownloadState>();
+        download_media_tools_internal(&context.database, &context.app_data_dir, &state)
     })
     .await
-    .map_err(|error| format!("download task failed: {error}"))?
+    .map_err(|error| format!("download task failed: {error}"))?;
+    state.media_tools_active.store(false, Ordering::SeqCst);
+    state.cancel_media_tools.store(false, Ordering::SeqCst);
+    result
+}
+
+#[tauri::command]
+fn cancel_media_tools_download(state: tauri::State<'_, DownloadState>) -> Result<OperationResult, String> {
+    if !state.media_tools_active.load(Ordering::SeqCst) {
+        return Ok(OperationResult {
+            message: "No media tool download is running".into(),
+        });
+    }
+    state.cancel_media_tools.store(true, Ordering::SeqCst);
+    Ok(OperationResult {
+        message: "Canceling FFmpeg download".into(),
+    })
 }
 
 #[tauri::command]
@@ -1940,11 +1997,13 @@ pub fn run() {
             add_preset,
             save_media_tools_configuration,
             download_media_tools,
+            cancel_media_tools_download,
             scan_all_watch_folders,
             queue_organization_for_asset,
             run_pending_jobs
         ])
         .setup(|app| {
+            app.manage(DownloadState::default());
             if cfg!(debug_assertions) {
                 app.handle().plugin(
                     tauri_plugin_log::Builder::default()

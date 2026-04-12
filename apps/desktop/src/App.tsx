@@ -38,6 +38,8 @@ function App() {
   const [message, setMessage] = useState('')
   const [isScanning, setIsScanning] = useState(false)
   const [isRunningJobs, setIsRunningJobs] = useState(false)
+  const [isDownloadingMediaTools, setIsDownloadingMediaTools] = useState(false)
+  const [downloadOverlayMessage, setDownloadOverlayMessage] = useState('FFmpeg をダウンロードしています...')
   const [inboxViewMode, setInboxViewMode] = useState<InboxViewMode>('grid')
   const [inboxSortKey, setInboxSortKey] = useState<InboxSortKey>('title')
   const [thumbnailSize, setThumbnailSize] = useState(220)
@@ -144,10 +146,24 @@ function App() {
   }
 
   async function downloadMediaTools() {
+    setIsDownloadingMediaTools(true)
+    setDownloadOverlayMessage('FFmpeg をダウンロードしています...')
     setMessage('FFmpeg をダウンロードしています...')
-    const result = await invokeCommand<OperationResult>('download_media_tools')
+    try {
+      const result = await invokeCommand<OperationResult>('download_media_tools')
+      setMessage(result.message)
+      await refreshAll()
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : String(error))
+    } finally {
+      setIsDownloadingMediaTools(false)
+    }
+  }
+
+  async function cancelMediaToolsDownload() {
+    setDownloadOverlayMessage('キャンセルしています...')
+    const result = await invokeCommand<OperationResult>('cancel_media_tools_download')
     setMessage(result.message)
-    await refreshAll()
   }
 
   async function queuePreset(presetId: string) {
@@ -185,6 +201,23 @@ function App() {
 
   return (
     <main className="app-shell">
+      {isDownloadingMediaTools ? (
+        <div className="blocking-overlay" role="alertdialog" aria-modal="true" aria-labelledby="download-overlay-title">
+          <div className="blocking-overlay__panel">
+            <div className="blocking-overlay__spinner" aria-hidden="true" />
+            <p className="panel-kicker">ダウンロード中</p>
+            <h2 id="download-overlay-title">FFmpeg ツールを取得しています</h2>
+            <p className="panel-copy">{downloadOverlayMessage}</p>
+            <div className="blocking-overlay__actions">
+              <button type="button" className="button secondary" onClick={() => void cancelMediaToolsDownload()}>
+                キャンセル
+              </button>
+              <span className="blocking-overlay__hint">キャンセルしない場合は完了までお待ちください。</span>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
       <aside className="sidebar">
         <div className="sidebar-head">
           <p className="eyebrow">Desktop Organizer</p>
@@ -215,19 +248,19 @@ function App() {
         </div>
 
         <div className="sidebar-actions">
-          <button type="button" className="button secondary" onClick={() => void scanWatchSources()} disabled={isScanning}>
+          <button type="button" className="button secondary" onClick={() => void scanWatchSources()} disabled={isScanning || isDownloadingMediaTools}>
             {isScanning ? 'スキャン中...' : '取り込み元をスキャン'}
           </button>
-          <button type="button" className="button primary" onClick={() => void runJobs()} disabled={isRunningJobs}>
+          <button type="button" className="button primary" onClick={() => void runJobs()} disabled={isRunningJobs || isDownloadingMediaTools}>
             {isRunningJobs ? 'ジョブ実行中...' : 'キュー済みジョブを実行'}
           </button>
-          <button type="button" className="button secondary" onClick={() => void refreshAll()}>
+          <button type="button" className="button secondary" onClick={() => void refreshAll()} disabled={isDownloadingMediaTools}>
             読み直し
           </button>
         </div>
       </aside>
 
-      <div className="dashboard">
+      <div className="dashboard" aria-hidden={isDownloadingMediaTools}>
         {section === 'dashboard' && dashboard ? <DashboardSection dashboard={dashboard} /> : null}
         {section === 'storage' && configuration ? (
           <StorageSection

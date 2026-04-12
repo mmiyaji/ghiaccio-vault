@@ -4,6 +4,54 @@
   min-height: 100svh;
 }
 
+.blocking-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: rgba(18, 31, 47, 0.5);
+}
+
+.blocking-overlay__panel {
+  width: min(520px, 100%);
+  display: grid;
+  gap: 16px;
+  padding: 32px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: #ffffff;
+  box-shadow: 0 24px 80px rgba(15, 23, 42, 0.22);
+}
+
+.blocking-overlay__spinner {
+  width: 40px;
+  height: 40px;
+  border: 3px solid #d6e4f7;
+  border-top-color: var(--accent);
+  border-radius: 999px;
+  animation: overlay-spin 0.9s linear infinite;
+}
+
+.blocking-overlay__actions {
+  display: flex;
+  gap: 16px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.blocking-overlay__hint {
+  color: var(--muted-strong);
+  font-size: 0.9375rem;
+}
+
+@keyframes overlay-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
 .sidebar {
   display: grid;
   grid-template-rows: auto auto 1fr auto;

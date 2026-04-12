@@ -420,6 +420,10 @@ function downloadMediaTools() {
   return { message: 'Downloaded FFmpeg tools to C:/mock/tools/ffmpeg/current' }
 }
 
+function cancelMediaToolsDownload() {
+  return { message: 'Canceling FFmpeg download' }
+}
+
 async function invokeMock<T>(command: string, args?: Record<string, unknown>): Promise<T> {
   switch (command) {
     case 'app_summary':
@@ -448,6 +452,8 @@ async function invokeMock<T>(command: string, args?: Record<string, unknown>): P
       return saveMediaTools((args?.input ?? {}) as never) as T
     case 'download_media_tools':
       return downloadMediaTools() as T
+    case 'cancel_media_tools_download':
+      return cancelMediaToolsDownload() as T
     case 'scan_all_watch_folders':
       return scanAllWatchFolders() as T
     case 'queue_organization_for_asset':
