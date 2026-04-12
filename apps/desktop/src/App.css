@@ -408,17 +408,9 @@
 
 .thumb-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(var(--thumb-min-width, 220px), 1fr));
   gap: 12px;
   margin-top: 18px;
-}
-
-.thumb-grid-small {
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-}
-
-.thumb-grid-large {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 
 .asset-list,
@@ -449,12 +441,34 @@
   gap: 6px;
 }
 
-.toolbar-field select {
+.toolbar-slider {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  column-gap: 10px;
+  align-items: center;
+  min-width: 240px;
+}
+
+.toolbar-slider .toolbar-label {
+  grid-column: 1 / -1;
+}
+
+.toolbar-field select,
+.toolbar-field input[type='range'] {
   min-height: 40px;
+}
+
+.toolbar-field select {
   padding: 8px 10px;
   border: 1px solid var(--border);
   border-radius: 4px;
   background: #ffffff;
+}
+
+.toolbar-value {
+  color: var(--muted-strong);
+  font-size: 0.8125rem;
+  white-space: nowrap;
 }
 
 .toolbar-toggle {
@@ -486,6 +500,8 @@
   background: #ffffff;
   text-align: left;
   cursor: pointer;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .asset-tile.selected {
@@ -494,16 +510,20 @@
 }
 
 .asset-tile.list {
-  grid-template-columns: 160px minmax(0, 1fr);
+  grid-template-columns: minmax(120px, var(--thumb-min-width, 220px)) minmax(0, 1fr);
   align-items: center;
 }
 
 .asset-thumb {
   position: relative;
   aspect-ratio: 16 / 9;
+  width: 100%;
+  min-width: 0;
+  overflow: hidden;
   border: 1px solid var(--border);
   border-radius: 4px;
   background: linear-gradient(180deg, #dde6ef 0%, #c9d7e5 100%);
+  box-sizing: border-box;
 }
 
 .asset-thumb span {
@@ -521,9 +541,25 @@
   min-width: 0;
 }
 
-.asset-meta strong,
 .asset-meta span {
   overflow-wrap: anywhere;
+}
+
+.asset-meta strong {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  line-clamp: 3;
+  overflow-wrap: anywhere;
+}
+
+.asset-meta span {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
 }
 
 .asset-inline-meta {
@@ -617,11 +653,6 @@
 
   .form-grid,
   .thumb-grid {
-    grid-template-columns: 1fr;
-  }
-
-  .thumb-grid-small,
-  .thumb-grid-large {
     grid-template-columns: 1fr;
   }
 

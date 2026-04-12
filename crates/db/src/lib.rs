@@ -12,6 +12,8 @@ use serde::de::DeserializeOwned;
 
 const INITIAL_MIGRATION_VERSION: &str = "0001_initial";
 const INITIAL_MIGRATION_SQL: &str = include_str!("../migrations/0001_initial.sql");
+const APP_SETTINGS_MIGRATION_VERSION: &str = "0002_app_settings";
+const APP_SETTINGS_MIGRATION_SQL: &str = include_str!("../migrations/0002_app_settings.sql");
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DatabaseLocation {
@@ -73,6 +75,9 @@ impl SqliteDatabase {
         self.connection
             .execute_batch(INITIAL_MIGRATION_SQL)
             .context("failed to execute initial sqlite schema")?;
+        self.connection
+            .execute_batch(APP_SETTINGS_MIGRATION_SQL)
+            .context("failed to execute app settings sqlite schema")?;
 
         self.connection
             .execute(
@@ -80,6 +85,12 @@ impl SqliteDatabase {
                 (INITIAL_MIGRATION_VERSION, now_epoch_ms()?),
             )
             .context("failed to record schema migration")?;
+        self.connection
+            .execute(
+                "INSERT OR IGNORE INTO schema_migrations(version, applied_at_epoch_ms) VALUES (?1, ?2)",
+                (APP_SETTINGS_MIGRATION_VERSION, now_epoch_ms()?),
+            )
+            .context("failed to record app settings migration")?;
 
         Ok(())
     }
@@ -221,6 +232,11 @@ pub trait JobRepository {
     fn enqueue_job(&self, job: &OrganizationJob) -> anyhow::Result<()>;
     fn list_pending_jobs(&self) -> anyhow::Result<Vec<OrganizationJob>>;
     fn list_all_jobs(&self) -> anyhow::Result<Vec<OrganizationJob>>;
+}
+
+pub trait SettingsRepository {
+    fn get_setting(&self, key: &str) -> anyhow::Result<Option<String>>;
+    fn upsert_setting(&self, key: &str, value: Option<&str>) -> anyhow::Result<()>;
 }
 
 fn row_to_instance(row: &Row<'_>) -> rusqlite::Result<AssetInstance> {
@@ -690,6 +706,33 @@ impl SqliteDatabase {
     }
 }
 
+impl SettingsRepository for SqliteDatabase {
+    fn get_setting(&self, key: &str) -> anyhow::Result<Option<String>> {
+        self.connection
+            .query_row(
+                "SELECT value FROM app_settings WHERE key = ?1",
+                [key],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .context("failed to load app setting")
+            .map(|value| value.flatten())
+    }
+
+    fn upsert_setting(&self, key: &str, value: Option<&str>) -> anyhow::Result<()> {
+        self.connection
+            .execute(
+                "INSERT INTO app_settings(key, value, updated_at_epoch_ms) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    updated_at_epoch_ms = excluded.updated_at_epoch_ms",
+                params![key, value, now_epoch_ms()?],
+            )
+            .context("failed to save app setting")?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -852,6 +895,11 @@ mod tests {
             vec!["cat".to_string(), "favorite".to_string()]
         );
         assert_eq!(db.list_inbox_assets()?.len(), 1);
+        db.upsert_setting("media.ffmpeg_path", Some(r"C:\Tools\ffmpeg.exe"))?;
+        assert_eq!(
+            db.get_setting("media.ffmpeg_path")?.as_deref(),
+            Some(r"C:\Tools\ffmpeg.exe")
+        );
 
         Ok(())
     }

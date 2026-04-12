@@ -26,7 +26,7 @@ The current direction is:
 - frontend UI: `React + Vite + TypeScript`
 - core logic: `Rust`
 - persistent store: `SQLite` later
-- video probing and thumbnail generation: `ffprobe` / `ffmpeg` later
+- video probing and thumbnail generation: `ffprobe` / `ffmpeg`
 
 The desktop app is the authority for file operations.
 The future LAN UI should not manipulate storage directly.
@@ -237,6 +237,8 @@ Already completed:
 - initial SQLite schema added in `crates/db/migrations/0001_initial.sql`
 - SQLite bootstrap API added via `SqliteDatabase::open`
 - initial `ffprobe` execution, metadata parsing, and scene thumbnail planning added in `crates/media`
+- desktop settings can now persist custom `ffmpeg.exe` / `ffprobe.exe` paths in SQLite
+- scan uses configured media tool paths first and falls back to `PATH` when blank
 - initial storage-aware dashboard screen added in `apps/desktop/src/App.tsx`
 - dashboard visual direction aligned with Digital Agency design guidance and dashboard guidebook patterns
 - desktop dashboard now reads repository-backed storage roots, watch folders, and presets from SQLite
@@ -341,8 +343,9 @@ Recommended implementation order:
 3. Persist generated thumbnails into the `thumbnails` table and render them in inbox tiles.
 4. Add scene thumbnail generation and render real scene strips in the detail pane.
 5. Add edit/delete flows for storage roots, watch folders, and presets.
-6. Improve job execution with retry controls, conflict review, and offline-storage recovery.
-7. Expand asset history into a visible audit log in the UI.
+6. Add a small validation flow for configured `ffmpeg` / `ffprobe` paths so users can verify the tools before scanning.
+7. Improve job execution with retry controls, conflict review, and offline-storage recovery.
+8. Expand asset history into a visible audit log in the UI.
 
 ## Design Principles For Future Sessions
 

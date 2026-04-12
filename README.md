@@ -71,3 +71,15 @@ Current modeling direction:
 - desktop dashboard bootstraps first-run example storage roots, watch folders, and presets from SQLite
 - desktop workbench can now add settings, queue organization jobs, and execute demo move/copy operations
 - browser-mode Playwright coverage exists for the main UI flows via `apps/desktop/src/desktopApi.ts`
+- media probe / thumbnail generation now supports user-configured `ffmpeg.exe` and `ffprobe.exe` paths from the desktop settings screen
+
+## Third-party media tools
+
+Actual video metadata extraction and thumbnail generation use third-party `ffprobe` / `ffmpeg`.
+
+- Download the binaries separately and keep them on disk
+- Open the desktop app and go to the storage/settings screen
+- Set the full paths to `ffmpeg.exe` and `ffprobe.exe`
+- If these paths are left blank, the app falls back to `ffmpeg` / `ffprobe` on `PATH`
+
+This is intended for Windows-native usage where the app can call locally installed media tools without bundling them into the repository.

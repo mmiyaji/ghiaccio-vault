@@ -12,9 +12,9 @@ use ghiaccio_core::domain::{
 };
 use ghiaccio_db::{
     AssetInstanceRepository, AssetRepository, DatabaseLocation, JobRepository, PresetRepository,
-    SqliteDatabase, StorageRepository,
+    SettingsRepository, SqliteDatabase, StorageRepository,
 };
-use ghiaccio_media::{FfmpegInspector, MediaInspector, ProbeRequest, ThumbnailRequest};
+use ghiaccio_media::{FfmpegInspector, FfmpegPaths, MediaInspector, ProbeRequest, ThumbnailRequest};
 use ghiaccio_organizer::{plan_destination_relative_path, plan_organization};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -205,6 +205,20 @@ struct CreatePresetInput {
 struct QueueOrganizationInput {
     asset_id: String,
     preset_id: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+struct MediaToolsConfig {
+    ffmpeg_path: String,
+    ffprobe_path: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveMediaToolsInput {
+    ffmpeg_path: String,
+    ffprobe_path: String,
 }
 
 struct AppContext {
@@ -767,6 +781,27 @@ fn ensure_ready_from_dir(app_data_dir: PathBuf) -> Result<AppContext, String> {
     Ok(context)
 }
 
+fn read_media_tools_config(database: &SqliteDatabase) -> Result<MediaToolsConfig, String> {
+    Ok(MediaToolsConfig {
+        ffmpeg_path: database
+            .get_setting("media.ffmpeg_path")
+            .map_err(|error| format!("failed to load ffmpeg setting: {error}"))?
+            .unwrap_or_default(),
+        ffprobe_path: database
+            .get_setting("media.ffprobe_path")
+            .map_err(|error| format!("failed to load ffprobe setting: {error}"))?
+            .unwrap_or_default(),
+    })
+}
+
+fn media_inspector_from_settings(database: &SqliteDatabase) -> Result<FfmpegInspector, String> {
+    let config = read_media_tools_config(database)?;
+    Ok(FfmpegInspector::new(FfmpegPaths {
+        ffmpeg_path: (!config.ffmpeg_path.trim().is_empty()).then(|| PathBuf::from(config.ffmpeg_path)),
+        ffprobe_path: (!config.ffprobe_path.trim().is_empty()).then(|| PathBuf::from(config.ffprobe_path)),
+    }))
+}
+
 fn is_video_file(path: &Path) -> bool {
     matches!(
         path.extension()
@@ -795,12 +830,12 @@ fn collect_video_files(root: &Path, files: &mut Vec<PathBuf>) -> Result<(), Stri
 }
 
 fn generate_primary_thumbnail(
+    inspector: &FfmpegInspector,
     app_data_dir: &Path,
     asset_id: &VideoAssetId,
     video_path: &Path,
     metadata: &Option<VideoMetadata>,
 ) -> (Option<String>, ThumbnailStatus) {
-    let inspector = FfmpegInspector;
     let thumbnail_dir = app_data_dir.join("thumbnails").join(&asset_id.0);
     let thumbnail_path = thumbnail_dir.join("primary.jpg");
 
@@ -837,6 +872,7 @@ fn generate_primary_thumbnail(
 fn ingest_video_file(
     database: &SqliteDatabase,
     app_data_dir: &Path,
+    inspector: &FfmpegInspector,
     watch_folder: &WatchFolder,
     file_path: &Path,
 ) -> Result<bool, String> {
@@ -868,7 +904,6 @@ fn ingest_video_file(
     })?;
 
     let asset_id = VideoAssetId(make_id("asset", &format!("{file_stem}-{}", now_epoch_ms())));
-    let inspector = FfmpegInspector;
     let probe_result = inspector.probe(&ProbeRequest {
         input_path: file_path.to_path_buf(),
     });
@@ -879,7 +914,7 @@ fn ingest_video_file(
     };
 
     let (primary_thumbnail_id, thumbnail_status) =
-        generate_primary_thumbnail(app_data_dir, &asset_id, file_path, &metadata);
+        generate_primary_thumbnail(inspector, app_data_dir, &asset_id, file_path, &metadata);
 
     let asset = VideoAsset {
         id: asset_id.clone(),
@@ -936,6 +971,7 @@ fn scan_all_watch_folders_internal(
     database: &SqliteDatabase,
     app_data_dir: &Path,
 ) -> Result<OperationResult, String> {
+    let inspector = media_inspector_from_settings(database)?;
     let watch_folders = database
         .list_watch_folders()
         .map_err(|error| format!("failed to load watch folders: {error}"))?;
@@ -953,7 +989,7 @@ fn scan_all_watch_folders_internal(
         collect_video_files(&watch_folder.path, &mut files)?;
         scanned_files += files.len();
         for file_path in files {
-            if ingest_video_file(database, app_data_dir, &watch_folder, &file_path)? {
+            if ingest_video_file(database, app_data_dir, &inspector, &watch_folder, &file_path)? {
                 imported_assets += 1;
             }
         }
@@ -1526,6 +1562,12 @@ fn storage_configuration(app: tauri::AppHandle) -> Result<StorageConfigurationDa
 }
 
 #[tauri::command]
+fn media_tools_configuration(app: tauri::AppHandle) -> Result<MediaToolsConfig, String> {
+    let context = ensure_ready(&app)?;
+    read_media_tools_config(&context.database)
+}
+
+#[tauri::command]
 fn inbox_overview(app: tauri::AppHandle) -> Result<InboxOverviewData, String> {
     let context = ensure_ready(&app)?;
     load_inbox_overview(&context.database)
@@ -1602,6 +1644,41 @@ fn add_preset(app: tauri::AppHandle, input: CreatePresetInput) -> Result<Operati
 }
 
 #[tauri::command]
+fn save_media_tools_configuration(
+    app: tauri::AppHandle,
+    input: SaveMediaToolsInput,
+) -> Result<OperationResult, String> {
+    let context = ensure_ready(&app)?;
+    let ffmpeg_path = input.ffmpeg_path.trim();
+    let ffprobe_path = input.ffprobe_path.trim();
+    context
+        .database
+        .upsert_setting(
+            "media.ffmpeg_path",
+            if ffmpeg_path.is_empty() {
+                None
+            } else {
+                Some(ffmpeg_path)
+            },
+        )
+        .map_err(|error| format!("failed to save ffmpeg path: {error}"))?;
+    context
+        .database
+        .upsert_setting(
+            "media.ffprobe_path",
+            if ffprobe_path.is_empty() {
+                None
+            } else {
+                Some(ffprobe_path)
+            },
+        )
+        .map_err(|error| format!("failed to save ffprobe path: {error}"))?;
+    Ok(OperationResult {
+        message: "Saved media tool configuration".into(),
+    })
+}
+
+#[tauri::command]
 async fn scan_all_watch_folders(app: tauri::AppHandle) -> Result<OperationResult, String> {
     let app_data_dir = app
         .path()
@@ -1651,10 +1728,12 @@ pub fn run() {
             bootstrap_storage_state,
             dashboard_data,
             storage_configuration,
+            media_tools_configuration,
             inbox_overview,
             add_storage_root,
             add_watch_folder,
             add_preset,
+            save_media_tools_configuration,
             scan_all_watch_folders,
             queue_organization_for_asset,
             run_pending_jobs

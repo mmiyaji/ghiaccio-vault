@@ -28,18 +28,49 @@ pub struct SceneThumbnailPlan {
     pub positions_ms: Vec<u64>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FfmpegPaths {
+    pub ffmpeg_path: Option<PathBuf>,
+    pub ffprobe_path: Option<PathBuf>,
+}
+
 pub trait MediaInspector {
     fn backend(&self) -> MediaBackend;
     fn probe(&self, request: &ProbeRequest) -> anyhow::Result<VideoMetadata>;
     fn create_thumbnail(&self, request: &ThumbnailRequest) -> anyhow::Result<ThumbnailArtifact>;
 }
 
-#[derive(Debug, Default)]
-pub struct FfmpegInspector;
+#[derive(Debug, Clone, Default)]
+pub struct FfmpegInspector {
+    paths: FfmpegPaths,
+}
 
 impl FfmpegInspector {
-    pub fn ffprobe_command(input_path: &Path) -> Command {
-        let mut command = Command::new("ffprobe");
+    pub fn new(paths: FfmpegPaths) -> Self {
+        Self {
+            paths: FfmpegPaths {
+                ffmpeg_path: paths.ffmpeg_path.filter(|path| !path.as_os_str().is_empty()),
+                ffprobe_path: paths.ffprobe_path.filter(|path| !path.as_os_str().is_empty()),
+            },
+        }
+    }
+
+    fn ffprobe_bin(&self) -> &Path {
+        self.paths
+            .ffprobe_path
+            .as_deref()
+            .unwrap_or_else(|| Path::new("ffprobe"))
+    }
+
+    fn ffmpeg_bin(&self) -> &Path {
+        self.paths
+            .ffmpeg_path
+            .as_deref()
+            .unwrap_or_else(|| Path::new("ffmpeg"))
+    }
+
+    pub fn ffprobe_command(&self, input_path: &Path) -> Command {
+        let mut command = Command::new(self.ffprobe_bin());
         command.args([
             "-v",
             "quiet",
@@ -52,8 +83,8 @@ impl FfmpegInspector {
         command
     }
 
-    pub fn ffmpeg_thumbnail_command(request: &ThumbnailRequest) -> Command {
-        let mut command = Command::new("ffmpeg");
+    pub fn ffmpeg_thumbnail_command(&self, request: &ThumbnailRequest) -> Command {
+        let mut command = Command::new(self.ffmpeg_bin());
         command.arg("-y");
         if let Some(position_ms) = request.position_ms {
             command.args(["-ss", &format_seconds(position_ms)]);
@@ -152,7 +183,8 @@ impl MediaInspector for FfmpegInspector {
     }
 
     fn probe(&self, request: &ProbeRequest) -> anyhow::Result<VideoMetadata> {
-        let output = Self::ffprobe_command(&request.input_path)
+        let output = self
+            .ffprobe_command(&request.input_path)
             .output()
             .with_context(|| {
                 format!("failed to run ffprobe for {}", request.input_path.display())
@@ -170,7 +202,8 @@ impl MediaInspector for FfmpegInspector {
     }
 
     fn create_thumbnail(&self, request: &ThumbnailRequest) -> anyhow::Result<ThumbnailArtifact> {
-        let output = Self::ffmpeg_thumbnail_command(request)
+        let output = self
+            .ffmpeg_thumbnail_command(request)
             .output()
             .with_context(|| {
                 format!("failed to run ffmpeg for {}", request.input_path.display())

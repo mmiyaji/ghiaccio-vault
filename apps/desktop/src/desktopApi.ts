@@ -65,6 +65,10 @@ type MockState = {
   presets: MockPreset[]
   assets: MockAsset[]
   jobs: MockJob[]
+  mediaTools: {
+    ffmpegPath: string
+    ffprobePath: string
+  }
 }
 
 function createInitialState(): MockState {
@@ -186,7 +190,17 @@ function createInitialState(): MockState {
     },
   ]
 
-  return { storageRoots, watchFolders, presets, assets, jobs: [] }
+  return {
+    storageRoots,
+    watchFolders,
+    presets,
+    assets,
+    jobs: [],
+    mediaTools: {
+      ffmpegPath: '',
+      ffprobePath: '',
+    },
+  }
 }
 
 let mockState = createInitialState()
@@ -247,6 +261,10 @@ function inboxPayload() {
       result: preset.pathTemplate,
     })),
   }
+}
+
+function mediaToolsPayload() {
+  return mockState.mediaTools
 }
 
 function addStorageRoot(input: {
@@ -386,6 +404,14 @@ function scanAllWatchFolders() {
   return { message: 'Scanned 1 files / imported 1 assets' }
 }
 
+function saveMediaTools(input: { ffmpegPath: string; ffprobePath: string }) {
+  mockState.mediaTools = {
+    ffmpegPath: input.ffmpegPath,
+    ffprobePath: input.ffprobePath,
+  }
+  return { message: 'Saved media tool configuration' }
+}
+
 async function invokeMock<T>(command: string, args?: Record<string, unknown>): Promise<T> {
   switch (command) {
     case 'app_summary':
@@ -402,12 +428,16 @@ async function invokeMock<T>(command: string, args?: Record<string, unknown>): P
       return configurationPayload() as T
     case 'inbox_overview':
       return inboxPayload() as T
+    case 'media_tools_configuration':
+      return mediaToolsPayload() as T
     case 'add_storage_root':
       return addStorageRoot((args?.input ?? {}) as never) as T
     case 'add_watch_folder':
       return addWatchFolder((args?.input ?? {}) as never) as T
     case 'add_preset':
       return addPreset((args?.input ?? {}) as never) as T
+    case 'save_media_tools_configuration':
+      return saveMediaTools((args?.input ?? {}) as never) as T
     case 'scan_all_watch_folders':
       return scanAllWatchFolders() as T
     case 'queue_organization_for_asset':
