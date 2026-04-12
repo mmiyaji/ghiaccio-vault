@@ -253,6 +253,7 @@ Already completed:
 - browser-mode mock bridge exists in the frontend so Playwright can verify UI flows without a live Tauri bridge
 - Playwright E2E coverage exists for dashboard load, scanning, settings creation, preset queueing, and job execution
 - storage settings now explain the relationship between `保管場所` → `取り込みフォルダ` → `未整理一覧` directly in the UI
+- desktop frontend is now split into shared `app/types.ts`, `app/labels.ts`, and section components under `apps/desktop/src/app/sections`
 
 Current files of interest:
 
