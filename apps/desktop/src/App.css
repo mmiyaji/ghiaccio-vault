@@ -218,6 +218,45 @@
   margin-top: 18px;
 }
 
+.relationship-diagram,
+.info-grid {
+  margin-top: 18px;
+}
+
+.relationship-diagram {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) auto minmax(0, 1fr);
+  gap: 12px;
+  align-items: center;
+}
+
+.diagram-node,
+.info-card {
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--panel-muted);
+}
+
+.diagram-node strong,
+.info-card strong {
+  display: block;
+  margin-bottom: 6px;
+  color: var(--text-h);
+}
+
+.diagram-arrow {
+  color: var(--muted-strong);
+  font-size: 1.25rem;
+  text-align: center;
+}
+
+.info-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
 .form-grid input,
 .form-grid select {
   min-height: 44px;
@@ -480,7 +519,9 @@
   .grid,
   .workbench,
   .summary-grid,
-  .step-navigation {
+  .step-navigation,
+  .relationship-diagram,
+  .info-grid {
     grid-template-columns: 1fr;
   }
 
@@ -496,5 +537,9 @@
 
   .scene-strip {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .diagram-arrow {
+    transform: rotate(90deg);
   }
 }

@@ -72,7 +72,7 @@ function createInitialState(): MockState {
     {
       id: 'root-nas-inbox',
       name: 'NAS Incoming',
-      role: '未整理ソース',
+      role: 'InboxSource',
       storageType: 'Network',
       availability: 'Online',
       writable: true,
@@ -81,7 +81,7 @@ function createInitialState(): MockState {
     {
       id: 'root-capture-ssd',
       name: 'Capture SSD',
-      role: '未整理ソース',
+      role: 'InboxSource',
       storageType: 'Local',
       availability: 'Online',
       writable: true,
@@ -90,7 +90,7 @@ function createInitialState(): MockState {
     {
       id: 'root-library',
       name: 'Library',
-      role: '整理先ライブラリ',
+      role: 'Library',
       storageType: 'Local',
       availability: 'Online',
       writable: true,
@@ -99,7 +99,7 @@ function createInitialState(): MockState {
     {
       id: 'root-favorites',
       name: 'Favorites Mirror',
-      role: 'お気に入り退避先',
+      role: 'FavoritesBackup',
       storageType: 'External',
       availability: 'Online',
       writable: true,
@@ -113,7 +113,7 @@ function createInitialState(): MockState {
       storageRootId: 'root-nas-inbox',
       storageRootName: 'NAS Incoming',
       area: 'Inbox',
-      scanMode: '定期スキャン',
+      scanMode: 'Scheduled',
       enabled: true,
       path: 'C:/mock/nas/incoming',
     },
@@ -122,7 +122,7 @@ function createInitialState(): MockState {
       storageRootId: 'root-capture-ssd',
       storageRootName: 'Capture SSD',
       area: 'Inbox',
-      scanMode: 'ファイル監視',
+      scanMode: 'Watch',
       enabled: true,
       path: 'C:/mock/capture/drop',
     },
@@ -143,7 +143,7 @@ function createInitialState(): MockState {
     },
     {
       id: 'preset-favorite-copy',
-      name: 'お気に入りを別保管',
+      name: 'お気に入り控え付き整理',
       action: 'Move',
       targetStorageRootId: 'root-library',
       target: 'Library',
@@ -162,10 +162,10 @@ function createInitialState(): MockState {
       sourceName: 'NAS Incoming',
       path: 'C:/mock/nas/incoming/clip-001.mp4',
       duration: '02:32',
-      resolution: '1920×1080',
-      reviewStatus: '未確認',
+      resolution: '1920x1080',
+      reviewStatus: 'New',
       tags: ['family', 'camera'],
-      retentionClass: '通常',
+      retentionClass: 'Normal',
       sceneLabel: '6 scene frames',
       summary: 'holiday inbox sample',
       area: 'Inbox',
@@ -176,10 +176,10 @@ function createInitialState(): MockState {
       sourceName: 'Capture SSD',
       path: 'C:/mock/capture/drop/favorite-cut.mov',
       duration: '01:24',
-      resolution: '3840×2160',
-      reviewStatus: '保留',
+      resolution: '3840x2160',
+      reviewStatus: 'Triaged',
       tags: ['favorite', 'trip'],
-      retentionClass: 'お気に入り',
+      retentionClass: 'Favorite',
       sceneLabel: '6 scene frames',
       summary: 'keep mirror copy',
       area: 'Inbox',
@@ -205,13 +205,13 @@ function dashboardPayload() {
       assets: '初回スキャン待ち',
     })),
     storageTargets: mockState.storageRoots
-      .filter((root) => root.role !== '未整理ソース')
+      .filter((root) => root.role !== 'InboxSource')
       .map((root) => ({
         id: root.id,
         name: root.name,
         note: root.role,
         path: root.path,
-        policy: root.role === 'お気に入り退避先' ? 'コピー' : '移動',
+        policy: root.role === 'FavoritesBackup' ? 'コピー' : '移動',
       })),
     presets: mockState.presets.map((preset) => ({
       id: preset.id,
@@ -258,16 +258,10 @@ function addStorageRoot(input: {
   writable: boolean
 }) {
   const id = `root-${input.name.toLowerCase().replace(/\s+/g, '-')}`
-  const roleMap: Record<string, string> = {
-    InboxSource: '未整理ソース',
-    Library: '整理先ライブラリ',
-    FavoritesBackup: 'お気に入り退避先',
-    Archive: '長期保管',
-  }
   mockState.storageRoots.push({
     id,
     name: input.name,
-    role: roleMap[input.role] ?? input.role,
+    role: input.role,
     storageType: input.storageType,
     availability: input.availability,
     writable: input.writable,
@@ -285,13 +279,12 @@ function addWatchFolder(input: {
   enabled: boolean
 }) {
   const root = mockState.storageRoots.find((item) => item.id === input.storageRootId)
-  const modeMap: Record<string, string> = { Watch: 'ファイル監視', Scheduled: '定期スキャン', Manual: '手動' }
   mockState.watchFolders.push({
     id: `watch-${input.name.toLowerCase().replace(/\s+/g, '-')}`,
     storageRootId: input.storageRootId,
     storageRootName: root?.name ?? 'Unknown',
     area: input.area,
-    scanMode: modeMap[input.scanMode] ?? input.scanMode,
+    scanMode: input.scanMode,
     enabled: input.enabled,
     path: input.path,
   })
@@ -336,6 +329,7 @@ function queueOrganization(input: { assetId: string; presetId: string }) {
     action: preset.action,
     status: 'Queued',
   })
+
   if (preset.favoriteCopyEnabled) {
     mockState.jobs.push({
       id: `job-${mockState.jobs.length + 1}`,
@@ -344,9 +338,10 @@ function queueOrganization(input: { assetId: string; presetId: string }) {
       action: 'Copy',
       status: 'Queued',
     })
-    asset.retentionClass = 'お気に入り'
+    asset.retentionClass = 'Favorite'
   }
-  asset.reviewStatus = '振り分け済み'
+
+  asset.reviewStatus = 'Triaged'
   asset.tags = Array.from(new Set([...asset.tags, ...preset.tags]))
   return { message: `Queued ${preset.favoriteCopyEnabled ? 2 : 1} job(s)` }
 }
@@ -361,10 +356,15 @@ function runPendingJobs() {
     if (!asset) continue
     if (job.action === 'Move') {
       asset.area = 'Organized'
-      asset.reviewStatus = '整理済み'
+      asset.reviewStatus = 'Organized'
     }
   }
-  return { processed: succeeded, succeeded, failed: 0, message: succeeded === 0 ? 'No pending jobs' : `Processed ${succeeded} jobs` }
+  return {
+    processed: succeeded,
+    succeeded,
+    failed: 0,
+    message: succeeded === 0 ? 'No pending jobs' : `Processed ${succeeded} jobs`,
+  }
 }
 
 function scanAllWatchFolders() {
@@ -375,10 +375,10 @@ function scanAllWatchFolders() {
     sourceName: mockState.watchFolders[0]?.storageRootName ?? 'Imported',
     path: 'C:/mock/imported/scan-imported.mp4',
     duration: '00:45',
-    resolution: '1280×720',
-    reviewStatus: '未確認',
+    resolution: '1280x720',
+    reviewStatus: 'New',
     tags: ['scan'],
-    retentionClass: '通常',
+    retentionClass: 'Normal',
     sceneLabel: 'scene planning pending',
     summary: 'imported by mock scan',
     area: 'Inbox',

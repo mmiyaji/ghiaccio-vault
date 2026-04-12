@@ -99,6 +99,8 @@ The current dashboard is intentionally:
 - table-driven for operational data
 - banner-driven for alerts
 - compatible with later replacement by DADS-like components
+- phrased with user-facing labels such as `保管場所`, `取り込みフォルダ`, and `整理ルール` instead of internal storage-model terminology
+- explicit about structure, including a small relationship diagram in the storage settings screen so future sessions should preserve explanatory UI for confusing concepts
 
 Relevant files:
 
@@ -248,6 +250,7 @@ Already completed:
 - desktop shell now supports `scan_all_watch_folders` to import newly discovered video files into inbox
 - browser-mode mock bridge exists in the frontend so Playwright can verify UI flows without a live Tauri bridge
 - Playwright E2E coverage exists for dashboard load, scanning, settings creation, preset queueing, and job execution
+- storage settings now explain the relationship between `保管場所` → `取り込みフォルダ` → `未整理一覧` directly in the UI
 
 Current files of interest:
 

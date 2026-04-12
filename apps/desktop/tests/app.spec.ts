@@ -4,15 +4,15 @@ test('dashboard loads and shows seeded sections', async ({ page }) => {
   await page.goto('/')
 
   await expect(page.getByRole('heading', { name: 'Ghiaccio Vault' })).toBeVisible()
-  await expect(page.getByRole('heading', { name: '論理 inbox と整理キューの現在地' })).toBeVisible()
-  await expect(page.getByText('未整理ソース')).toBeVisible()
+  await expect(page.getByRole('heading', { name: '未整理一覧と整理キューの現在地' })).toBeVisible()
+  await expect(page.getByText('取り込み元').nth(1)).toBeVisible()
   await expect(page.getByText('キュー中ジョブ')).toBeVisible()
 })
 
 test('scan action imports a new inbox asset in browser mock mode', async ({ page }) => {
   await page.goto('/')
 
-  await page.getByRole('button', { name: 'watch source をスキャン' }).click()
+  await page.getByRole('button', { name: '取り込み元をスキャン' }).click()
   await expect(page.getByText('Scanned 1 files / imported 1 assets')).toBeVisible()
 
   await page.getByRole('button', { name: '未整理一覧' }).click()
@@ -22,24 +22,24 @@ test('scan action imports a new inbox asset in browser mock mode', async ({ page
 test('storage and preset forms add rows in browser mock mode', async ({ page }) => {
   await page.goto('/')
 
-  await page.getByRole('button', { name: 'ストレージ設定' }).click()
+  await page.getByRole('button', { name: '保管場所と取り込み設定' }).click()
   await page.getByLabel('storage-root-name').fill('Archive NAS')
   await page.getByLabel('storage-root-path').fill('C:/mock/archive-nas')
   await page.getByLabel('storage-root-type').selectOption('Network')
   await page.getByLabel('storage-root-role').selectOption('Archive')
-  await page.getByRole('button', { name: '保存' }).first().click()
+  await page.getByRole('button', { name: '追加' }).first().click()
 
   await expect(page.getByText('Added storage root Archive NAS')).toBeVisible()
   await expect(page.getByRole('rowheader', { name: 'Archive NAS' })).toBeVisible()
 
-  await page.getByRole('button', { name: '整理プリセット' }).click()
-  await page.getByLabel('preset-name').fill('カテゴリ保管')
+  await page.getByRole('button', { name: '整理ルール' }).click()
+  await page.getByLabel('preset-name').fill('カテゴリ整理')
   await page.getByLabel('preset-path-template').fill('{category}/{yyyy}/{mm}')
   await page.getByLabel('preset-tags').fill('archive, reviewed')
-  await page.getByRole('button', { name: '保存' }).click()
+  await page.getByRole('button', { name: '追加' }).click()
 
-  await expect(page.getByText('Added preset カテゴリ保管')).toBeVisible()
-  await expect(page.getByRole('rowheader', { name: 'カテゴリ保管' })).toBeVisible()
+  await expect(page.getByText('Added preset カテゴリ整理')).toBeVisible()
+  await expect(page.getByRole('rowheader', { name: 'カテゴリ整理' })).toBeVisible()
 })
 
 test('queue and run organization jobs from inbox workbench', async ({ page }) => {
