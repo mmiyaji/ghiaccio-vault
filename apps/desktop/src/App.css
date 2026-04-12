@@ -1,0 +1,98 @@
+.app-shell {
+  padding: 56px;
+  display: grid;
+  gap: 28px;
+}
+
+.hero-panel,
+.panel {
+  border: 1px solid var(--border);
+  background: var(--panel);
+  backdrop-filter: blur(18px);
+  box-shadow: var(--shadow);
+}
+
+.hero-panel {
+  padding: 40px;
+  border-radius: 28px;
+  text-align: left;
+}
+
+.eyebrow,
+.panel-kicker,
+.status-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  color: var(--muted-strong);
+}
+
+.lead {
+  max-width: 60ch;
+  font-size: 18px;
+}
+
+.status-card {
+  margin-top: 28px;
+  display: inline-grid;
+  gap: 10px;
+  padding: 16px 18px;
+  border-radius: 18px;
+  background: var(--status-bg);
+  border: 1px solid var(--status-border);
+}
+
+.grid {
+  display: grid;
+  gap: 20px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.panel {
+  padding: 28px;
+  border-radius: 24px;
+  text-align: left;
+}
+
+.panel.accent {
+  background:
+    radial-gradient(circle at top left, rgba(227, 179, 85, 0.24), transparent 42%),
+    var(--panel);
+}
+
+.panel.wide {
+  grid-column: 1 / -1;
+}
+
+.roadmap {
+  display: grid;
+  gap: 16px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  margin-top: 16px;
+}
+
+.roadmap > div {
+  padding: 18px;
+  border-radius: 18px;
+  background: rgba(255, 255, 255, 0.45);
+  border: 1px solid rgba(38, 39, 46, 0.08);
+}
+
+@media (max-width: 900px) {
+  .app-shell {
+    padding: 20px;
+  }
+
+  .hero-panel,
+  .panel {
+    padding: 22px;
+  }
+
+  .grid,
+  .roadmap {
+    grid-template-columns: 1fr;
+  }
+}

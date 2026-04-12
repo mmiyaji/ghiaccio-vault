@@ -1,0 +1,297 @@
+# Ghiaccio Vault Project Brief
+
+This document is the handoff reference for future LLM sessions.
+
+## Product Summary
+
+Ghiaccio Vault is a Windows-first video organizer.
+
+The product goal is to manage local video files by:
+
+- scanning storage and indexing videos
+- generating thumbnails and extracting metadata
+- separating storage into logical `inbox` and `organized` areas
+- providing a fast desktop triage UI for moving videos from inbox to organized storage
+- later exposing a LAN-friendly read-focused UI backed by the same core model
+- supporting multiple local disks, removable drives, and NAS paths as inbox sources
+- optionally copying favorite files into separate storage
+
+The design intent is closer to an old-school local asset browser than a cloud media manager.
+
+## Architectural Direction
+
+The current direction is:
+
+- desktop shell: `Tauri v2`
+- frontend UI: `React + Vite + TypeScript`
+- core logic: `Rust`
+- persistent store: `SQLite` later
+- video probing and thumbnail generation: `ffprobe` / `ffmpeg` later
+
+The desktop app is the authority for file operations.
+The future LAN UI should not manipulate storage directly.
+It should talk to an app-owned API or read model exposed by the desktop/core side.
+
+Important refinement:
+
+- `Inbox` is a logical area, not a single folder
+- multiple watch folders across local disks, external drives, and NAS paths can contribute to the inbox
+- one logical video asset can have multiple physical file instances on different storage roots
+
+## Why This Stack
+
+The explicit decision was to prefer `Rust` for the core implementation.
+
+Why `Tauri`:
+
+- keeps the desktop shell lightweight compared with Electron
+- lets the frontend use modern web UI patterns, which suits thumbnail grids and fast triage
+- allows a shared mental model between desktop UI and a future LAN/web UI
+- keeps the core logic in Rust, which is the part most worth learning and reusing
+
+Why not split into another repository yet:
+
+- desktop app, shared crates, and future web UI are still tightly coupled
+- a monorepo is simpler for early-stage iteration
+- separate repos would add unnecessary versioning and release coordination overhead
+
+## Product Boundaries
+
+### Desktop App Responsibilities
+
+- scan configured folders
+- detect new and changed videos
+- store index and organization state
+- generate thumbnails
+- read metadata
+- execute move/rename/copy jobs
+- maintain operation history and recovery information
+
+### Future LAN UI Responsibilities
+
+- browse indexed videos
+- filter and search
+- review thumbnails and metadata
+- send organization actions through an app-controlled boundary
+
+### Core Rule
+
+Only the native app performs destructive file operations.
+Storage is modeled explicitly rather than inferred from a single current path.
+
+## Proposed Domain Model
+
+The initial core concepts should look like this:
+
+- `StorageRoot`
+  - local, external, or network storage
+  - role such as inbox source, library, favorites backup, archive
+- `WatchFolder`
+  - physical folder to scan or watch
+  - belongs to a storage root
+  - contributes to logical inbox or organized area
+- `AssetArea`
+  - `Inbox`
+  - `Organized`
+- `VideoAsset`
+  - logical asset id
+  - area
+  - review state
+  - retention class
+  - thumbnail status
+  - metadata status
+  - tags, rating, comment
+- `AssetInstance`
+  - physical file placement for an asset
+  - storage root id
+  - watch folder id
+  - path
+  - primary/backup/favorite copy kind
+  - present/missing/stale status
+- `ThumbnailArtifact`
+  - primary thumbnail
+  - scene thumbnails
+  - timecode and source
+- `OrganizationPreset`
+  - display name
+  - target storage root
+  - target path template
+  - optional naming rule
+  - optional tags
+  - optional favorite-copy target
+- `OrganizationJob`
+  - queued/running/succeeded/failed
+  - source and destination path
+  - source and destination storage roots
+  - action type
+  - error info
+
+## Repository Structure
+
+Current structure:
+
+```text
+ghiaccio-vault/
+  apps/
+    desktop/              React/Vite frontend for the Tauri desktop app
+      src-tauri/          Tauri/Rust desktop shell
+  crates/
+    core/                 Shared domain crate
+    db/                   Repository interfaces and DB boundary
+    media/                Media probing and thumbnail boundary
+    organizer/            Organization planning boundary
+  docs/
+    project-brief.md      This handoff document
+```
+
+Intended near-future structure:
+
+```text
+ghiaccio-vault/
+  apps/
+    desktop/
+    web/                  Optional future LAN UI
+  crates/
+    core/                 Domain types and app-level invariants
+    media/                ffmpeg/ffprobe integration
+    db/                   SQLite access layer
+    organizer/            move rules, presets, job execution
+    api/                  optional internal service layer for desktop/LAN UI
+  docs/
+```
+
+The most important modeling decision is this:
+
+- `VideoAsset` is logical
+- `AssetInstance` is physical
+- `StorageRoot` and `WatchFolder` define where files live and how they enter the inbox
+
+## Current Implementation State
+
+Already completed:
+
+- Rust workspace initialized
+- `rustup`-managed toolchain pinned in `rust-toolchain.toml`
+- root Cargo workspace created
+- root pnpm workspace created
+- Tauri desktop app scaffolded in `apps/desktop`
+- Tauri app connected to workspace crate `ghiaccio-core`
+- simple Rust command `app_summary` wired to frontend
+- placeholder product-oriented UI replaces default Vite sample
+- initial crate boundaries added for `media`, `db`, and `organizer`
+- first practical domain types added for assets, metadata, thumbnails, presets, and jobs
+- domain model revised to support multiple inbox sources, NAS paths, and multi-instance assets
+- initial SQLite schema added in `crates/db/migrations/0001_initial.sql`
+- SQLite bootstrap API added via `SqliteDatabase::open`
+
+Current files of interest:
+
+- [Cargo.toml](/C:/Users/mail/Documents/git/ghiaccio-vault/Cargo.toml)
+- [rust-toolchain.toml](/C:/Users/mail/Documents/git/ghiaccio-vault/rust-toolchain.toml)
+- [package.json](/C:/Users/mail/Documents/git/ghiaccio-vault/package.json)
+- [apps/desktop/package.json](/C:/Users/mail/Documents/git/ghiaccio-vault/apps/desktop/package.json)
+- [apps/desktop/src-tauri/Cargo.toml](/C:/Users/mail/Documents/git/ghiaccio-vault/apps/desktop/src-tauri/Cargo.toml)
+- [apps/desktop/src-tauri/tauri.conf.json](/C:/Users/mail/Documents/git/ghiaccio-vault/apps/desktop/src-tauri/tauri.conf.json)
+- [crates/core/src/domain.rs](/C:/Users/mail/Documents/git/ghiaccio-vault/crates/core/src/domain.rs)
+- [crates/media/src/lib.rs](/C:/Users/mail/Documents/git/ghiaccio-vault/crates/media/src/lib.rs)
+- [crates/db/src/lib.rs](/C:/Users/mail/Documents/git/ghiaccio-vault/crates/db/src/lib.rs)
+- [crates/db/migrations/0001_initial.sql](/C:/Users/mail/Documents/git/ghiaccio-vault/crates/db/migrations/0001_initial.sql)
+- [crates/organizer/src/lib.rs](/C:/Users/mail/Documents/git/ghiaccio-vault/crates/organizer/src/lib.rs)
+
+## Build And Dev Notes
+
+### Rust Toolchain
+
+Use `rustup` as the Rust version manager.
+This plays the role closest to `uv` in the Rust ecosystem for toolchain management.
+
+Pinned version:
+
+- Rust `1.94.1`
+
+Important local environment detail on this machine:
+
+- an older Chocolatey `cargo` exists on `PATH`
+- desktop scripts force `%USERPROFILE%\.cargo\bin` to the front so Tauri uses the `rustup` toolchain
+
+### Node And pnpm
+
+Use `pnpm.cmd` in PowerShell if script execution blocks `.ps1` wrappers.
+
+Useful commands:
+
+```powershell
+pnpm.cmd desktop:web
+pnpm.cmd desktop:dev
+pnpm.cmd desktop:build
+cargo check --workspace
+```
+
+Notes:
+
+- `desktop:web` runs the Vite UI only
+- `desktop:dev` is the intended desktop dev entrypoint
+- `desktop:build` is the intended packaged desktop build entrypoint
+
+## Build Status
+
+Current verified state:
+
+- `cargo check --workspace` succeeded
+- `pnpm.cmd --dir apps/desktop build` succeeded
+- `pnpm.cmd --dir apps/desktop tauri build --debug` succeeded
+- SQLite schema bootstrap in `crates/db` compiles successfully
+
+Verified desktop outputs:
+
+- [target/debug/ghiaccio-desktop.exe](/C:/Users/mail/Documents/git/ghiaccio-vault/target/debug/ghiaccio-desktop.exe)
+- [target/debug/bundle/msi/Ghiaccio Vault_0.1.0_x64_en-US.msi](/C:/Users/mail/Documents/git/ghiaccio-vault/target/debug/bundle/msi/Ghiaccio Vault_0.1.0_x64_en-US.msi)
+- [target/debug/bundle/nsis/Ghiaccio Vault_0.1.0_x64-setup.exe](/C:/Users/mail/Documents/git/ghiaccio-vault/target/debug/bundle/nsis/Ghiaccio Vault_0.1.0_x64-setup.exe)
+
+The previous disk-space blocker has been resolved.
+
+## Immediate Next Steps
+
+Recommended implementation order:
+
+1. Verify `pnpm.cmd desktop:dev` launches the desktop shell in interactive development mode.
+2. Implement real repositories behind `crates/db` for:
+   - `storage_roots`
+   - `watch_folders`
+   - `assets`
+   - `asset_instances`
+   - `thumbnails`
+   - `organization_presets`
+   - `organization_jobs`
+3. Implement ffprobe and ffmpeg execution behind `crates/media`.
+4. Build the first inbox grid and metadata side panel.
+5. Add preset-based move/copy actions from inbox to organized storage.
+6. Add favorite-copy handling and retry behavior for offline storage.
+7. Add background job execution and failure recovery rules.
+
+## Design Principles For Future Sessions
+
+- Keep file operations centralized in Rust/native code.
+- Treat the frontend as orchestration and presentation, not filesystem authority.
+- Keep the monorepo until a concrete operational reason appears to split it.
+- Prefer small crates with clear boundaries over a single giant app crate.
+- Build the inbox workflow first; advanced browsing can come later.
+- Avoid overengineering a server architecture before the desktop workflow exists.
+- Model inbox as a logical aggregation of many watch folders.
+- Do not assume one asset has exactly one physical file path.
+
+## If You Start A New Session
+
+Start by reading:
+
+1. this file
+2. [README.md](/C:/Users/mail/Documents/git/ghiaccio-vault/README.md)
+3. [Cargo.toml](/C:/Users/mail/Documents/git/ghiaccio-vault/Cargo.toml)
+4. [apps/desktop/src-tauri/Cargo.toml](/C:/Users/mail/Documents/git/ghiaccio-vault/apps/desktop/src-tauri/Cargo.toml)
+5. [crates/core/src/domain.rs](/C:/Users/mail/Documents/git/ghiaccio-vault/crates/core/src/domain.rs)
+6. [apps/desktop/src/App.tsx](/C:/Users/mail/Documents/git/ghiaccio-vault/apps/desktop/src/App.tsx)
+
+Then check:
+
+- whether `pnpm.cmd desktop:dev` launches successfully
+- whether the next task is architecture work or feature implementation

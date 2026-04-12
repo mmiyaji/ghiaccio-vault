@@ -1,0 +1,10 @@
+{
+  "name": "ghiaccio-vault",
+  "private": true,
+  "packageManager": "pnpm@10.33.0",
+  "scripts": {
+    "desktop:dev": "pnpm --dir apps/desktop tauri dev",
+    "desktop:build": "pnpm --dir apps/desktop tauri build",
+    "desktop:web": "pnpm --dir apps/desktop dev"
+  }
+}

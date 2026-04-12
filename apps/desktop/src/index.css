@@ -1,0 +1,74 @@
+:root {
+  --text: #373334;
+  --text-h: #181312;
+  --muted-strong: #6b5d56;
+  --bg: #efe6da;
+  --panel: rgba(250, 246, 240, 0.82);
+  --border: rgba(55, 47, 43, 0.14);
+  --status-bg: rgba(117, 160, 126, 0.12);
+  --status-border: rgba(117, 160, 126, 0.25);
+  --shadow:
+    rgba(93, 65, 44, 0.12) 0 24px 60px -28px,
+    rgba(30, 18, 12, 0.12) 0 18px 24px -20px;
+
+  --sans: 'Segoe UI', 'Yu Gothic UI', sans-serif;
+  --heading: Georgia, 'Times New Roman', serif;
+  --mono: ui-monospace, Consolas, monospace;
+
+  font: 18px/145% var(--sans);
+  letter-spacing: 0.18px;
+  color: var(--text);
+  background: var(--bg);
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+
+  @media (max-width: 1024px) {
+    font-size: 16px;
+  }
+}
+
+#root {
+  width: min(1200px, 100%);
+  margin: 0 auto;
+  min-height: 100svh;
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  min-width: 320px;
+  min-height: 100vh;
+  background:
+    radial-gradient(circle at top, rgba(255, 255, 255, 0.72), transparent 35%),
+    linear-gradient(180deg, #f6f0e8 0%, #efe6da 100%);
+}
+
+h1,
+h2,
+h3 {
+  font-family: var(--heading);
+  font-weight: 600;
+  color: var(--text-h);
+}
+
+h1 {
+  font-size: clamp(2.6rem, 6vw, 4.8rem);
+  line-height: 0.98;
+  letter-spacing: -0.04em;
+  margin: 10px 0 18px;
+}
+h2 {
+  font-size: 1.55rem;
+  line-height: 1.1;
+  margin: 10px 0 12px;
+}
+h3 {
+  font-size: 1.1rem;
+  margin: 0 0 8px;
+}
+
+p {
+  margin: 0;
+}
