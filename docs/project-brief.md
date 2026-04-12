@@ -266,6 +266,8 @@ Already completed:
 - desktop settings can auto-download a Windows FFmpeg build from the latest BtbN release into app data and then persist the resolved `ffmpeg.exe` / `ffprobe.exe` paths
 - inbox workbench now supports regenerating metadata and thumbnails for the selected asset, plus a bulk action for inbox assets that are still missing media output
 - inbox tiles now consume `thumbnailPath` from the backend and show actual thumbnail images when available, with an inline progress bar during media regeneration
+- inbox assets now carry a `media_health_status` / `media_health_note`, and the default inbox view excludes problematic media until the user explicitly asks to see it
+- a dedicated sequential `順送りレビュー` mode now exists for `New + Healthy` inbox assets, with one-item review, video preview, thumbnail selection, tag suggestions, preset choice, and queue creation for later job execution
 - initial storage-aware dashboard screen added in `apps/desktop/src/App.tsx`
 - dashboard visual direction aligned with Digital Agency design guidance and dashboard guidebook patterns
 - desktop dashboard now reads repository-backed storage roots, watch folders, and presets from SQLite
@@ -293,6 +295,7 @@ Current files of interest:
 - [apps/desktop/src-tauri/Cargo.toml](/C:/Users/mail/Documents/git/ghiaccio-vault/apps/desktop/src-tauri/Cargo.toml)
 - [apps/desktop/src-tauri/tauri.conf.json](/C:/Users/mail/Documents/git/ghiaccio-vault/apps/desktop/src-tauri/tauri.conf.json)
 - [apps/desktop/src/desktopApi.ts](/C:/Users/mail/Documents/git/ghiaccio-vault/apps/desktop/src/desktopApi.ts)
+- [apps/desktop/src/app/sections/ReviewSection.tsx](/C:/Users/mail/Documents/git/ghiaccio-vault/apps/desktop/src/app/sections/ReviewSection.tsx)
 - [apps/desktop/playwright.config.ts](/C:/Users/mail/Documents/git/ghiaccio-vault/apps/desktop/playwright.config.ts)
 - [apps/desktop/tests/app.spec.ts](/C:/Users/mail/Documents/git/ghiaccio-vault/apps/desktop/tests/app.spec.ts)
 - [crates/core/src/domain.rs](/C:/Users/mail/Documents/git/ghiaccio-vault/crates/core/src/domain.rs)

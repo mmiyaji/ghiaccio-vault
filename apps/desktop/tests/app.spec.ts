@@ -1,5 +1,9 @@
 import { expect, test, type Page } from '@playwright/test'
 
+async function openReview(page: Page) {
+  await page.getByRole('button', { name: '順送りレビュー' }).click({ force: true })
+}
+
 async function openInbox(page: Page) {
   await page.getByRole('button', { name: /未整理一覧|譛ｪ謨ｴ逅・ｸ隕ｧ/ }).click({ force: true })
 }
@@ -15,7 +19,11 @@ test('scan action imports a new inbox asset in browser mock mode', async ({ page
   await page.goto('/')
 
   await page.getByRole('button', { name: /スキャン|繧ｹ繧ｭ繝｣繝ｳ/ }).click()
-  await expect(page.getByText('Scanned 1 files / imported 1 assets')).toBeVisible()
+  await expect(
+    page.getByText('Scanned 1 files / new 1 / changed 0 / unchanged 0 / missing 0 / queued 1 media job(s)'),
+  ).toBeVisible()
+  await page.getByRole('button', { name: /メディア処理を実行|processing/i }).click()
+  await expect(page.getByText('Processed 1 media job(s), failed 0')).toBeVisible()
 })
 
 test('storage and preset forms add rows in browser mock mode', async ({ page }) => {
@@ -78,7 +86,10 @@ test('inbox view controls switch layout and slider size', async ({ page }) => {
   await page.getByLabel('inbox-view-list').click()
   await expect(page.locator('.asset-list')).toBeVisible()
 
-  await page.getByLabel('inbox-sort-key').selectOption('duration')
+  await page.getByLabel('inbox-sort-key').selectOption('fileTimestamp')
+  await page.getByLabel('inbox-sort-direction').selectOption('desc')
+  await page.getByLabel('inbox-review-filter').selectOption('New')
+  await page.getByLabel('inbox-search-query').fill('clip-0')
   await page.getByLabel('inbox-thumbnail-size').fill('320')
   await page.getByLabel('inbox-view-grid').click()
 
@@ -93,6 +104,43 @@ test('inbox loads more assets on demand', async ({ page }) => {
   await expect(page.locator('.asset-tile')).toHaveCount(60)
   await page.getByRole('button', { name: /さらに読み込む|隱ｭ縺ｿ霎ｼ/ }).click()
   await expect(page.locator('.asset-tile')).toHaveCount(120)
+})
+
+test('search filter remains stable after debounce', async ({ page }) => {
+  await page.goto('/')
+
+  await openInbox(page)
+  await page.getByLabel('inbox-search-query').fill('clip-180')
+  await expect(page.locator('.asset-tile')).toHaveCount(1)
+  await page.waitForTimeout(700)
+  await expect(page.locator('.asset-tile')).toHaveCount(1)
+})
+
+test('health filter hides and shows problematic assets', async ({ page }) => {
+  await page.goto('/')
+
+  await openInbox(page)
+  await page.getByLabel('inbox-search-query').fill('clip-007')
+  await expect(page.locator('.asset-tile')).toHaveCount(0)
+  await page.getByLabel('inbox-health-filter').selectOption('all')
+  await expect(page.locator('.asset-tile')).toHaveCount(1)
+  await expect(page.locator('.asset-health-badge')).toContainText('ProbeFailed')
+})
+
+test('review mode queues a triage decision and advances', async ({ page }) => {
+  await page.goto('/')
+
+  await openReview(page)
+  await expect(page.getByRole('heading', { name: '順送りレビュー' })).toBeVisible()
+  await expect(page.locator('.review-video')).toBeVisible()
+  await expect(page.locator('.scene-thumb-card')).toHaveCount(5)
+
+  await page.locator('.scene-thumb-card').nth(1).click()
+  await page.getByLabel('review-custom-tag').fill('needs-cut')
+  await page.getByLabel('review-add-tag').click()
+  await page.getByLabel('review-queue-next').click()
+
+  await expect(page.getByText(/Queued .* from review mode/)).toBeVisible()
 })
 
 test('selected asset can preview, confirm, and add a custom thumbnail', async ({ page }) => {

@@ -10,7 +10,10 @@ import type {
   AssetDetailData,
   DashboardPreset,
   InboxAssetRow,
+  InboxHealthFilter,
+  InboxSortDirection,
   InboxSortKey,
+  InboxSourceOption,
   InboxViewMode,
   SceneThumbnailRow,
 } from '../types'
@@ -27,6 +30,12 @@ type Props = {
   selectedAssetIds: string[]
   inboxViewMode: InboxViewMode
   inboxSortKey: InboxSortKey
+  inboxSortDirection: InboxSortDirection
+  inboxSources: InboxSourceOption[]
+  inboxSourceFilter: string
+  inboxReviewFilter: string
+  inboxHealthFilter: InboxHealthFilter
+  inboxSearchQuery: string
   thumbnailSize: number
   onSelectAsset: (assetId: string) => void
   onToggleAssetSelection: (assetId: string) => void
@@ -34,6 +43,11 @@ type Props = {
   onClearAssetSelection: () => void
   onViewModeChange: (mode: InboxViewMode) => void
   onSortKeyChange: (key: InboxSortKey) => void
+  onSortDirectionChange: (direction: InboxSortDirection) => void
+  onSourceFilterChange: (value: string) => void
+  onReviewFilterChange: (value: string) => void
+  onHealthFilterChange: (value: InboxHealthFilter) => void
+  onSearchQueryChange: (value: string) => void
   onThumbnailSizeChange: (size: number) => void
   onQueuePreset: (presetId: string) => void | Promise<void>
   onRegenerateSelected: () => void | Promise<void>
@@ -89,6 +103,12 @@ export function InboxSection({
   selectedAssetIds,
   inboxViewMode,
   inboxSortKey,
+  inboxSortDirection,
+  inboxSources,
+  inboxSourceFilter,
+  inboxReviewFilter,
+  inboxHealthFilter,
+  inboxSearchQuery,
   thumbnailSize,
   onSelectAsset,
   onToggleAssetSelection,
@@ -96,6 +116,11 @@ export function InboxSection({
   onClearAssetSelection,
   onViewModeChange,
   onSortKeyChange,
+  onSortDirectionChange,
+  onSourceFilterChange,
+  onReviewFilterChange,
+  onHealthFilterChange,
+  onSearchQueryChange,
   onThumbnailSizeChange,
   onQueuePreset,
   onRegenerateSelected,
@@ -157,56 +182,139 @@ export function InboxSection({
           </div>
         </div>
 
-        <div className="view-toolbar" aria-label="inbox-view-controls">
-          <div className="toolbar-group">
-            <span className="toolbar-label">表示</span>
-            <button
-              type="button"
-              aria-label="inbox-view-grid"
-              className={`toolbar-toggle ${inboxViewMode === 'grid' ? 'active' : ''}`}
-              onClick={() => onViewModeChange('grid')}
-            >
-              グリッド
-            </button>
-            <button
-              type="button"
-              aria-label="inbox-view-list"
-              className={`toolbar-toggle ${inboxViewMode === 'list' ? 'active' : ''}`}
-              onClick={() => onViewModeChange('list')}
-            >
-              リスト
-            </button>
+        <div className="view-toolbar view-toolbar--compact" aria-label="inbox-view-controls">
+          <div className="toolbar-row">
+            <label className="toolbar-field toolbar-field--search">
+              <span className="toolbar-label">検索</span>
+              <input
+                type="search"
+                aria-label="inbox-search-query"
+                value={inboxSearchQuery}
+                placeholder="タイトル・タグ・パスで検索"
+                onChange={(event) => onSearchQueryChange(event.target.value)}
+              />
+            </label>
+            <label className="toolbar-field">
+              <span className="toolbar-label">取り込み元</span>
+              <select
+                aria-label="inbox-source-filter"
+                value={inboxSourceFilter}
+                onChange={(event) => onSourceFilterChange(event.target.value)}
+              >
+                <option value="all">すべての入力</option>
+                {inboxSources.map((source) => (
+                  <option key={source.key} value={source.key}>
+                    {source.label} ({source.count})
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="toolbar-field">
+              <span className="toolbar-label">レビュー状態</span>
+              <select
+                aria-label="inbox-review-filter"
+                value={inboxReviewFilter}
+                onChange={(event) => onReviewFilterChange(event.target.value)}
+              >
+                <option value="all">すべて</option>
+                <option value="New">未確認</option>
+                <option value="Triaged">整理候補</option>
+                <option value="Deferred">保留</option>
+                <option value="Organized">整理済み</option>
+              </select>
+            </label>
+            <label className="toolbar-field">
+              <span className="toolbar-label">問題あり</span>
+              <select
+                aria-label="inbox-health-filter"
+                value={inboxHealthFilter}
+                onChange={(event) => onHealthFilterChange(event.target.value as InboxHealthFilter)}
+              >
+                <option value="healthyOnly">除外する</option>
+                <option value="all">すべて表示</option>
+                <option value="problemOnly">問題ありのみ</option>
+              </select>
+            </label>
           </div>
 
-          <label className="toolbar-field">
-            <span className="toolbar-label">並び順</span>
-            <select
-              aria-label="inbox-sort-key"
-              value={inboxSortKey}
-              onChange={(event) => onSortKeyChange(event.target.value as InboxSortKey)}
-            >
-              <option value="title">ファイル名</option>
-              <option value="source">取り込み元</option>
-              <option value="duration">長さ</option>
-              <option value="review">レビュー状態</option>
-            </select>
-          </label>
+          <div className="toolbar-row toolbar-row--secondary">
+            <div className="toolbar-group">
+              <span className="toolbar-label">表示</span>
+              <button
+                type="button"
+                aria-label="inbox-view-grid"
+                className={`toolbar-toggle ${inboxViewMode === 'grid' ? 'active' : ''}`}
+                onClick={() => onViewModeChange('grid')}
+              >
+                グリッド
+              </button>
+              <button
+                type="button"
+                aria-label="inbox-view-list"
+                className={`toolbar-toggle ${inboxViewMode === 'list' ? 'active' : ''}`}
+                onClick={() => onViewModeChange('list')}
+              >
+                リスト
+              </button>
+            </div>
+            <label className="toolbar-field">
+              <span className="toolbar-label">並び替え</span>
+              <select
+                aria-label="inbox-sort-key"
+                value={inboxSortKey}
+                onChange={(event) => onSortKeyChange(event.target.value as InboxSortKey)}
+              >
+                <option value="title">ファイル名</option>
+                <option value="source">取り込み元</option>
+                <option value="duration">長さ</option>
+                <option value="review">レビュー状態</option>
+                <option value="importedAt">登録時刻</option>
+                <option value="fileTimestamp">ファイル更新時刻</option>
+              </select>
+            </label>
+            <label className="toolbar-field">
+              <span className="toolbar-label">順序</span>
+              <select
+                aria-label="inbox-sort-direction"
+                value={inboxSortDirection}
+                onChange={(event) =>
+                  onSortDirectionChange(event.target.value as InboxSortDirection)
+                }
+              >
+                <option value="asc">昇順</option>
+                <option value="desc">降順</option>
+              </select>
+            </label>
+            <label className="toolbar-field toolbar-slider">
+              <span className="toolbar-label">サムネイルサイズ</span>
+              <input
+                type="range"
+                aria-label="inbox-thumbnail-size"
+                min={140}
+                max={320}
+                step={20}
+                value={thumbnailSize}
+                onChange={(event) => onThumbnailSizeChange(Number(event.target.value))}
+              />
+              <span className="toolbar-value">{thumbnailSize}px</span>
+            </label>
+          </div>
+        </div>
 
-          <label className="toolbar-field toolbar-slider">
-            <span className="toolbar-label">サムネイルサイズ</span>
-            <input
-              type="range"
-              aria-label="inbox-thumbnail-size"
-              min={140}
-              max={320}
-              step={20}
-              value={thumbnailSize}
-              onChange={(event) => onThumbnailSizeChange(Number(event.target.value))}
-            />
-            <span className="toolbar-value">{thumbnailSize}px</span>
-          </label>
+        {isRegenerating ? (
+          <div className="inline-progress" role="status" aria-live="polite">
+            <div className="inline-progress__spinner" aria-hidden="true" />
+            <strong>再取得中</strong>
+            <span>{regenerationMessage ?? 'サムネイルとメディア情報を更新しています。'}</span>
+          </div>
+        ) : null}
 
-          <div className="toolbar-group">
+        <div className="results-toolbar">
+          <span className="toolbar-label">
+            {assets.length.toLocaleString()} / {totalAssets.toLocaleString()} 件を表示
+          </span>
+          <span className="toolbar-label">現在選択 {selectedCount.toLocaleString()} 件</span>
+          <div className="results-toolbar__actions">
             <button
               type="button"
               className="button secondary"
@@ -223,9 +331,6 @@ export function InboxSection({
             >
               選択解除
             </button>
-          </div>
-
-          <div className="toolbar-group">
             <button
               type="button"
               className="button secondary"
@@ -244,21 +349,6 @@ export function InboxSection({
               {regenerateButtonLabel}
             </button>
           </div>
-        </div>
-
-        {isRegenerating ? (
-          <div className="inline-progress" role="status" aria-live="polite">
-            <div className="inline-progress__spinner" aria-hidden="true" />
-            <strong>再取得中</strong>
-            <span>{regenerationMessage ?? 'サムネイルと動画情報を更新しています。'}</span>
-          </div>
-        ) : null}
-
-        <div className="results-toolbar">
-          <span className="toolbar-label">
-            {assets.length.toLocaleString()} / {totalAssets.toLocaleString()} 件を表示
-          </span>
-          <span className="toolbar-label">一括選択: {selectedCount.toLocaleString()} 件</span>
           {hasMore ? (
             <button
               type="button"
@@ -311,7 +401,13 @@ export function InboxSection({
                   <div className="asset-meta">
                     <strong>{asset.title}</strong>
                     <span>{asset.sourceName}</span>
+                    <span className="asset-source-detail">{asset.sourceDetail}</span>
                     <span>{reviewStatusLabel(asset.reviewStatus)}</span>
+                    {asset.mediaHealthStatus !== 'Healthy' ? (
+                      <span className="asset-health-badge">{asset.mediaHealthStatus}</span>
+                    ) : null}
+                    <span className="asset-source-detail">登録 {asset.importedAt}</span>
+                    <span className="asset-source-detail">更新 {asset.fileTimestamp}</span>
                     {inboxViewMode === 'list' ? (
                       <span className="asset-inline-meta">
                         {asset.resolution} / {retentionLabel(asset.retentionClass)}
@@ -359,7 +455,9 @@ export function InboxSection({
                       この候補を代表に設定
                     </button>
                     <span className="toolbar-value">
-                      {previewThumbnail.isPrimary ? '現在の代表サムネイルです。' : '拡大確認後に確定します。'}
+                      {previewThumbnail.isPrimary
+                        ? '現在の代表サムネイルです。'
+                        : '拡大確認後に代表へ設定できます。'}
                     </span>
                   </div>
                 </div>
@@ -372,12 +470,24 @@ export function InboxSection({
                 <strong>{selectedAsset.sourceName}</strong>
               </div>
               <div>
+                <span>取り込みフォルダ</span>
+                <strong>{selectedAsset.sourceDetail}</strong>
+              </div>
+              <div>
                 <span>パス</span>
                 <code>{selectedAsset.path}</code>
               </div>
               <div>
                 <span>長さ</span>
                 <strong>{selectedAsset.duration}</strong>
+              </div>
+              <div>
+                <span>登録時刻</span>
+                <strong>{selectedAsset.importedAt}</strong>
+              </div>
+              <div>
+                <span>ファイル更新時刻</span>
+                <strong>{selectedAsset.fileTimestamp}</strong>
               </div>
               <div>
                 <span>解像度</span>
@@ -392,6 +502,16 @@ export function InboxSection({
                 <strong>{reviewStatusLabel(selectedAsset.reviewStatus)}</strong>
               </div>
               <div>
+                <span>メディア状態</span>
+                <strong>{selectedAsset.mediaHealthStatus}</strong>
+              </div>
+              {selectedAsset.mediaHealthNote ? (
+                <div>
+                  <span>確認メモ</span>
+                  <strong>{selectedAsset.mediaHealthNote}</strong>
+                </div>
+              ) : null}
+              <div>
                 <span>シーン確認</span>
                 <strong>{selectedAsset.sceneLabel}</strong>
               </div>
@@ -405,7 +525,7 @@ export function InboxSection({
               <div className="section-heading">
                 <div>
                   <span className="panel-kicker">サムネイル候補</span>
-                  <h3>候補を拡大してから確定</h3>
+                  <h3>候補を拡大してから選ぶ</h3>
                 </div>
                 <button
                   type="button"
@@ -448,7 +568,7 @@ export function InboxSection({
 
               <div className="custom-thumb-tools">
                 <label className="toolbar-field">
-                  <span className="toolbar-label">別時間のサムネイルを追加</span>
+                  <span className="toolbar-label">任意時刻のサムネイルを追加</span>
                   <div className="time-picker-row" aria-label="thumbnail-time-picker">
                     <select
                       aria-label="thumbnail-hours"
@@ -498,7 +618,7 @@ export function InboxSection({
                       onClick={() => void createCustomThumbnail()}
                       disabled={!selectedAsset || isRegenerating}
                     >
-                      {formatSecondsAsTimestamp(pickerToSeconds(customTime))} で追加
+                      {formatSecondsAsTimestamp(pickerToSeconds(customTime))} で生成
                     </button>
                   </div>
                 </label>

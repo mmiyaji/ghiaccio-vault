@@ -1251,6 +1251,7 @@ dependencies = [
 name = "ghiaccio-desktop"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "ghiaccio-core",
  "ghiaccio-db",
  "ghiaccio-media",

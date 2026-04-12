@@ -143,6 +143,15 @@ pub enum RetentionClass {
     Archive,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MediaHealthStatus {
+    Healthy,
+    Unreadable,
+    ProbeFailed,
+    ThumbnailFailed,
+    SuspectedCorrupt,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VideoMetadata {
     pub duration_ms: Option<u64>,
@@ -228,6 +237,8 @@ pub struct VideoAsset {
     pub last_reviewed_at_epoch_ms: Option<u64>,
     pub metadata_status: MetadataStatus,
     pub thumbnail_status: ThumbnailStatus,
+    pub media_health_status: MediaHealthStatus,
+    pub media_health_note: Option<String>,
     pub metadata: Option<VideoMetadata>,
     pub primary_thumbnail_id: Option<String>,
     pub tags: Vec<String>,

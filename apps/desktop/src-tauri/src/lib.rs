@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use chrono::{Local, TimeZone};
 use ghiaccio_core::domain::{
     AssetArea, AssetInstance, AssetInstanceId, AssetInstanceKind, AssetInstanceStatus,
     MediaEnrichmentJob, MediaEnrichmentJobId, MediaEnrichmentJobKind,
@@ -14,6 +15,7 @@ use ghiaccio_core::domain::{
     StorageAvailability, StorageRole, StorageRoot, StorageRootId, StorageType, ThumbnailArtifact,
     ThumbnailKind, ThumbnailSource, ThumbnailStatus, VideoAsset, VideoAssetId, VideoMetadata,
     WatchFolder, WatchFolderId,
+    MediaHealthStatus,
 };
 use ghiaccio_db::{
     AssetInstanceRepository, AssetRepository, DatabaseLocation, JobRepository,
@@ -89,6 +91,30 @@ struct DashboardData {
     presets: Vec<DashboardPreset>,
     scene_frames: Vec<String>,
     job_summary: DashboardJobSummary,
+    scan_summary: DashboardScanSummary,
+    media_summary: DashboardMediaSummary,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DashboardScanSummary {
+    status: String,
+    files_scanned: u64,
+    discovered_assets: u64,
+    changed_assets: u64,
+    unchanged_assets: u64,
+    missing_assets: u64,
+    enqueued_media_jobs: u64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DashboardMediaSummary {
+    queued: usize,
+    running: usize,
+    failed: usize,
+    succeeded: usize,
+    estimated_remaining_seconds: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -144,10 +170,19 @@ struct InboxAssetRow {
     id: String,
     title: String,
     source_name: String,
+    source_detail: String,
+    source_key: String,
     path: String,
     thumbnail_path: Option<String>,
     duration: String,
+    imported_at_epoch_ms: Option<u64>,
+    imported_at: String,
+    file_timestamp_epoch_ms: Option<u64>,
+    file_timestamp: String,
     resolution: String,
+    media_health_status: String,
+    media_health_note: Option<String>,
+    review_status_key: String,
     review_status: String,
     tags: Vec<String>,
     retention_class: String,
@@ -184,10 +219,27 @@ struct InboxOverviewData {
 struct InboxPageData {
     assets: Vec<InboxAssetRow>,
     presets: Vec<DashboardPreset>,
+    available_sources: Vec<InboxSourceOption>,
     total: usize,
     offset: usize,
     limit: usize,
     has_more: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ReviewQueueData {
+    assets: Vec<InboxAssetRow>,
+    presets: Vec<DashboardPreset>,
+    total: usize,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InboxSourceOption {
+    key: String,
+    label: String,
+    count: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -304,6 +356,26 @@ struct InboxPageInput {
     offset: usize,
     limit: usize,
     sort_key: String,
+    sort_direction: Option<String>,
+    source_filter: Option<String>,
+    review_filter: Option<String>,
+    health_filter: Option<String>,
+    search_query: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApplyReviewDecisionInput {
+    asset_id: String,
+    preset_id: String,
+    tags: Vec<String>,
+    primary_thumbnail_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeferReviewAssetInput {
+    asset_id: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -487,6 +559,16 @@ fn retention_label(retention_class: RetentionClass) -> &'static str {
     }
 }
 
+fn media_health_label(media_health_status: MediaHealthStatus) -> &'static str {
+    match media_health_status {
+        MediaHealthStatus::Healthy => "Healthy",
+        MediaHealthStatus::Unreadable => "Unreadable",
+        MediaHealthStatus::ProbeFailed => "ProbeFailed",
+        MediaHealthStatus::ThumbnailFailed => "ThumbnailFailed",
+        MediaHealthStatus::SuspectedCorrupt => "SuspectedCorrupt",
+    }
+}
+
 fn asset_area_label(area: AssetArea) -> &'static str {
     match area {
         AssetArea::Inbox => "Inbox",
@@ -508,6 +590,13 @@ fn format_duration(duration_ms: Option<u64>) -> String {
     let minutes = total_seconds / 60;
     let seconds = total_seconds % 60;
     format!("{minutes:02}:{seconds:02}")
+}
+
+fn format_epoch_ms(epoch_ms: Option<u64>) -> String {
+    epoch_ms
+        .and_then(|value| Local.timestamp_millis_opt(value as i64).single())
+        .map(|value| value.format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_else(|| "未取得".into())
 }
 
 fn duration_to_seconds(value: &str) -> u64 {
@@ -763,6 +852,8 @@ fn seed_demo_state(database: &SqliteDatabase, app_data_dir: &Path) -> Result<(),
                 last_reviewed_at_epoch_ms: None,
                 metadata_status: MetadataStatus::Ready,
                 thumbnail_status: ThumbnailStatus::Ready,
+                media_health_status: MediaHealthStatus::Healthy,
+                media_health_note: None,
                 metadata: Some(VideoMetadata {
                     duration_ms: Some(152_000),
                     width: Some(1920),
@@ -805,6 +896,8 @@ fn seed_demo_state(database: &SqliteDatabase, app_data_dir: &Path) -> Result<(),
                 last_reviewed_at_epoch_ms: Some(1_744_295_900_000),
                 metadata_status: MetadataStatus::Ready,
                 thumbnail_status: ThumbnailStatus::Ready,
+                media_health_status: MediaHealthStatus::Healthy,
+                media_health_note: None,
                 metadata: Some(VideoMetadata {
                     duration_ms: Some(84_000),
                     width: Some(3840),
@@ -847,6 +940,8 @@ fn seed_demo_state(database: &SqliteDatabase, app_data_dir: &Path) -> Result<(),
                 last_reviewed_at_epoch_ms: Some(1_744_301_000_000),
                 metadata_status: MetadataStatus::Ready,
                 thumbnail_status: ThumbnailStatus::Queued,
+                media_health_status: MediaHealthStatus::Healthy,
+                media_health_note: None,
                 metadata: Some(VideoMetadata {
                     duration_ms: Some(241_000),
                     width: Some(1280),
@@ -1432,6 +1527,16 @@ fn inventory_video_file(
         let is_changed = previous_signature.as_deref() != Some(signature.as_str())
             || previous_modified_at != modified_at_epoch_ms;
 
+        let asset = find_asset(database, &existing_instance.asset_id.0)?;
+        let thumbnail_count = database
+            .list_thumbnails_for_asset(&asset.id)
+            .map(|thumbnails| thumbnails.len())
+            .unwrap_or(0);
+        let needs_media = asset.metadata_status != MetadataStatus::Ready
+            || asset.thumbnail_status != ThumbnailStatus::Ready
+            || asset.primary_thumbnail_id.is_none()
+            || thumbnail_count < 5;
+
         if is_changed {
             let mut asset = find_asset(database, &existing_instance.asset_id.0)?;
             asset.metadata_status = MetadataStatus::Queued;
@@ -1457,6 +1562,25 @@ fn inventory_video_file(
             return Ok("changed");
         }
 
+        if needs_media {
+            queue_media_enrichment_job(database, &asset.id, scan_session_id, 80)?;
+            database
+                .record_history_event(
+                    &asset.id,
+                    "asset_media_incomplete_detected",
+                    Some(
+                        &json!({
+                            "watchFolderId": watch_folder.id.0,
+                            "path": file_path.display().to_string(),
+                            "thumbnailCount": thumbnail_count
+                        })
+                        .to_string(),
+                    ),
+                )
+                .map_err(|error| format!("failed to record incomplete scan history: {error}"))?;
+            return Ok("incomplete");
+        }
+
         return Ok("unchanged");
     }
 
@@ -1471,6 +1595,8 @@ fn inventory_video_file(
         last_reviewed_at_epoch_ms: None,
         metadata_status: MetadataStatus::Queued,
         thumbnail_status: ThumbnailStatus::Queued,
+        media_health_status: MediaHealthStatus::Healthy,
+        media_health_note: None,
         metadata: None,
         primary_thumbnail_id: None,
         tags: vec![],
@@ -1581,6 +1707,10 @@ fn scan_all_watch_folders_internal(
                     session.changed_assets += 1;
                     session.enqueued_media_jobs += 1;
                 }
+                "incomplete" => {
+                    session.unchanged_assets += 1;
+                    session.enqueued_media_jobs += 1;
+                }
                 _ => {
                     session.unchanged_assets += 1;
                 }
@@ -1655,9 +1785,19 @@ fn regenerate_asset_media_internal(
     let probe_result = inspector.probe(&ProbeRequest {
         input_path: primary_instance.path.clone(),
     });
-    let (metadata_status, metadata) = match probe_result {
-        Ok(metadata) => (MetadataStatus::Ready, Some(metadata)),
-        Err(_) => (MetadataStatus::Failed, None),
+    let (metadata_status, metadata, media_health_status, media_health_note) = match probe_result {
+        Ok(metadata) => (
+            MetadataStatus::Ready,
+            Some(metadata),
+            MediaHealthStatus::Healthy,
+            None,
+        ),
+        Err(error) => (
+            MetadataStatus::Failed,
+            None,
+            MediaHealthStatus::ProbeFailed,
+            Some(error.to_string()),
+        ),
     };
     let preferred_primary_position_ms = database
         .list_thumbnails_for_asset(&asset.id)
@@ -1679,6 +1819,26 @@ fn regenerate_asset_media_internal(
 
     asset.metadata_status = metadata_status;
     asset.thumbnail_status = thumbnail_status;
+    asset.media_health_status = if asset.metadata_status == MetadataStatus::Ready
+        && asset.thumbnail_status == ThumbnailStatus::Ready
+    {
+        MediaHealthStatus::Healthy
+    } else if asset.metadata_status != MetadataStatus::Ready {
+        media_health_status
+    } else if asset.thumbnail_status != ThumbnailStatus::Ready {
+        MediaHealthStatus::ThumbnailFailed
+    } else {
+        MediaHealthStatus::SuspectedCorrupt
+    };
+    asset.media_health_note = if asset.media_health_status == MediaHealthStatus::Healthy {
+        None
+    } else if asset.metadata_status != MetadataStatus::Ready {
+        media_health_note
+    } else if asset.thumbnail_status != ThumbnailStatus::Ready {
+        Some("failed to generate primary thumbnail".into())
+    } else {
+        Some("media requires review".into())
+    };
     asset.metadata = metadata;
     asset.primary_thumbnail_id = primary_thumbnail_id;
     asset.last_reviewed_at_epoch_ms = Some(now_epoch_ms());
@@ -1716,38 +1876,7 @@ fn regenerate_missing_media_internal(
         .map_err(|error| format!("failed to load media enrichment queue: {error}"))?;
 
     if !queued_jobs.is_empty() {
-        let mut processed = 0usize;
-        for mut job in queued_jobs {
-            job.status = MediaEnrichmentJobStatus::Running;
-            job.started_at_epoch_ms = Some(now_epoch_ms());
-            database
-                .upsert_media_enrichment_job(&job)
-                .map_err(|error| format!("failed to mark media job running: {error}"))?;
-
-            match regenerate_asset_media_internal(database, app_data_dir, &job.asset_id.0) {
-                Ok(_) => {
-                    job.status = MediaEnrichmentJobStatus::Succeeded;
-                    job.completed_at_epoch_ms = Some(now_epoch_ms());
-                    job.error_message = None;
-                    database
-                        .upsert_media_enrichment_job(&job)
-                        .map_err(|error| format!("failed to mark media job succeeded: {error}"))?;
-                    processed += 1;
-                }
-                Err(error_message) => {
-                    job.status = MediaEnrichmentJobStatus::Failed;
-                    job.completed_at_epoch_ms = Some(now_epoch_ms());
-                    job.error_message = Some(error_message);
-                    database
-                        .upsert_media_enrichment_job(&job)
-                        .map_err(|error| format!("failed to mark media job failed: {error}"))?;
-                }
-            }
-        }
-
-        return Ok(OperationResult {
-            message: format!("Processed {processed} queued media job(s)"),
-        });
+        return process_media_enrichment_queue_internal(database, app_data_dir);
     }
 
     let assets = database
@@ -1774,6 +1903,57 @@ fn regenerate_missing_media_internal(
         } else {
             format!("Regenerated media info for {processed} asset(s)")
         },
+    })
+}
+
+fn process_media_enrichment_queue_internal(
+    database: &SqliteDatabase,
+    app_data_dir: &Path,
+) -> Result<OperationResult, String> {
+    let queued_jobs = database
+        .list_pending_media_enrichment_jobs()
+        .map_err(|error| format!("failed to load media enrichment queue: {error}"))?;
+
+    if queued_jobs.is_empty() {
+        return Ok(OperationResult {
+            message: "No queued media jobs".into(),
+        });
+    }
+
+    let mut processed = 0usize;
+    let mut failed = 0usize;
+
+    for mut job in queued_jobs {
+        job.status = MediaEnrichmentJobStatus::Running;
+        job.started_at_epoch_ms = Some(now_epoch_ms());
+        database
+            .upsert_media_enrichment_job(&job)
+            .map_err(|error| format!("failed to mark media job running: {error}"))?;
+
+        match regenerate_asset_media_internal(database, app_data_dir, &job.asset_id.0) {
+            Ok(_) => {
+                job.status = MediaEnrichmentJobStatus::Succeeded;
+                job.completed_at_epoch_ms = Some(now_epoch_ms());
+                job.error_message = None;
+                database
+                    .upsert_media_enrichment_job(&job)
+                    .map_err(|error| format!("failed to mark media job succeeded: {error}"))?;
+                processed += 1;
+            }
+            Err(error_message) => {
+                job.status = MediaEnrichmentJobStatus::Failed;
+                job.completed_at_epoch_ms = Some(now_epoch_ms());
+                job.error_message = Some(error_message);
+                database
+                    .upsert_media_enrichment_job(&job)
+                    .map_err(|error| format!("failed to mark media job failed: {error}"))?;
+                failed += 1;
+            }
+        }
+    }
+
+    Ok(OperationResult {
+        message: format!("Processed {processed} media job(s), failed {failed}"),
     })
 }
 
@@ -1941,6 +2121,24 @@ fn storage_root_name<'a>(storage_roots: &'a [StorageRoot], id: &StorageRootId) -
         .unwrap_or("Unknown")
 }
 
+fn watch_folder_display_name(watch_folder: &WatchFolder) -> String {
+    watch_folder
+        .path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| watch_folder.path.display().to_string())
+}
+
+fn is_resolvable_thumbnail_reference(value: &str) -> bool {
+    value.starts_with("data:")
+        || value.starts_with("http://")
+        || value.starts_with("https://")
+        || value.starts_with('/')
+        || value.contains(":\\")
+}
+
 fn collect_job_summary(database: &SqliteDatabase) -> Result<DashboardJobSummary, String> {
     let jobs = database
         .list_all_jobs()
@@ -1964,6 +2162,83 @@ fn collect_job_summary(database: &SqliteDatabase) -> Result<DashboardJobSummary,
     }
 
     Ok(summary)
+}
+
+fn collect_scan_summary(database: &SqliteDatabase) -> Result<DashboardScanSummary, String> {
+    let session = database
+        .latest_scan_session()
+        .map_err(|error| format!("failed to load latest scan session: {error}"))?;
+
+    Ok(match session {
+        Some(session) => DashboardScanSummary {
+            status: format!("{:?}", session.status),
+            files_scanned: session.files_scanned,
+            discovered_assets: session.discovered_assets,
+            changed_assets: session.changed_assets,
+            unchanged_assets: session.unchanged_assets,
+            missing_assets: session.missing_assets,
+            enqueued_media_jobs: session.enqueued_media_jobs,
+        },
+        None => DashboardScanSummary {
+            status: "Idle".into(),
+            files_scanned: 0,
+            discovered_assets: 0,
+            changed_assets: 0,
+            unchanged_assets: 0,
+            missing_assets: 0,
+            enqueued_media_jobs: 0,
+        },
+    })
+}
+
+fn collect_media_summary(database: &SqliteDatabase) -> Result<DashboardMediaSummary, String> {
+    let jobs = database
+        .list_all_media_enrichment_jobs()
+        .map_err(|error| format!("failed to load media enrichment jobs: {error}"))?;
+
+    let mut queued = 0usize;
+    let mut running = 0usize;
+    let mut failed = 0usize;
+    let mut succeeded = 0usize;
+    let mut completed_durations = Vec::new();
+
+    for job in jobs {
+        match job.status {
+            MediaEnrichmentJobStatus::Queued => queued += 1,
+            MediaEnrichmentJobStatus::Running => running += 1,
+            MediaEnrichmentJobStatus::Failed => failed += 1,
+            MediaEnrichmentJobStatus::Succeeded => {
+                succeeded += 1;
+                if let (Some(started), Some(completed)) =
+                    (job.started_at_epoch_ms, job.completed_at_epoch_ms)
+                {
+                    if completed > started {
+                        completed_durations.push(completed - started);
+                    }
+                }
+            }
+            MediaEnrichmentJobStatus::Cancelled => {}
+        }
+    }
+
+    let average_ms = if completed_durations.is_empty() {
+        12_000u64
+    } else {
+        completed_durations.iter().sum::<u64>() / completed_durations.len() as u64
+    };
+    let estimated_remaining_seconds = if queued + running == 0 {
+        Some(0)
+    } else {
+        Some(((queued + running) as u64 * average_ms) / 1000)
+    };
+
+    Ok(DashboardMediaSummary {
+        queued,
+        running,
+        failed,
+        succeeded,
+        estimated_remaining_seconds,
+    })
 }
 
 fn load_dashboard_data(database: &SqliteDatabase) -> Result<DashboardData, String> {
@@ -2037,6 +2312,8 @@ fn load_dashboard_data(database: &SqliteDatabase) -> Result<DashboardData, Strin
             "02:24".into(),
         ],
         job_summary: collect_job_summary(database)?,
+        scan_summary: collect_scan_summary(database)?,
+        media_summary: collect_media_summary(database)?,
     })
 }
 
@@ -2106,6 +2383,7 @@ fn load_storage_configuration(
 fn build_inbox_row(
     database: &SqliteDatabase,
     storage_roots: &[StorageRoot],
+    watch_folders: &[WatchFolder],
     asset: VideoAsset,
 ) -> Result<InboxAssetRow, String> {
     let instances = database
@@ -2116,24 +2394,56 @@ fn build_inbox_row(
         .find(|instance| instance.kind == AssetInstanceKind::Primary)
         .or_else(|| instances.first());
 
-    let (source_name, path, title) = if let Some(instance) = instance {
+    let (source_name, source_detail, source_key, path, title, file_timestamp_epoch_ms) = if let Some(instance) = instance {
+        let watch_folder = instance
+            .watch_folder_id
+            .as_ref()
+            .and_then(|watch_folder_id| watch_folders.iter().find(|folder| folder.id == *watch_folder_id));
+        let detail = watch_folder
+            .map(watch_folder_display_name)
+            .unwrap_or_else(|| instance.path.parent().map(|value| value.display().to_string()).unwrap_or_default());
+        let key = watch_folder
+            .map(|folder| folder.id.0.clone())
+            .unwrap_or_else(|| instance.storage_root_id.0.clone());
         (
             storage_root_name(storage_roots, &instance.storage_root_id).to_string(),
+            detail,
+            key,
             instance.path.display().to_string(),
             instance_title(&instance.path, &asset.id.0),
+            instance.modified_at_epoch_ms.or(Some(instance.created_at_epoch_ms)),
         )
     } else {
-        ("Unknown".into(), String::new(), asset.id.0.clone())
+        (
+            "Unknown".into(),
+            String::new(),
+            "unknown".into(),
+            String::new(),
+            asset.id.0.clone(),
+            None,
+        )
     };
 
     Ok(InboxAssetRow {
         id: asset.id.0,
         title,
         source_name,
+        source_detail,
+        source_key,
         path,
-        thumbnail_path: asset.primary_thumbnail_id.clone(),
+        thumbnail_path: asset
+            .primary_thumbnail_id
+            .clone()
+            .filter(|value| is_resolvable_thumbnail_reference(value)),
         duration: format_duration(asset.metadata.as_ref().and_then(|meta| meta.duration_ms)),
+        imported_at_epoch_ms: Some(asset.imported_at_epoch_ms),
+        imported_at: format_epoch_ms(Some(asset.imported_at_epoch_ms)),
+        file_timestamp_epoch_ms,
+        file_timestamp: format_epoch_ms(file_timestamp_epoch_ms),
         resolution: format_resolution(&asset.metadata),
+        media_health_status: media_health_label(asset.media_health_status).into(),
+        media_health_note: asset.media_health_note.clone(),
+        review_status_key: format!("{:?}", asset.review_status),
         review_status: review_status_label(asset.review_status).into(),
         tags: asset.tags.clone(),
         retention_class: retention_label(asset.retention_class).into(),
@@ -2146,21 +2456,51 @@ fn build_inbox_row(
     })
 }
 
-fn sort_inbox_rows(assets: &mut [InboxAssetRow], sort_key: &str) {
+fn sort_inbox_rows(assets: &mut [InboxAssetRow], sort_key: &str, sort_direction: &str) {
     assets.sort_by(|left, right| match sort_key {
         "source" => left
             .source_name
             .cmp(&right.source_name)
+            .then_with(|| left.source_detail.cmp(&right.source_detail))
             .then_with(|| left.title.cmp(&right.title)),
-        "duration" => duration_to_seconds(&right.duration)
-            .cmp(&duration_to_seconds(&left.duration))
+        "duration" => duration_to_seconds(&left.duration)
+            .cmp(&duration_to_seconds(&right.duration))
             .then_with(|| left.title.cmp(&right.title)),
         "review" => left
             .review_status
             .cmp(&right.review_status)
             .then_with(|| left.title.cmp(&right.title)),
+        "importedAt" => left
+            .imported_at_epoch_ms
+            .cmp(&right.imported_at_epoch_ms)
+            .then_with(|| left.title.cmp(&right.title)),
+        "fileTimestamp" => left
+            .file_timestamp_epoch_ms
+            .cmp(&right.file_timestamp_epoch_ms)
+            .then_with(|| left.title.cmp(&right.title)),
         _ => left.title.cmp(&right.title),
     });
+    if sort_direction == "desc" {
+        assets.reverse();
+    }
+}
+
+fn collect_inbox_sources(rows: &[InboxAssetRow]) -> Vec<InboxSourceOption> {
+    let mut counts = std::collections::BTreeMap::<String, (String, usize)>::new();
+    for row in rows {
+        let label = if row.source_detail.is_empty() {
+            row.source_name.clone()
+        } else {
+            format!("{} / {}", row.source_name, row.source_detail)
+        };
+        let entry = counts.entry(row.source_key.clone()).or_insert((label, 0));
+        entry.1 += 1;
+    }
+
+    counts
+        .into_iter()
+        .map(|(key, (label, count))| InboxSourceOption { key, label, count })
+        .collect()
 }
 
 fn inbox_presets(database: &SqliteDatabase) -> Result<Vec<DashboardPreset>, String> {
@@ -2180,11 +2520,46 @@ fn inbox_presets(database: &SqliteDatabase) -> Result<Vec<DashboardPreset>, Stri
 }
 
 fn load_inbox_overview(database: &SqliteDatabase) -> Result<InboxOverviewData, String> {
-    let page = load_inbox_page(database, 0, usize::MAX / 4, "title")?;
+    let page = load_inbox_page(
+        database,
+        0,
+        usize::MAX / 4,
+        "title",
+        "asc",
+        None,
+        None,
+        Some("all"),
+        None,
+    )?;
 
     Ok(InboxOverviewData {
         assets: page.assets,
         presets: page.presets,
+    })
+}
+
+fn load_review_queue(database: &SqliteDatabase) -> Result<ReviewQueueData, String> {
+    let storage_roots = database
+        .list_storage_roots()
+        .map_err(|error| format!("failed to load storage roots: {error}"))?;
+    let watch_folders = database
+        .list_watch_folders()
+        .map_err(|error| format!("failed to load watch folders: {error}"))?;
+    let assets = database
+        .list_inbox_assets()
+        .map_err(|error| format!("failed to load inbox assets: {error}"))?;
+    let mut rows = assets
+        .into_iter()
+        .map(|asset| build_inbox_row(database, &storage_roots, &watch_folders, asset))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    rows.retain(|row| row.review_status_key == "New" && row.media_health_status == "Healthy");
+    sort_inbox_rows(&mut rows, "fileTimestamp", "desc");
+
+    Ok(ReviewQueueData {
+        total: rows.len(),
+        assets: rows,
+        presets: inbox_presets(database)?,
     })
 }
 
@@ -2193,18 +2568,54 @@ fn load_inbox_page(
     offset: usize,
     limit: usize,
     sort_key: &str,
+    sort_direction: &str,
+    source_filter: Option<&str>,
+    review_filter: Option<&str>,
+    health_filter: Option<&str>,
+    search_query: Option<&str>,
 ) -> Result<InboxPageData, String> {
     let storage_roots = database
         .list_storage_roots()
         .map_err(|error| format!("failed to load storage roots: {error}"))?;
+    let watch_folders = database
+        .list_watch_folders()
+        .map_err(|error| format!("failed to load watch folders: {error}"))?;
     let assets = database
         .list_inbox_assets()
         .map_err(|error| format!("failed to load inbox assets: {error}"))?;
     let mut rows = assets
         .into_iter()
-        .map(|asset| build_inbox_row(database, &storage_roots, asset))
+        .map(|asset| build_inbox_row(database, &storage_roots, &watch_folders, asset))
         .collect::<Result<Vec<_>, _>>()?;
-    sort_inbox_rows(&mut rows, sort_key);
+    let available_sources = collect_inbox_sources(&rows);
+    if let Some(source_filter) = source_filter.filter(|value| !value.is_empty() && *value != "all") {
+        rows.retain(|row| row.source_key == source_filter);
+    }
+    if let Some(review_filter) = review_filter.filter(|value| !value.is_empty() && *value != "all") {
+        rows.retain(|row| row.review_status_key == review_filter);
+    }
+    match health_filter.unwrap_or("healthyOnly") {
+        "healthyOnly" => rows.retain(|row| row.media_health_status == "Healthy"),
+        "problemOnly" => rows.retain(|row| row.media_health_status != "Healthy"),
+        _ => {}
+    }
+    if let Some(search_query) = search_query.map(str::trim).filter(|value| !value.is_empty()) {
+        let query = search_query.to_lowercase();
+        rows.retain(|row| {
+            row.title.to_lowercase().contains(&query)
+                || row.path.to_lowercase().contains(&query)
+                || row.source_name.to_lowercase().contains(&query)
+                || row.source_detail.to_lowercase().contains(&query)
+                || row.media_health_status.to_lowercase().contains(&query)
+                || row
+                    .media_health_note
+                    .as_ref()
+                    .map(|value| value.to_lowercase().contains(&query))
+                    .unwrap_or(false)
+                || row.tags.iter().any(|tag| tag.to_lowercase().contains(&query))
+        });
+    }
+    sort_inbox_rows(&mut rows, sort_key, sort_direction);
     let total = rows.len();
     let page_assets = rows
         .into_iter()
@@ -2215,6 +2626,7 @@ fn load_inbox_page(
     Ok(InboxPageData {
         assets: page_assets,
         presets: inbox_presets(database)?,
+        available_sources,
         total,
         offset,
         limit,
@@ -2432,6 +2844,69 @@ fn queue_jobs_for_asset(
     Ok(enqueued)
 }
 
+fn apply_review_decision_internal(
+    database: &SqliteDatabase,
+    input: ApplyReviewDecisionInput,
+) -> Result<OperationResult, String> {
+    if let Some(primary_thumbnail_id) = input.primary_thumbnail_id.as_deref() {
+        select_primary_thumbnail_internal(database, &input.asset_id, primary_thumbnail_id)?;
+    }
+
+    let mut asset = find_asset(database, &input.asset_id)?;
+    for tag in input.tags {
+        let tag = tag.trim();
+        if tag.is_empty() {
+            continue;
+        }
+
+        if !asset.tags.iter().any(|existing| existing == tag) {
+            asset.tags.push(tag.to_string());
+        }
+    }
+    database
+        .upsert_asset(&asset)
+        .map_err(|error| format!("failed to update asset tags before queueing: {error}"))?;
+
+    let queued = queue_jobs_for_asset(database, &input.asset_id, &input.preset_id)?;
+    database
+        .record_history_event(
+            &asset.id,
+            "review_decision_applied",
+            Some(
+                &json!({
+                    "presetId": input.preset_id,
+                    "tagCount": asset.tags.len(),
+                    "primaryThumbnailId": input.primary_thumbnail_id,
+                })
+                .to_string(),
+            ),
+        )
+        .map_err(|error| format!("failed to record review history: {error}"))?;
+
+    Ok(OperationResult {
+        message: format!("Queued {queued} job(s) from review mode"),
+    })
+}
+
+fn defer_review_asset_internal(database: &SqliteDatabase, asset_id: &str) -> Result<OperationResult, String> {
+    let mut asset = find_asset(database, asset_id)?;
+    asset.review_status = ReviewStatus::Deferred;
+    database
+        .upsert_asset(&asset)
+        .map_err(|error| format!("failed to defer asset review: {error}"))?;
+    database
+        .record_history_event(
+            &asset.id,
+            "review_deferred",
+            Some(&json!({ "assetId": asset_id }).to_string()),
+        )
+        .map_err(|error| format!("failed to record deferred review history: {error}"))?;
+
+    Ok(OperationResult {
+        message: "Deferred review item".into(),
+    })
+}
+
 fn run_pending_jobs_internal(database: &SqliteDatabase) -> Result<JobExecutionResult, String> {
     let pending_jobs = database
         .list_pending_jobs()
@@ -2587,12 +3062,28 @@ fn inbox_overview(app: tauri::AppHandle) -> Result<InboxOverviewData, String> {
 }
 
 #[tauri::command]
+fn review_queue_data(app: tauri::AppHandle) -> Result<ReviewQueueData, String> {
+    let context = ensure_ready(&app)?;
+    load_review_queue(&context.database)
+}
+
+#[tauri::command]
 fn inbox_assets_page(
     app: tauri::AppHandle,
     input: InboxPageInput,
 ) -> Result<InboxPageData, String> {
     let context = ensure_ready(&app)?;
-    load_inbox_page(&context.database, input.offset, input.limit, &input.sort_key)
+    load_inbox_page(
+        &context.database,
+        input.offset,
+        input.limit,
+        &input.sort_key,
+        input.sort_direction.as_deref().unwrap_or("asc"),
+        input.source_filter.as_deref(),
+        input.review_filter.as_deref(),
+        input.health_filter.as_deref(),
+        input.search_query.as_deref(),
+    )
 }
 
 #[tauri::command]
@@ -2781,6 +3272,21 @@ async fn regenerate_missing_media(app: tauri::AppHandle) -> Result<OperationResu
 }
 
 #[tauri::command]
+async fn process_media_enrichment_queue(app: tauri::AppHandle) -> Result<OperationResult, String> {
+    let app_data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| format!("failed to resolve app data dir: {error}"))?;
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let context = ensure_ready_from_dir(app_data_dir)?;
+        process_media_enrichment_queue_internal(&context.database, &context.app_data_dir)
+    })
+    .await
+    .map_err(|error| format!("media enrichment task failed: {error}"))?
+}
+
+#[tauri::command]
 async fn regenerate_assets_media(
     app: tauri::AppHandle,
     input: RegenerateAssetsInput,
@@ -2880,6 +3386,24 @@ fn queue_organization_for_asset(
 }
 
 #[tauri::command]
+fn apply_review_decision(
+    app: tauri::AppHandle,
+    input: ApplyReviewDecisionInput,
+) -> Result<OperationResult, String> {
+    let context = ensure_ready(&app)?;
+    apply_review_decision_internal(&context.database, input)
+}
+
+#[tauri::command]
+fn defer_review_asset(
+    app: tauri::AppHandle,
+    input: DeferReviewAssetInput,
+) -> Result<OperationResult, String> {
+    let context = ensure_ready(&app)?;
+    defer_review_asset_internal(&context.database, &input.asset_id)
+}
+
+#[tauri::command]
 async fn run_pending_jobs(app: tauri::AppHandle) -> Result<JobExecutionResult, String> {
     let app_data_dir = app
         .path()
@@ -2904,6 +3428,7 @@ pub fn run() {
             storage_configuration,
             media_tools_configuration,
             inbox_overview,
+            review_queue_data,
             inbox_assets_page,
             asset_detail,
             add_storage_root,
@@ -2915,11 +3440,14 @@ pub fn run() {
             regenerate_asset_media,
             regenerate_assets_media,
             regenerate_missing_media,
+            process_media_enrichment_queue,
             select_primary_thumbnail,
             generate_thumbnail_at,
             regenerate_non_primary_thumbnails_random,
             scan_all_watch_folders,
             queue_organization_for_asset,
+            apply_review_decision,
+            defer_review_asset,
             run_pending_jobs
         ])
         .setup(|app| {

@@ -212,6 +212,8 @@ fn row_to_asset(row: &Row<'_>, tags: Vec<String>) -> rusqlite::Result<VideoAsset
         last_reviewed_at_epoch_ms: row.get("last_reviewed_at_epoch_ms")?,
         metadata_status: text_to_enum(row.get("metadata_status")?).map_err(to_sql_err)?,
         thumbnail_status: text_to_enum(row.get("thumbnail_status")?).map_err(to_sql_err)?,
+        media_health_status: text_to_enum(row.get("media_health_status")?).map_err(to_sql_err)?,
+        media_health_note: row.get("media_health_note")?,
         metadata: decode_metadata(row.get("metadata_json")?).map_err(to_sql_err)?,
         primary_thumbnail_id: row.get("primary_thumbnail_id")?,
         tags,
@@ -251,11 +253,13 @@ pub trait AssetInstanceRepository {
 
 pub trait ScanSessionRepository {
     fn upsert_scan_session(&self, session: &ScanSession) -> anyhow::Result<()>;
+    fn latest_scan_session(&self) -> anyhow::Result<Option<ScanSession>>;
 }
 
 pub trait MediaEnrichmentRepository {
     fn upsert_media_enrichment_job(&self, job: &MediaEnrichmentJob) -> anyhow::Result<()>;
     fn list_pending_media_enrichment_jobs(&self) -> anyhow::Result<Vec<MediaEnrichmentJob>>;
+    fn list_all_media_enrichment_jobs(&self) -> anyhow::Result<Vec<MediaEnrichmentJob>>;
 }
 
 pub trait StorageRepository {
@@ -492,9 +496,9 @@ impl AssetRepository for SqliteDatabase {
         tx.execute(
             "INSERT INTO assets (
                 id, area, review_status, retention_class, imported_at_epoch_ms, last_reviewed_at_epoch_ms,
-                metadata_status, thumbnail_status, metadata_json, primary_thumbnail_id, rating, comment,
-                created_at_epoch_ms, updated_at_epoch_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                metadata_status, thumbnail_status, media_health_status, media_health_note,
+                metadata_json, primary_thumbnail_id, rating, comment, created_at_epoch_ms, updated_at_epoch_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
              ON CONFLICT(id) DO UPDATE SET
                 area = excluded.area,
                 review_status = excluded.review_status,
@@ -503,6 +507,8 @@ impl AssetRepository for SqliteDatabase {
                 last_reviewed_at_epoch_ms = excluded.last_reviewed_at_epoch_ms,
                 metadata_status = excluded.metadata_status,
                 thumbnail_status = excluded.thumbnail_status,
+                media_health_status = excluded.media_health_status,
+                media_health_note = excluded.media_health_note,
                 metadata_json = excluded.metadata_json,
                 primary_thumbnail_id = excluded.primary_thumbnail_id,
                 rating = excluded.rating,
@@ -517,6 +523,8 @@ impl AssetRepository for SqliteDatabase {
                 asset.last_reviewed_at_epoch_ms,
                 enum_to_text(&asset.metadata_status)?,
                 enum_to_text(&asset.thumbnail_status)?,
+                enum_to_text(&asset.media_health_status)?,
+                asset.media_health_note,
                 encode_metadata(&asset.metadata)?,
                 asset.primary_thumbnail_id,
                 asset.rating,
@@ -805,6 +813,17 @@ impl ScanSessionRepository for SqliteDatabase {
             .context("failed to save scan session")?;
         Ok(())
     }
+
+    fn latest_scan_session(&self) -> anyhow::Result<Option<ScanSession>> {
+        self.connection
+            .query_row(
+                "SELECT * FROM scan_sessions ORDER BY started_at_epoch_ms DESC LIMIT 1",
+                [],
+                row_to_scan_session,
+            )
+            .optional()
+            .context("failed to load latest scan session")
+    }
 }
 
 impl MediaEnrichmentRepository for SqliteDatabase {
@@ -864,6 +883,23 @@ impl MediaEnrichmentRepository for SqliteDatabase {
 
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .context("failed to map media enrichment jobs")
+    }
+
+    fn list_all_media_enrichment_jobs(&self) -> anyhow::Result<Vec<MediaEnrichmentJob>> {
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT * FROM media_enrichment_jobs
+                 ORDER BY requested_at_epoch_ms DESC",
+            )
+            .context("failed to prepare media enrichment history query")?;
+
+        let rows = statement
+            .query_map([], row_to_media_enrichment_job)
+            .context("failed to query media enrichment history")?;
+
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .context("failed to map media enrichment history")
     }
 }
 
@@ -1051,7 +1087,7 @@ impl SettingsRepository for SqliteDatabase {
 mod tests {
     use super::*;
     use ghiaccio_core::domain::{
-        AssetInstanceKind, AssetInstanceStatus, MetadataStatus, OrganizationActionKind,
+        AssetInstanceKind, AssetInstanceStatus, MediaHealthStatus, MetadataStatus, OrganizationActionKind,
         RetentionClass, ReviewStatus, ScanMode, StorageAvailability, StorageRole, StorageType,
         ThumbnailStatus,
     };
@@ -1089,6 +1125,8 @@ mod tests {
             last_reviewed_at_epoch_ms: None,
             metadata_status: MetadataStatus::Ready,
             thumbnail_status: ThumbnailStatus::Ready,
+            media_health_status: MediaHealthStatus::Healthy,
+            media_health_note: None,
             metadata: Some(VideoMetadata {
                 duration_ms: Some(1200),
                 width: Some(1920),

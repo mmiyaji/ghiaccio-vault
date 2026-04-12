@@ -20,12 +20,33 @@ export type DashboardJobSummary = {
   failed: number
   succeeded: number
 }
+
+export type DashboardScanSummary = {
+  status: string
+  filesScanned: number
+  discoveredAssets: number
+  changedAssets: number
+  unchangedAssets: number
+  missingAssets: number
+  enqueuedMediaJobs: number
+}
+
+export type DashboardMediaSummary = {
+  queued: number
+  running: number
+  failed: number
+  succeeded: number
+  estimatedRemainingSeconds: number | null
+}
+
 export type DashboardData = {
   watchSources: DashboardWatchSource[]
   storageTargets: DashboardStorageTarget[]
   presets: DashboardPreset[]
   sceneFrames: string[]
   jobSummary: DashboardJobSummary
+  scanSummary: DashboardScanSummary
+  mediaSummary: DashboardMediaSummary
 }
 
 export type StorageRootRow = {
@@ -73,10 +94,19 @@ export type InboxAssetRow = {
   id: string
   title: string
   sourceName: string
+  sourceDetail: string
+  sourceKey: string
   path: string
   thumbnailPath: string | null
   duration: string
+  importedAtEpochMs: number | null
+  importedAt: string
+  fileTimestampEpochMs: number | null
+  fileTimestamp: string
   resolution: string
+  mediaHealthStatus: string
+  mediaHealthNote: string | null
+  reviewStatusKey: string
   reviewStatus: string
   tags: string[]
   retentionClass: string
@@ -97,19 +127,29 @@ export type AssetDetailData = {
   sceneThumbnails: SceneThumbnailRow[]
 }
 
+export type ReviewQueueData = {
+  assets: InboxAssetRow[]
+  presets: DashboardPreset[]
+  total: number
+}
+
 export type InboxPageData = {
   assets: InboxAssetRow[]
   presets: DashboardPreset[]
+  availableSources: InboxSourceOption[]
   total: number
   offset: number
   limit: number
   hasMore: boolean
 }
+export type InboxSourceOption = { key: string; label: string; count: number }
 export type OperationResult = { message: string }
 export type JobExecutionResult = { processed: number; succeeded: number; failed: number; message: string }
-export type Section = 'dashboard' | 'inbox' | 'storage' | 'presets'
+export type Section = 'dashboard' | 'review' | 'inbox' | 'storage' | 'presets'
 export type InboxViewMode = 'grid' | 'list'
-export type InboxSortKey = 'title' | 'source' | 'duration' | 'review'
+export type InboxSortKey = 'title' | 'source' | 'duration' | 'review' | 'importedAt' | 'fileTimestamp'
+export type InboxSortDirection = 'asc' | 'desc'
+export type InboxHealthFilter = 'healthyOnly' | 'all' | 'problemOnly'
 
 export type StorageRootForm = {
   name: string

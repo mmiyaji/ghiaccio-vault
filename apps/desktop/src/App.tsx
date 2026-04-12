@@ -1,8 +1,9 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import './App.css'
 import { DashboardSection } from './app/sections/DashboardSection'
 import { InboxSection } from './app/sections/InboxSection'
 import { PresetsSection } from './app/sections/PresetsSection'
+import { ReviewSection } from './app/sections/ReviewSection'
 import { StorageSection } from './app/sections/StorageSection'
 import {
   type AssetDetailData,
@@ -11,11 +12,15 @@ import {
   type DashboardPreset,
   type InboxAssetRow,
   type InboxPageData,
+  type InboxHealthFilter,
+  type InboxSortDirection,
   type InboxSortKey,
+  type InboxSourceOption,
   type InboxViewMode,
   type JobExecutionResult,
   type MediaToolsConfig,
   type OperationResult,
+  type ReviewQueueData,
   type Section,
   type StorageConfigurationData,
   initialMediaToolsForm,
@@ -27,10 +32,38 @@ import { invokeCommand } from './desktopApi'
 
 const INBOX_PAGE_SIZE = 60
 
+function MenuIcon() {
+  return (
+    <svg className="icon-button__svg" viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M4 7h16M4 12h16M4 17h16" />
+    </svg>
+  )
+}
+
+function CloseIcon() {
+  return (
+    <svg className="icon-button__svg" viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M6 6l12 12M18 6L6 18" />
+    </svg>
+  )
+}
+
+function PanelToggleIcon({ pinned }: { pinned: boolean }) {
+  return (
+    <svg className="icon-button__svg" viewBox="0 0 24 24" aria-hidden="true">
+      <rect x="4" y="4" width="16" height="16" rx="2" />
+      <path d="M9 4v16" />
+      {pinned ? <path d="M15 8l-4 4 4 4" /> : <path d="M13 8l4 4-4 4" />}
+    </svg>
+  )
+}
+
 function sectionTitle(section: Section) {
   switch (section) {
     case 'dashboard':
       return 'ダッシュボード'
+    case 'review':
+      return '順送りレビュー'
     case 'inbox':
       return '未整理一覧'
     case 'storage':
@@ -42,6 +75,15 @@ function sectionTitle(section: Section) {
   }
 }
 
+function formatEta(seconds: number | null | undefined) {
+  if (seconds == null) return 'ETA を計算中'
+  if (seconds <= 0) return 'ETA 0分'
+  const minutes = Math.floor(seconds / 60)
+  const remainingSeconds = seconds % 60
+  if (minutes > 0) return `ETA 約${minutes}分`
+  return `ETA 約${remainingSeconds}秒`
+}
+
 function App() {
   const [summary, setSummary] = useState('Connecting to desktop shell...')
   const [bootstrap, setBootstrap] = useState<BootstrapState | null>(null)
@@ -49,10 +91,18 @@ function App() {
   const [configuration, setConfiguration] = useState<StorageConfigurationData | null>(null)
   const [inboxAssets, setInboxAssets] = useState<InboxAssetRow[]>([])
   const [inboxPresets, setInboxPresets] = useState<DashboardPreset[]>([])
+  const [inboxSources, setInboxSources] = useState<InboxSourceOption[]>([])
   const [inboxTotal, setInboxTotal] = useState(0)
   const [inboxHasMore, setInboxHasMore] = useState(false)
   const [isLoadingInbox, setIsLoadingInbox] = useState(false)
   const [selectedAssetDetail, setSelectedAssetDetail] = useState<AssetDetailData | null>(null)
+  const [reviewAssets, setReviewAssets] = useState<InboxAssetRow[]>([])
+  const [reviewPresets, setReviewPresets] = useState<DashboardPreset[]>([])
+  const [reviewTotal, setReviewTotal] = useState(0)
+  const [selectedReviewAssetId, setSelectedReviewAssetId] = useState<string | null>(null)
+  const [selectedReviewAssetDetail, setSelectedReviewAssetDetail] = useState<AssetDetailData | null>(
+    null,
+  )
   const [mediaTools, setMediaTools] = useState<MediaToolsConfig>(initialMediaToolsForm)
   const [section, setSection] = useState<Section>('dashboard')
   const [selectedAssetId, setSelectedAssetId] = useState<string | null>(null)
@@ -65,15 +115,24 @@ function App() {
   const [message, setMessage] = useState('')
   const [isScanning, setIsScanning] = useState(false)
   const [isRunningJobs, setIsRunningJobs] = useState(false)
+  const [isProcessingMediaQueue, setIsProcessingMediaQueue] = useState(false)
   const [isDownloadingMediaTools, setIsDownloadingMediaTools] = useState(false)
   const [downloadOverlayMessage, setDownloadOverlayMessage] = useState(
     'FFmpeg をダウンロードしています。',
   )
   const [isRegeneratingMedia, setIsRegeneratingMedia] = useState(false)
+  const [isApplyingReviewDecision, setIsApplyingReviewDecision] = useState(false)
   const [regenerationMessage, setRegenerationMessage] = useState<string | null>(null)
   const [inboxViewMode, setInboxViewMode] = useState<InboxViewMode>('grid')
   const [inboxSortKey, setInboxSortKey] = useState<InboxSortKey>('title')
+  const [inboxSortDirection, setInboxSortDirection] = useState<InboxSortDirection>('asc')
+  const [inboxSourceFilter, setInboxSourceFilter] = useState('all')
+  const [inboxReviewFilter, setInboxReviewFilter] = useState('all')
+  const [inboxHealthFilter, setInboxHealthFilter] = useState<InboxHealthFilter>('healthyOnly')
+  const [inboxSearchQuery, setInboxSearchQuery] = useState('')
+  const [debouncedInboxSearchQuery, setDebouncedInboxSearchQuery] = useState('')
   const [thumbnailSize, setThumbnailSize] = useState(220)
+  const inboxRequestIdRef = useRef(0)
 
   async function refreshShellState() {
     const [summaryText, bootstrapState, dashboardData, configData, mediaToolsConfig] =
@@ -103,6 +162,7 @@ function App() {
   }
 
   async function refreshInboxPage(reset: boolean) {
+    const requestId = ++inboxRequestIdRef.current
     setIsLoadingInbox(true)
 
     try {
@@ -111,8 +171,17 @@ function App() {
           offset: reset ? 0 : inboxAssets.length,
           limit: INBOX_PAGE_SIZE,
           sortKey: inboxSortKey,
+          sortDirection: inboxSortDirection,
+          sourceFilter: inboxSourceFilter,
+          reviewFilter: inboxReviewFilter,
+          healthFilter: inboxHealthFilter,
+          searchQuery: debouncedInboxSearchQuery.trim(),
         },
       }).catch(() => null)
+
+      if (requestId !== inboxRequestIdRef.current) {
+        return
+      }
 
       if (!data) {
         if (reset) {
@@ -124,6 +193,7 @@ function App() {
         return
       }
 
+      setInboxSources(data.availableSources)
       setInboxPresets(data.presets)
       setInboxTotal(data.total)
       setInboxHasMore(data.hasMore)
@@ -134,13 +204,38 @@ function App() {
         return [...current, ...data.assets.filter((asset) => !seen.has(asset.id))]
       })
     } finally {
-      setIsLoadingInbox(false)
+      if (requestId === inboxRequestIdRef.current) {
+        setIsLoadingInbox(false)
+      }
     }
+  }
+
+  async function refreshReviewQueue(preferredAssetId?: string | null) {
+    const data = await invokeCommand<ReviewQueueData>('review_queue_data').catch(() => null)
+
+    if (!data) {
+      setReviewAssets([])
+      setReviewPresets([])
+      setReviewTotal(0)
+      setSelectedReviewAssetId(null)
+      return
+    }
+
+    setReviewAssets(data.assets)
+    setReviewPresets(data.presets)
+    setReviewTotal(data.total)
+    setSelectedReviewAssetId((current) => {
+      const nextId = preferredAssetId ?? current
+      if (nextId && data.assets.some((asset) => asset.id === nextId)) {
+        return nextId
+      }
+      return data.assets[0]?.id ?? null
+    })
   }
 
   async function refreshAll() {
     await refreshShellState()
-    await refreshInboxPage(true)
+    await Promise.all([refreshInboxPage(true), refreshReviewQueue()])
   }
 
   useEffect(() => {
@@ -148,12 +243,48 @@ function App() {
   }, [])
 
   useEffect(() => {
+    const timeout = window.setTimeout(() => {
+      setDebouncedInboxSearchQuery(inboxSearchQuery)
+    }, 250)
+
+    return () => window.clearTimeout(timeout)
+  }, [inboxSearchQuery])
+
+  useEffect(() => {
     void refreshInboxPage(true)
-  }, [inboxSortKey])
+  }, [
+    inboxSortKey,
+    inboxSortDirection,
+    inboxSourceFilter,
+    inboxReviewFilter,
+    inboxHealthFilter,
+    debouncedInboxSearchQuery,
+  ])
+
+  useEffect(() => {
+    if (!isScanning && !isRunningJobs && !isProcessingMediaQueue) {
+      return
+    }
+
+    const interval = window.setInterval(() => {
+      void refreshShellState()
+
+      if (section === 'inbox') {
+        void refreshInboxPage(true)
+      }
+      if (section === 'review') {
+        void refreshReviewQueue(selectedReviewAssetId)
+      }
+    }, 2000)
+
+    return () => window.clearInterval(interval)
+  }, [isScanning, isRunningJobs, isProcessingMediaQueue, section, inboxSortKey, selectedReviewAssetId])
 
   const storageRoots = configuration?.storageRoots ?? []
   const selectedAsset =
     inboxAssets.find((asset) => asset.id === selectedAssetId) ?? inboxAssets[0] ?? null
+  const selectedReviewAsset =
+    reviewAssets.find((asset) => asset.id === selectedReviewAssetId) ?? reviewAssets[0] ?? null
 
   useEffect(() => {
     if (!selectedAssetId && inboxAssets[0]) {
@@ -162,10 +293,22 @@ function App() {
   }, [inboxAssets, selectedAssetId])
 
   useEffect(() => {
+    if (!selectedReviewAssetId && reviewAssets[0]) {
+      setSelectedReviewAssetId(reviewAssets[0].id)
+    }
+  }, [reviewAssets, selectedReviewAssetId])
+
+  useEffect(() => {
     if (selectedAssetId && !inboxAssets.some((asset) => asset.id === selectedAssetId)) {
       setSelectedAssetId(inboxAssets[0]?.id ?? null)
     }
   }, [inboxAssets, selectedAssetId])
+
+  useEffect(() => {
+    if (selectedReviewAssetId && !reviewAssets.some((asset) => asset.id === selectedReviewAssetId)) {
+      setSelectedReviewAssetId(reviewAssets[0]?.id ?? null)
+    }
+  }, [reviewAssets, selectedReviewAssetId])
 
   useEffect(() => {
     setSelectedAssetIds((current) =>
@@ -188,6 +331,22 @@ function App() {
 
     void loadSelectedAssetDetail()
   }, [selectedAssetId, inboxAssets])
+
+  useEffect(() => {
+    async function loadSelectedReviewAssetDetail() {
+      if (!selectedReviewAssetId) {
+        setSelectedReviewAssetDetail(null)
+        return
+      }
+
+      const detail = await invokeCommand<AssetDetailData>('asset_detail', {
+        input: { assetId: selectedReviewAssetId },
+      }).catch(() => null)
+      setSelectedReviewAssetDetail(detail)
+    }
+
+    void loadSelectedReviewAssetDetail()
+  }, [selectedReviewAssetId, reviewAssets])
 
   async function submitStorageRoot() {
     const result = await invokeCommand<OperationResult>('add_storage_root', {
@@ -268,6 +427,43 @@ function App() {
     await refreshAll()
   }
 
+  async function applyReviewDecision(input: {
+    assetId: string
+    presetId: string
+    tags: string[]
+    primaryThumbnailId: string | null
+  }) {
+    setIsApplyingReviewDecision(true)
+
+    try {
+      const result = await invokeCommand<OperationResult>('apply_review_decision', {
+        input,
+      })
+      setMessage(result.message)
+      await refreshAll()
+      await refreshReviewQueue()
+      await refreshInboxPage(true)
+    } finally {
+      setIsApplyingReviewDecision(false)
+    }
+  }
+
+  async function deferReviewAsset(assetId: string) {
+    setIsApplyingReviewDecision(true)
+
+    try {
+      const result = await invokeCommand<OperationResult>('defer_review_asset', {
+        input: { assetId },
+      })
+      setMessage(result.message)
+      await refreshAll()
+      await refreshReviewQueue()
+      await refreshInboxPage(true)
+    } finally {
+      setIsApplyingReviewDecision(false)
+    }
+  }
+
   async function regenerateSelectedMedia() {
     const assetIds =
       selectedAssetIds.length > 0 ? selectedAssetIds : selectedAsset ? [selectedAsset.id] : []
@@ -324,7 +520,8 @@ function App() {
   }
 
   async function regenerateNonPrimaryRandom() {
-    if (!selectedAsset) return
+    const targetAssetId = section === 'review' ? selectedReviewAsset?.id : selectedAsset?.id
+    if (!targetAssetId) return
     setIsRegeneratingMedia(true)
     setRegenerationMessage('代表以外の候補サムネイルをランダムに再取得しています。')
 
@@ -332,14 +529,19 @@ function App() {
       const result = await invokeCommand<OperationResult>(
         'regenerate_non_primary_thumbnails_random',
         {
-          input: { assetId: selectedAsset.id },
+          input: { assetId: targetAssetId },
         },
       )
       setMessage(result.message)
       const detail = await invokeCommand<AssetDetailData>('asset_detail', {
-        input: { assetId: selectedAsset.id },
+        input: { assetId: targetAssetId },
       }).catch(() => null)
-      setSelectedAssetDetail(detail)
+      if (selectedAsset?.id === targetAssetId) {
+        setSelectedAssetDetail(detail)
+      }
+      if (selectedReviewAsset?.id === targetAssetId) {
+        setSelectedReviewAssetDetail(detail)
+      }
     } finally {
       setIsRegeneratingMedia(false)
       setRegenerationMessage(null)
@@ -359,6 +561,19 @@ function App() {
     }
   }
 
+  async function processMediaQueue() {
+    setIsProcessingMediaQueue(true)
+    setMessage('メディア処理を実行しています。')
+
+    try {
+      const result = await invokeCommand<OperationResult>('process_media_enrichment_queue')
+      setMessage(result.message)
+      await refreshAll()
+    } finally {
+      setIsProcessingMediaQueue(false)
+    }
+  }
+
   async function scanWatchSources() {
     setIsScanning(true)
     setMessage('取り込み元をスキャンしています。')
@@ -373,28 +588,40 @@ function App() {
   }
 
   async function selectPrimaryThumbnail(thumbnailId: string) {
-    if (!selectedAsset) return
+    const targetAssetId = section === 'review' ? selectedReviewAsset?.id : selectedAsset?.id
+    if (!targetAssetId) return
     const result = await invokeCommand<OperationResult>('select_primary_thumbnail', {
-      input: { assetId: selectedAsset.id, thumbnailId },
+      input: { assetId: targetAssetId, thumbnailId },
     })
     setMessage(result.message)
     await refreshInboxPage(true)
     const detail = await invokeCommand<AssetDetailData>('asset_detail', {
-      input: { assetId: selectedAsset.id },
+      input: { assetId: targetAssetId },
     }).catch(() => null)
-    setSelectedAssetDetail(detail)
+    if (selectedAsset?.id === targetAssetId) {
+      setSelectedAssetDetail(detail)
+    }
+    if (selectedReviewAsset?.id === targetAssetId) {
+      setSelectedReviewAssetDetail(detail)
+    }
   }
 
   async function generateThumbnailAt(timeSeconds: number) {
-    if (!selectedAsset) return
+    const targetAssetId = section === 'review' ? selectedReviewAsset?.id : selectedAsset?.id
+    if (!targetAssetId) return
     const result = await invokeCommand<OperationResult>('generate_thumbnail_at', {
-      input: { assetId: selectedAsset.id, timeSeconds },
+      input: { assetId: targetAssetId, timeSeconds },
     })
     setMessage(result.message)
     const detail = await invokeCommand<AssetDetailData>('asset_detail', {
-      input: { assetId: selectedAsset.id },
+      input: { assetId: targetAssetId },
     }).catch(() => null)
-    setSelectedAssetDetail(detail)
+    if (selectedAsset?.id === targetAssetId) {
+      setSelectedAssetDetail(detail)
+    }
+    if (selectedReviewAsset?.id === targetAssetId) {
+      setSelectedReviewAssetDetail(detail)
+    }
   }
 
   function toggleAssetSelection(assetId: string) {
@@ -496,10 +723,7 @@ function App() {
                   aria-label="close-sidebar-drawer"
                   onClick={closeSidebarDrawer}
                 >
-                  <span
-                    className="icon-button__glyph icon-button__glyph--close"
-                    aria-hidden="true"
-                  />
+                  <CloseIcon />
                 </button>
               ) : null}
               <button
@@ -508,14 +732,7 @@ function App() {
                 aria-label="toggle-sidebar-pinned"
                 onClick={toggleSidebarPinned}
               >
-                <span
-                  className={`icon-button__glyph ${
-                    isSidebarPinned
-                      ? 'icon-button__glyph--panel-close'
-                      : 'icon-button__glyph--panel-open'
-                  }`}
-                  aria-hidden="true"
-                />
+                <PanelToggleIcon pinned={isSidebarPinned} />
               </button>
             </div>
           </div>
@@ -531,6 +748,13 @@ function App() {
             onClick={() => handleSectionChange('dashboard')}
           >
             ダッシュボード
+          </button>
+          <button
+            type="button"
+            className={`nav-item ${section === 'review' ? 'active' : ''}`}
+            onClick={() => handleSectionChange('review')}
+          >
+            順送りレビュー
           </button>
           <button
             type="button"
@@ -555,19 +779,6 @@ function App() {
           </button>
         </nav>
 
-        <div className="status-card sidebar-status">
-          <span className="status-label">アプリ状態</span>
-          <strong>{summary}</strong>
-          {bootstrap ? (
-            <div className="status-meta">
-              <span>{bootstrap.status}</span>
-              <code>{bootstrap.databasePath}</code>
-              <span>{bootstrap.inboxModel}</span>
-            </div>
-          ) : null}
-          {message ? <span>{message}</span> : null}
-        </div>
-
         <div className="sidebar-actions">
           <button
             type="button"
@@ -581,9 +792,17 @@ function App() {
             type="button"
             className="button primary"
             onClick={() => void runJobs()}
-            disabled={isRunningJobs || isDownloadingMediaTools}
+            disabled={isRunningJobs || isDownloadingMediaTools || isProcessingMediaQueue}
           >
             {isRunningJobs ? '実行中...' : 'キュー済みジョブを実行'}
+          </button>
+          <button
+            type="button"
+            className="button secondary"
+            onClick={() => void processMediaQueue()}
+            disabled={isProcessingMediaQueue || isDownloadingMediaTools || isScanning}
+          >
+            {isProcessingMediaQueue ? 'メディア処理中...' : 'メディア処理を実行'}
           </button>
           <button
             type="button"
@@ -593,6 +812,40 @@ function App() {
           >
             読み直し
           </button>
+        </div>
+
+        <div className="status-card sidebar-status">
+          <span className="status-label">アプリ状態</span>
+          <strong>{summary}</strong>
+          {bootstrap ? (
+            <div className="status-meta">
+              <span>{bootstrap.status}</span>
+              <code>{bootstrap.databasePath}</code>
+              <span>{bootstrap.inboxModel}</span>
+            </div>
+          ) : null}
+          {dashboard ? (
+            <div className="status-meta status-meta--processing">
+              <strong>最新スキャン</strong>
+              <span>
+                {dashboard.scanSummary.status} / files {dashboard.scanSummary.filesScanned} / new{' '}
+                {dashboard.scanSummary.discoveredAssets} / changed{' '}
+                {dashboard.scanSummary.changedAssets}
+              </span>
+              <span>
+                unchanged {dashboard.scanSummary.unchangedAssets} / missing{' '}
+                {dashboard.scanSummary.missingAssets} / queued{' '}
+                {dashboard.scanSummary.enqueuedMediaJobs}
+              </span>
+              <strong>メディア処理</strong>
+              <span>
+                queued {dashboard.mediaSummary.queued} / running {dashboard.mediaSummary.running} /
+                failed {dashboard.mediaSummary.failed}
+              </span>
+              <span>{formatEta(dashboard.mediaSummary.estimatedRemainingSeconds)}</span>
+            </div>
+          ) : null}
+          {message ? <span>{message}</span> : null}
         </div>
       </aside>
 
@@ -606,7 +859,7 @@ function App() {
                 aria-label="open-sidebar-drawer"
                 onClick={openSidebarDrawer}
               >
-                <span className="icon-button__glyph icon-button__glyph--menu" aria-hidden="true" />
+                <MenuIcon />
               </button>
             ) : null}
             <div className="app-topbar__titles">
@@ -617,6 +870,22 @@ function App() {
         </header>
 
         {section === 'dashboard' && dashboard ? <DashboardSection dashboard={dashboard} /> : null}
+        {section === 'review' ? (
+          <ReviewSection
+            assets={reviewAssets}
+            presets={reviewPresets}
+            totalAssets={reviewTotal}
+            selectedAsset={selectedReviewAsset}
+            selectedAssetId={selectedReviewAssetId}
+            assetDetail={selectedReviewAssetDetail}
+            isApplying={isApplyingReviewDecision || isRegeneratingMedia}
+            onSelectAsset={setSelectedReviewAssetId}
+            onApplyDecision={applyReviewDecision}
+            onDeferAsset={deferReviewAsset}
+            onRegenerateNonPrimaryRandom={regenerateNonPrimaryRandom}
+            onGenerateThumbnailAt={generateThumbnailAt}
+          />
+        ) : null}
         {section === 'storage' && configuration ? (
           <StorageSection
             configuration={configuration}
@@ -654,6 +923,12 @@ function App() {
             selectedAssetIds={selectedAssetIds}
             inboxViewMode={inboxViewMode}
             inboxSortKey={inboxSortKey}
+            inboxSortDirection={inboxSortDirection}
+            inboxSources={inboxSources}
+            inboxSourceFilter={inboxSourceFilter}
+            inboxReviewFilter={inboxReviewFilter}
+            inboxHealthFilter={inboxHealthFilter}
+            inboxSearchQuery={inboxSearchQuery}
             thumbnailSize={thumbnailSize}
             onSelectAsset={setSelectedAssetId}
             onToggleAssetSelection={toggleAssetSelection}
@@ -661,6 +936,11 @@ function App() {
             onClearAssetSelection={clearAssetSelection}
             onViewModeChange={setInboxViewMode}
             onSortKeyChange={setInboxSortKey}
+            onSortDirectionChange={setInboxSortDirection}
+            onSourceFilterChange={setInboxSourceFilter}
+            onReviewFilterChange={setInboxReviewFilter}
+            onHealthFilterChange={setInboxHealthFilter}
+            onSearchQueryChange={setInboxSearchQuery}
             onThumbnailSizeChange={setThumbnailSize}
             onQueuePreset={queuePreset}
             onRegenerateSelected={regenerateSelectedMedia}

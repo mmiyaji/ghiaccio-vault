@@ -40,10 +40,19 @@ type MockAsset = {
   id: string
   title: string
   sourceName: string
+  sourceDetail: string
+  sourceKey: string
   path: string
   thumbnailPath: string | null
   duration: string
+  importedAtEpochMs: number
+  importedAt: string
+  fileTimestampEpochMs: number
+  fileTimestamp: string
   resolution: string
+  mediaHealthStatus: string
+  mediaHealthNote: string | null
+  reviewStatusKey: string
   reviewStatus: string
   tags: string[]
   retentionClass: string
@@ -76,6 +85,16 @@ type MockState = {
   assets: MockAsset[]
   sceneThumbnails: MockSceneThumbnail[]
   jobs: MockJob[]
+  mediaQueue: string[]
+  latestScan: {
+    status: string
+    filesScanned: number
+    discoveredAssets: number
+    changedAssets: number
+    unchangedAssets: number
+    missingAssets: number
+    enqueuedMediaJobs: number
+  }
   mediaTools: {
     ffmpegPath: string
     ffprobePath: string
@@ -189,14 +208,25 @@ function createInitialState(): MockState {
     const sourceName = assetNumber % 3 === 0 ? 'NAS Incoming' : 'Capture SSD'
     const durationMinutes = String((assetNumber % 54) + 1).padStart(2, '0')
     const durationSeconds = String((assetNumber * 7) % 60).padStart(2, '0')
+    const importedAtEpochMs = Date.UTC(2025, (assetNumber % 12), ((assetNumber % 28) + 1), 10, assetNumber % 60)
+    const fileTimestampEpochMs = importedAtEpochMs + 86_400_000
     return {
       id: `asset-sample-${String(assetNumber).padStart(3, '0')}`,
       title: `clip-${String(assetNumber).padStart(3, '0')}.mp4`,
       sourceName,
+      sourceDetail: sourceName === 'NAS Incoming' ? 'incoming' : 'drop',
+      sourceKey: sourceName === 'NAS Incoming' ? 'watch-nas-incoming' : 'watch-capture-drop',
       path: `C:/mock/${sourceName === 'NAS Incoming' ? 'nas/incoming' : 'capture/drop'}/clip-${String(assetNumber).padStart(3, '0')}.mp4`,
       thumbnailPath: placeholderThumbnail(`clip-${String(assetNumber).padStart(3, '0')}`),
       duration: `${durationMinutes}:${durationSeconds}`,
+      importedAtEpochMs,
+      importedAt: new Date(importedAtEpochMs).toLocaleString('ja-JP', { hour12: false }),
+      fileTimestampEpochMs,
+      fileTimestamp: new Date(fileTimestampEpochMs).toLocaleString('ja-JP', { hour12: false }),
       resolution: assetNumber % 4 === 0 ? '3840x2160' : '1920x1080',
+      mediaHealthStatus: assetNumber === 7 ? 'ProbeFailed' : 'Healthy',
+      mediaHealthNote: assetNumber === 7 ? 'ffprobe failed while reading streams' : null,
+      reviewStatusKey: assetNumber % 5 === 0 ? 'Triaged' : 'New',
       reviewStatus: assetNumber % 5 === 0 ? 'Triaged' : 'New',
       tags: assetNumber % 6 === 0 ? ['favorite', 'camera'] : ['camera'],
       retentionClass: assetNumber % 6 === 0 ? 'Favorite' : 'Normal',
@@ -233,6 +263,16 @@ function createInitialState(): MockState {
     assets,
     sceneThumbnails,
     jobs: [],
+    mediaQueue: [],
+    latestScan: {
+      status: 'Idle',
+      filesScanned: 0,
+      discoveredAssets: 0,
+      changedAssets: 0,
+      unchangedAssets: assets.length,
+      missingAssets: 0,
+      enqueuedMediaJobs: 0,
+    },
     mediaTools: {
       ffmpegPath: '',
       ffprobePath: '',
@@ -277,6 +317,14 @@ function dashboardPayload() {
       failed: mockState.jobs.filter((job) => job.status === 'Failed').length,
       succeeded: mockState.jobs.filter((job) => job.status === 'Succeeded').length,
     },
+    scanSummary: mockState.latestScan,
+    mediaSummary: {
+      queued: mockState.mediaQueue.length,
+      running: 0,
+      failed: 0,
+      succeeded: 0,
+      estimatedRemainingSeconds: mockState.mediaQueue.length * 12,
+    },
   }
 }
 
@@ -293,20 +341,64 @@ function compareAssets(left: MockAsset, right: MockAsset, sortKey: string) {
     case 'source':
       return left.sourceName.localeCompare(right.sourceName) || left.title.localeCompare(right.title)
     case 'duration':
-      return right.duration.localeCompare(left.duration) || left.title.localeCompare(right.title)
+      return left.duration.localeCompare(right.duration) || left.title.localeCompare(right.title)
     case 'review':
       return left.reviewStatus.localeCompare(right.reviewStatus) || left.title.localeCompare(right.title)
+    case 'importedAt':
+      return left.importedAtEpochMs - right.importedAtEpochMs || left.title.localeCompare(right.title)
+    case 'fileTimestamp':
+      return left.fileTimestampEpochMs - right.fileTimestampEpochMs || left.title.localeCompare(right.title)
     case 'title':
     default:
       return left.title.localeCompare(right.title)
   }
 }
 
-function inboxPayload(offset = 0, limit = 60, sortKey = 'title') {
+function inboxPayload(
+  offset = 0,
+  limit = 60,
+  sortKey = 'title',
+  sourceFilter = 'all',
+  sortDirection = 'asc',
+  reviewFilter = 'all',
+  healthFilter = 'healthyOnly',
+  searchQuery = '',
+) {
   const assets = mockState.assets
     .filter((asset) => asset.area === 'Inbox')
+    .filter((asset) => sourceFilter === 'all' || asset.sourceKey === sourceFilter)
+    .filter((asset) => reviewFilter === 'all' || asset.reviewStatusKey === reviewFilter)
+    .filter((asset) => {
+      if (healthFilter === 'problemOnly') return asset.mediaHealthStatus !== 'Healthy'
+      if (healthFilter === 'healthyOnly') return asset.mediaHealthStatus === 'Healthy'
+      return true
+    })
+    .filter((asset) => {
+      const query = searchQuery.trim().toLowerCase()
+      if (!query) return true
+      return [asset.title, asset.path, asset.sourceName, asset.sourceDetail, ...asset.tags]
+        .join(' ')
+        .toLowerCase()
+        .includes(query)
+    })
     .sort((left, right) => compareAssets(left, right, sortKey))
+  if (sortDirection === 'desc') assets.reverse()
   const page = assets.slice(offset, offset + limit)
+  const availableSources = mockState.assets
+    .filter((asset) => asset.area === 'Inbox')
+    .reduce<{ key: string; label: string; count: number }[]>((acc, asset) => {
+      const existing = acc.find((source) => source.key === asset.sourceKey)
+      if (existing) {
+        existing.count += 1
+      } else {
+        acc.push({
+          key: asset.sourceKey,
+          label: `${asset.sourceName} / ${asset.sourceDetail}`,
+          count: 1,
+        })
+      }
+      return acc
+    }, [])
   return {
     assets: page,
     presets: mockState.presets.map((preset) => ({
@@ -315,6 +407,7 @@ function inboxPayload(offset = 0, limit = 60, sortKey = 'title') {
       action: preset.favoriteCopyEnabled ? `${preset.action} + Copy` : preset.action,
       result: preset.pathTemplate,
     })),
+    availableSources,
     total: assets.length,
     offset,
     limit,
@@ -324,6 +417,25 @@ function inboxPayload(offset = 0, limit = 60, sortKey = 'title') {
 
 function mediaToolsPayload() {
   return mockState.mediaTools
+}
+
+function reviewQueuePayload() {
+  const assets = mockState.assets
+    .filter((asset) => asset.area === 'Inbox')
+    .filter((asset) => asset.reviewStatusKey === 'New')
+    .filter((asset) => asset.mediaHealthStatus === 'Healthy')
+    .sort((left, right) => right.fileTimestampEpochMs - left.fileTimestampEpochMs)
+
+  return {
+    assets,
+    presets: mockState.presets.map((preset) => ({
+      id: preset.id,
+      name: preset.name,
+      action: preset.favoriteCopyEnabled ? `${preset.action} + Copy` : preset.action,
+      result: preset.pathTemplate,
+    })),
+    total: assets.length,
+  }
 }
 
 function addStorageRoot(input: {
@@ -419,8 +531,35 @@ function queueOrganization(input: { assetId: string; presetId: string }) {
   }
 
   asset.reviewStatus = 'Triaged'
+  asset.reviewStatusKey = 'Triaged'
   asset.tags = Array.from(new Set([...asset.tags, ...preset.tags]))
   return { message: `Queued ${preset.favoriteCopyEnabled ? 2 : 1} job(s)` }
+}
+
+function applyReviewDecision(input: {
+  assetId: string
+  presetId: string
+  tags: string[]
+  primaryThumbnailId: string | null
+}) {
+  if (input.primaryThumbnailId) {
+    selectPrimaryThumbnail({ assetId: input.assetId, thumbnailId: input.primaryThumbnailId })
+  }
+  const asset = mockState.assets.find((item) => item.id === input.assetId)
+  if (asset) {
+    asset.tags = Array.from(new Set([...asset.tags, ...input.tags]))
+  }
+  const result = queueOrganization({ assetId: input.assetId, presetId: input.presetId })
+  return { message: result.message.replace('Queued', 'Queued').replace('job(s)', 'job(s) from review mode') }
+}
+
+function deferReviewAsset(input: { assetId: string }) {
+  const asset = mockState.assets.find((item) => item.id === input.assetId)
+  if (asset) {
+    asset.reviewStatus = 'Deferred'
+    asset.reviewStatusKey = 'Deferred'
+  }
+  return { message: 'Deferred review item' }
 }
 
 function runPendingJobs() {
@@ -450,10 +589,19 @@ function scanAllWatchFolders() {
     id: nextId,
     title: 'scan-imported.mp4',
     sourceName: mockState.watchFolders[0]?.storageRootName ?? 'Imported',
+    sourceDetail: mockState.watchFolders[0]?.path.split('/').at(-1) ?? 'incoming',
+    sourceKey: mockState.watchFolders[0]?.id ?? 'watch-imported',
     path: 'C:/mock/imported/scan-imported.mp4',
-    thumbnailPath: placeholderThumbnail('scan-imported'),
+    thumbnailPath: null,
     duration: '00:45',
+    importedAtEpochMs: Date.now(),
+    importedAt: new Date().toLocaleString('ja-JP', { hour12: false }),
+    fileTimestampEpochMs: Date.now(),
+    fileTimestamp: new Date().toLocaleString('ja-JP', { hour12: false }),
     resolution: '1280x720',
+    mediaHealthStatus: 'Healthy',
+    mediaHealthNote: null,
+    reviewStatusKey: 'New',
     reviewStatus: 'New',
     tags: ['scan'],
     retentionClass: 'Normal',
@@ -461,7 +609,17 @@ function scanAllWatchFolders() {
     summary: 'imported by mock scan',
     area: 'Inbox',
   })
-  return { message: 'Scanned 1 files / imported 1 assets' }
+  mockState.mediaQueue.push(nextId)
+  mockState.latestScan = {
+    status: 'Completed',
+    filesScanned: 1,
+    discoveredAssets: 1,
+    changedAssets: 0,
+    unchangedAssets: 0,
+    missingAssets: 0,
+    enqueuedMediaJobs: 1,
+  }
+  return { message: 'Scanned 1 files / new 1 / changed 0 / unchanged 0 / missing 0 / queued 1 media job(s)' }
 }
 
 function saveMediaTools(input: { ffmpegPath: string; ffprobePath: string }) {
@@ -497,12 +655,26 @@ function regenerateAssetMedia(input: { assetId: string }) {
 }
 
 function regenerateMissingMedia() {
+  if (mockState.mediaQueue.length > 0) {
+    return processMediaEnrichmentQueue()
+  }
   for (const asset of mockState.assets) {
     if (!asset.thumbnailPath) {
       asset.thumbnailPath = placeholderThumbnail('regenerated', 'success')
     }
   }
   return { message: 'Regenerated media info for 1 asset(s)' }
+}
+
+function processMediaEnrichmentQueue() {
+  const queue = [...mockState.mediaQueue]
+  let processed = 0
+  for (const assetId of queue) {
+    regenerateAssetMedia({ assetId })
+    processed += 1
+  }
+  mockState.mediaQueue = []
+  return { message: `Processed ${processed} media job(s), failed 0` }
 }
 
 function regenerateAssetsMedia(input: { assetIds: string[] }) {
@@ -591,7 +763,14 @@ async function invokeMock<T>(command: string, args?: Record<string, unknown>): P
         Number((args?.input as Record<string, unknown> | undefined)?.offset ?? 0),
         Number((args?.input as Record<string, unknown> | undefined)?.limit ?? 60),
         String((args?.input as Record<string, unknown> | undefined)?.sortKey ?? 'title'),
+        String((args?.input as Record<string, unknown> | undefined)?.sourceFilter ?? 'all'),
+        String((args?.input as Record<string, unknown> | undefined)?.sortDirection ?? 'asc'),
+        String((args?.input as Record<string, unknown> | undefined)?.reviewFilter ?? 'all'),
+        String((args?.input as Record<string, unknown> | undefined)?.healthFilter ?? 'healthyOnly'),
+        String((args?.input as Record<string, unknown> | undefined)?.searchQuery ?? ''),
       ) as T
+    case 'review_queue_data':
+      return reviewQueuePayload() as T
     case 'media_tools_configuration':
       return mediaToolsPayload() as T
     case 'asset_detail':
@@ -614,6 +793,8 @@ async function invokeMock<T>(command: string, args?: Record<string, unknown>): P
       return regenerateAssetsMedia((args?.input ?? {}) as never) as T
     case 'regenerate_missing_media':
       return regenerateMissingMedia() as T
+    case 'process_media_enrichment_queue':
+      return processMediaEnrichmentQueue() as T
     case 'select_primary_thumbnail':
       return selectPrimaryThumbnail((args?.input ?? {}) as never) as T
     case 'generate_thumbnail_at':
@@ -624,6 +805,10 @@ async function invokeMock<T>(command: string, args?: Record<string, unknown>): P
       return scanAllWatchFolders() as T
     case 'queue_organization_for_asset':
       return queueOrganization((args?.input ?? {}) as never) as T
+    case 'apply_review_decision':
+      return applyReviewDecision((args?.input ?? {}) as never) as T
+    case 'defer_review_asset':
+      return deferReviewAsset((args?.input ?? {}) as never) as T
     case 'run_pending_jobs':
       return runPendingJobs() as T
     default:
