@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -19,6 +20,10 @@ use ghiaccio_organizer::{plan_destination_relative_path, plan_organization};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tauri::Manager;
+use zip::ZipArchive;
+
+const FFMPEG_RELEASE_API_URL: &str = "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/latest";
+const FFMPEG_USER_AGENT: &str = "ghiaccio-vault/0.1";
 
 #[tauri::command]
 fn app_summary() -> String {
@@ -219,6 +224,17 @@ struct MediaToolsConfig {
 struct SaveMediaToolsInput {
     ffmpeg_path: String,
     ffprobe_path: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GithubRelease {
+    assets: Vec<GithubAsset>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GithubAsset {
+    name: String,
+    browser_download_url: String,
 }
 
 struct AppContext {
@@ -800,6 +816,180 @@ fn media_inspector_from_settings(database: &SqliteDatabase) -> Result<FfmpegInsp
         ffmpeg_path: (!config.ffmpeg_path.trim().is_empty()).then(|| PathBuf::from(config.ffmpeg_path)),
         ffprobe_path: (!config.ffprobe_path.trim().is_empty()).then(|| PathBuf::from(config.ffprobe_path)),
     }))
+}
+
+fn persist_media_tool_paths(
+    database: &SqliteDatabase,
+    ffmpeg_path: &Path,
+    ffprobe_path: &Path,
+) -> Result<(), String> {
+    database
+        .upsert_setting(
+            "media.ffmpeg_path",
+            ffmpeg_path.to_str(),
+        )
+        .map_err(|error| format!("failed to save ffmpeg path: {error}"))?;
+    database
+        .upsert_setting(
+            "media.ffprobe_path",
+            ffprobe_path.to_str(),
+        )
+        .map_err(|error| format!("failed to save ffprobe path: {error}"))?;
+    Ok(())
+}
+
+fn find_ffmpeg_asset_download_url() -> Result<String, String> {
+    let client = reqwest::blocking::Client::builder()
+        .user_agent(FFMPEG_USER_AGENT)
+        .build()
+        .map_err(|error| format!("failed to build download client: {error}"))?;
+    let release = client
+        .get(FFMPEG_RELEASE_API_URL)
+        .send()
+        .and_then(|response| response.error_for_status())
+        .map_err(|error| format!("failed to query FFmpeg release metadata: {error}"))?
+        .json::<GithubRelease>()
+        .map_err(|error| format!("failed to parse FFmpeg release metadata: {error}"))?;
+
+    let preferred = release.assets.iter().find(|asset| {
+        asset.name.contains("win64-lgpl")
+            && asset.name.ends_with(".zip")
+            && !asset.name.contains("shared")
+    });
+    let fallback = release.assets.iter().find(|asset| {
+        asset.name.contains("win64-lgpl") && asset.name.ends_with(".zip")
+    });
+
+    preferred
+        .or(fallback)
+        .map(|asset| asset.browser_download_url.clone())
+        .ok_or_else(|| "could not find a Windows ffmpeg zip asset in the latest release".into())
+}
+
+fn download_file(url: &str, destination: &Path) -> Result<(), String> {
+    let client = reqwest::blocking::Client::builder()
+        .user_agent(FFMPEG_USER_AGENT)
+        .build()
+        .map_err(|error| format!("failed to build download client: {error}"))?;
+    let mut response = client
+        .get(url)
+        .send()
+        .and_then(|response| response.error_for_status())
+        .map_err(|error| format!("failed to download {url}: {error}"))?;
+
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent).map_err(|error| {
+            format!(
+                "failed to create download directory {}: {error}",
+                parent.display()
+            )
+        })?;
+    }
+
+    let mut file = fs::File::create(destination)
+        .map_err(|error| format!("failed to create {}: {error}", destination.display()))?;
+    io::copy(&mut response, &mut file)
+        .map_err(|error| format!("failed to write {}: {error}", destination.display()))?;
+    Ok(())
+}
+
+fn extract_zip_file(zip_path: &Path, destination: &Path) -> Result<(), String> {
+    if destination.exists() {
+        fs::remove_dir_all(destination).map_err(|error| {
+            format!(
+                "failed to reset install directory {}: {error}",
+                destination.display()
+            )
+        })?;
+    }
+    fs::create_dir_all(destination).map_err(|error| {
+        format!(
+            "failed to create install directory {}: {error}",
+            destination.display()
+        )
+    })?;
+
+    let file = fs::File::open(zip_path)
+        .map_err(|error| format!("failed to open {}: {error}", zip_path.display()))?;
+    let mut archive =
+        ZipArchive::new(file).map_err(|error| format!("failed to read zip archive: {error}"))?;
+
+    for index in 0..archive.len() {
+        let mut entry = archive
+            .by_index(index)
+            .map_err(|error| format!("failed to read zip entry {index}: {error}"))?;
+        let Some(relative_path) = entry.enclosed_name().map(PathBuf::from) else {
+            continue;
+        };
+        let output_path = destination.join(relative_path);
+
+        if entry.is_dir() {
+            fs::create_dir_all(&output_path).map_err(|error| {
+                format!("failed to create {}: {error}", output_path.display())
+            })?;
+            continue;
+        }
+
+        if let Some(parent) = output_path.parent() {
+            fs::create_dir_all(parent).map_err(|error| {
+                format!("failed to create {}: {error}", parent.display())
+            })?;
+        }
+
+        let mut output = fs::File::create(&output_path)
+            .map_err(|error| format!("failed to create {}: {error}", output_path.display()))?;
+        io::copy(&mut entry, &mut output)
+            .map_err(|error| format!("failed to extract {}: {error}", output_path.display()))?;
+    }
+
+    Ok(())
+}
+
+fn find_file_recursive(root: &Path, file_name: &str) -> Result<Option<PathBuf>, String> {
+    let entries = fs::read_dir(root)
+        .map_err(|error| format!("failed to list {}: {error}", root.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("failed to read directory entry: {error}"))?;
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(found) = find_file_recursive(&path, file_name)? {
+                return Ok(Some(found));
+            }
+            continue;
+        }
+        if path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .is_some_and(|value| value.eq_ignore_ascii_case(file_name))
+        {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
+}
+
+fn download_media_tools_internal(
+    database: &SqliteDatabase,
+    app_data_dir: &Path,
+) -> Result<OperationResult, String> {
+    let download_url = find_ffmpeg_asset_download_url()?;
+    let tools_root = app_data_dir.join("third-party").join("ffmpeg");
+    let archive_path = tools_root.join("downloads").join("ffmpeg-win64.zip");
+    let install_dir = tools_root.join("current");
+
+    download_file(&download_url, &archive_path)?;
+    extract_zip_file(&archive_path, &install_dir)?;
+
+    let ffmpeg_path = find_file_recursive(&install_dir, "ffmpeg.exe")?
+        .ok_or_else(|| "downloaded archive did not contain ffmpeg.exe".to_string())?;
+    let ffprobe_path = find_file_recursive(&install_dir, "ffprobe.exe")?
+        .ok_or_else(|| "downloaded archive did not contain ffprobe.exe".to_string())?;
+
+    persist_media_tool_paths(database, &ffmpeg_path, &ffprobe_path)?;
+
+    Ok(OperationResult {
+        message: format!("Downloaded FFmpeg tools to {}", install_dir.display()),
+    })
 }
 
 fn is_video_file(path: &Path) -> bool {
@@ -1679,6 +1869,21 @@ fn save_media_tools_configuration(
 }
 
 #[tauri::command]
+async fn download_media_tools(app: tauri::AppHandle) -> Result<OperationResult, String> {
+    let app_data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| format!("failed to resolve app data dir: {error}"))?;
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let context = ensure_ready_from_dir(app_data_dir)?;
+        download_media_tools_internal(&context.database, &context.app_data_dir)
+    })
+    .await
+    .map_err(|error| format!("download task failed: {error}"))?
+}
+
+#[tauri::command]
 async fn scan_all_watch_folders(app: tauri::AppHandle) -> Result<OperationResult, String> {
     let app_data_dir = app
         .path()
@@ -1734,6 +1939,7 @@ pub fn run() {
             add_watch_folder,
             add_preset,
             save_media_tools_configuration,
+            download_media_tools,
             scan_all_watch_folders,
             queue_organization_for_asset,
             run_pending_jobs

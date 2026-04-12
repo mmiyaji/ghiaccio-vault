@@ -81,5 +81,6 @@ Actual video metadata extraction and thumbnail generation use third-party `ffpro
 - Open the desktop app and go to the storage/settings screen
 - Set the full paths to `ffmpeg.exe` and `ffprobe.exe`
 - If these paths are left blank, the app falls back to `ffmpeg` / `ffprobe` on `PATH`
+- Or use the `FFmpeg を自動取得` button in the desktop settings screen to download a Windows build into app data and auto-fill both paths
 
 This is intended for Windows-native usage where the app can call locally installed media tools without bundling them into the repository.

@@ -17,6 +17,7 @@ type Props = {
   onSubmitStorageRoot: () => void | Promise<void>
   onSubmitWatchFolder: () => void | Promise<void>
   onSaveMediaTools: () => void | Promise<void>
+  onDownloadMediaTools: () => void | Promise<void>
 }
 
 export function StorageSection({
@@ -30,6 +31,7 @@ export function StorageSection({
   onSubmitStorageRoot,
   onSubmitWatchFolder,
   onSaveMediaTools,
+  onDownloadMediaTools,
 }: Props) {
   const storageRoots = configuration.storageRoots
   const watchFolders = configuration.watchFolders
@@ -89,6 +91,7 @@ export function StorageSection({
           <input aria-label="media-ffmpeg-path" value={mediaTools.ffmpegPath} onChange={(e) => onMediaToolsChange({ ...mediaTools, ffmpegPath: e.target.value })} placeholder="ffmpeg.exe のフルパス" />
           <input aria-label="media-ffprobe-path" value={mediaTools.ffprobePath} onChange={(e) => onMediaToolsChange({ ...mediaTools, ffprobePath: e.target.value })} placeholder="ffprobe.exe のフルパス" />
           <button type="button" className="button primary" onClick={() => void onSaveMediaTools()}>ツール設定を保存</button>
+          <button type="button" className="button secondary" onClick={() => void onDownloadMediaTools()}>FFmpeg を自動取得</button>
         </div>
       </article>
 

@@ -412,6 +412,14 @@ function saveMediaTools(input: { ffmpegPath: string; ffprobePath: string }) {
   return { message: 'Saved media tool configuration' }
 }
 
+function downloadMediaTools() {
+  mockState.mediaTools = {
+    ffmpegPath: 'C:/mock/tools/ffmpeg/current/bin/ffmpeg.exe',
+    ffprobePath: 'C:/mock/tools/ffmpeg/current/bin/ffprobe.exe',
+  }
+  return { message: 'Downloaded FFmpeg tools to C:/mock/tools/ffmpeg/current' }
+}
+
 async function invokeMock<T>(command: string, args?: Record<string, unknown>): Promise<T> {
   switch (command) {
     case 'app_summary':
@@ -438,6 +446,8 @@ async function invokeMock<T>(command: string, args?: Record<string, unknown>): P
       return addPreset((args?.input ?? {}) as never) as T
     case 'save_media_tools_configuration':
       return saveMediaTools((args?.input ?? {}) as never) as T
+    case 'download_media_tools':
+      return downloadMediaTools() as T
     case 'scan_all_watch_folders':
       return scanAllWatchFolders() as T
     case 'queue_organization_for_asset':

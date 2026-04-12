@@ -239,6 +239,7 @@ Already completed:
 - initial `ffprobe` execution, metadata parsing, and scene thumbnail planning added in `crates/media`
 - desktop settings can now persist custom `ffmpeg.exe` / `ffprobe.exe` paths in SQLite
 - scan uses configured media tool paths first and falls back to `PATH` when blank
+- desktop settings can auto-download a Windows FFmpeg build from the latest BtbN release into app data and then persist the resolved `ffmpeg.exe` / `ffprobe.exe` paths
 - initial storage-aware dashboard screen added in `apps/desktop/src/App.tsx`
 - dashboard visual direction aligned with Digital Agency design guidance and dashboard guidebook patterns
 - desktop dashboard now reads repository-backed storage roots, watch folders, and presets from SQLite

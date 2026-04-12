@@ -44,6 +44,17 @@ test('media tool paths can be saved in browser mock mode', async ({ page }) => {
   await expect(page.getByText('Saved media tool configuration')).toBeVisible()
 })
 
+test('media tools can be auto-downloaded in browser mock mode', async ({ page }) => {
+  await page.goto('/')
+
+  await page.getByRole('button', { name: /保管場所/ }).click()
+  await page.getByRole('button', { name: 'FFmpeg を自動取得' }).click()
+
+  await expect(page.getByText(/Downloaded FFmpeg tools/)).toBeVisible()
+  await expect(page.getByLabel('media-ffmpeg-path')).toHaveValue(/ffmpeg\.exe$/)
+  await expect(page.getByLabel('media-ffprobe-path')).toHaveValue(/ffprobe\.exe$/)
+})
+
 test('queue and run organization jobs from inbox workbench', async ({ page }) => {
   await page.goto('/')
 

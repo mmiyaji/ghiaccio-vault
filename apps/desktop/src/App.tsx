@@ -143,6 +143,13 @@ function App() {
     await refreshAll()
   }
 
+  async function downloadMediaTools() {
+    setMessage('FFmpeg をダウンロードしています...')
+    const result = await invokeCommand<OperationResult>('download_media_tools')
+    setMessage(result.message)
+    await refreshAll()
+  }
+
   async function queuePreset(presetId: string) {
     if (!selectedAsset) return
     const result = await invokeCommand<OperationResult>('queue_organization_for_asset', {
@@ -234,6 +241,7 @@ function App() {
             onSubmitStorageRoot={submitStorageRoot}
             onSubmitWatchFolder={submitWatchFolder}
             onSaveMediaTools={saveMediaTools}
+            onDownloadMediaTools={downloadMediaTools}
           />
         ) : null}
         {section === 'presets' && configuration ? (
