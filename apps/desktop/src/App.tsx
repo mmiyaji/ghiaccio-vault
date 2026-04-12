@@ -8,6 +8,60 @@ type BootstrapState = {
   status: string
 }
 
+const watchSources = [
+  {
+    name: 'NAS Incoming',
+    path: '\\\\nas\\videos\\incoming',
+    mode: 'Scheduled scan',
+    status: 'Online',
+  },
+  {
+    name: 'Capture SSD',
+    path: 'D:\\capture\\drop',
+    mode: 'File watch',
+    status: 'Online',
+  },
+  {
+    name: 'Archive USB',
+    path: 'F:\\camera-dump',
+    mode: 'Manual',
+    status: 'Offline safe',
+  },
+]
+
+const storageTargets = [
+  {
+    name: 'Library',
+    note: 'Primary organized storage',
+    path: 'E:\\vault\\library\\{category}\\{yyyy}\\{mm}',
+  },
+  {
+    name: 'Favorites Mirror',
+    note: 'Copy-only protected storage',
+    path: 'G:\\vault-favorites\\{yyyy}\\{mm}',
+  },
+]
+
+const presets = [
+  {
+    name: 'Sort by shoot date',
+    action: 'Move',
+    result: '{yyyy}/{mm}/{dd}',
+  },
+  {
+    name: 'Keep favorite copy',
+    action: 'Move + Copy',
+    result: 'Library + Favorites Mirror',
+  },
+  {
+    name: 'Inbox hold',
+    action: 'Tag only',
+    result: 'Deferred review',
+  },
+]
+
+const sceneFrames = ['00:24', '00:48', '01:12', '01:36', '02:00', '02:24']
+
 function App() {
   const [summary, setSummary] = useState('Connecting to desktop shell...')
   const [bootstrap, setBootstrap] = useState<BootstrapState | null>(null)
@@ -48,11 +102,11 @@ function App() {
     <main className="app-shell">
       <section className="hero-panel">
         <p className="eyebrow">Ghiaccio Vault</p>
-        <h1>Video inbox first. Organization second. Both in one desktop shell.</h1>
+        <h1>Logical inbox, many storages, one triage surface.</h1>
         <p className="lead">
-          The first milestone combines a Rust core, a Tauri desktop shell, and
-          a fast triage surface for sorting unorganized footage into a clean
-          library.
+          This first screen is the operator view for a storage-aware organizer:
+          many watch folders feed one inbox, every video can keep backup copies,
+          and sorting rules land assets into structured library paths.
         </p>
         <div className="status-card">
           <span className="status-label">Desktop status</span>
@@ -65,39 +119,100 @@ function App() {
             </div>
           ) : null}
         </div>
+        <div className="hero-actions">
+          <button type="button" className="button primary">
+            Add watch folder
+          </button>
+          <button type="button" className="button secondary">
+            Open library rules
+          </button>
+        </div>
       </section>
 
       <section className="grid">
         <article className="panel accent">
-          <span className="panel-kicker">Inbox</span>
-          <h2>Unsorted videos arrive here</h2>
-          <p>
-            Scan storage, extract thumbnails and metadata, and keep every new
-            asset in a separate staging area before it is moved.
+          <span className="panel-kicker">Watch Sources</span>
+          <h2>Logical inbox across local disks and NAS</h2>
+          <p className="panel-copy">
+            Inbox is not a single folder. It is a merged review queue sourced
+            from many watch folders with different scan policies.
           </p>
+          <div className="source-list">
+            {watchSources.map((source) => (
+              <div key={source.path} className="source-row">
+                <div>
+                  <strong>{source.name}</strong>
+                  <p>{source.path}</p>
+                </div>
+                <div className="source-meta">
+                  <span>{source.mode}</span>
+                  <span>{source.status}</span>
+                </div>
+              </div>
+            ))}
+          </div>
+        </article>
+        <article className="panel warm">
+          <span className="panel-kicker">Storage Strategy</span>
+          <h2>Structured targets and protected copies</h2>
+          <p className="panel-copy">
+            Organized storage uses path templates. Favorites can keep an extra
+            copy in separate backup storage instead of sharing the same disk.
+          </p>
+          <div className="target-stack">
+            {storageTargets.map((target) => (
+              <div key={target.name} className="target-card">
+                <strong>{target.name}</strong>
+                <span>{target.note}</span>
+                <code>{target.path}</code>
+              </div>
+            ))}
+          </div>
         </article>
         <article className="panel">
-          <span className="panel-kicker">Organizer</span>
-          <h2>Fast folder decisions</h2>
-          <p>
-            Presets, keyboard shortcuts, and repeatable move rules will drive a
-            quick review workflow instead of a heavy asset manager.
+          <span className="panel-kicker">Preset Console</span>
+          <h2>Single-action sort decisions</h2>
+          <div className="preset-list">
+            {presets.map((preset) => (
+              <div key={preset.name} className="preset-row">
+                <div>
+                  <strong>{preset.name}</strong>
+                  <p>{preset.result}</p>
+                </div>
+                <span className="pill">{preset.action}</span>
+              </div>
+            ))}
+          </div>
+        </article>
+        <article className="panel">
+          <span className="panel-kicker">Scene Preview</span>
+          <h2>Representative frames before a move</h2>
+          <p className="panel-copy">
+            Scene thumbnails reduce false moves when title cards or black frames
+            make a single poster image unreliable.
           </p>
+          <div className="scene-strip">
+            {sceneFrames.map((frame, index) => (
+              <div key={frame} className={`scene-frame ${index === 2 ? 'selected' : ''}`}>
+                <span>{frame}</span>
+              </div>
+            ))}
+          </div>
         </article>
         <article className="panel wide">
-          <span className="panel-kicker">Roadmap</span>
+          <span className="panel-kicker">First Run</span>
           <div className="roadmap">
             <div>
-              <h3>1. Core indexing</h3>
-              <p>FFmpeg probing, SQLite persistence, and durable job tracking.</p>
+              <h3>1. Register storage</h3>
+              <p>Add NAS shares, local drop folders, and backup targets as named storage roots.</p>
             </div>
             <div>
-              <h3>2. Triage UI</h3>
-              <p>Thumbnail grid, metadata sidebar, and single-action sorting.</p>
+              <h3>2. Define watch folders</h3>
+              <p>Choose whether each source is watched, scanned on schedule, or manual only.</p>
             </div>
             <div>
-              <h3>3. LAN view</h3>
-              <p>Read-focused web interface backed by the same Rust domain model.</p>
+              <h3>3. Sort with presets</h3>
+              <p>Move into dated library paths, or create a favorite mirror copy at the same time.</p>
             </div>
           </div>
         </article>

@@ -184,6 +184,7 @@ Already completed:
 - initial SQLite schema added in `crates/db/migrations/0001_initial.sql`
 - SQLite bootstrap API added via `SqliteDatabase::open`
 - initial `ffprobe` execution, metadata parsing, and scene thumbnail planning added in `crates/media`
+- initial storage-aware dashboard screen added in `apps/desktop/src/App.tsx`
 
 Current files of interest:
 
