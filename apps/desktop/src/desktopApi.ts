@@ -1,0 +1,427 @@
+import { invoke } from '@tauri-apps/api/core'
+
+type JobStatus = 'Queued' | 'Running' | 'Failed' | 'Succeeded'
+type ActionKind = 'Move' | 'Copy'
+
+type MockStorageRoot = {
+  id: string
+  name: string
+  role: string
+  storageType: string
+  availability: string
+  writable: boolean
+  path: string
+}
+
+type MockWatchFolder = {
+  id: string
+  storageRootId: string
+  storageRootName: string
+  area: string
+  scanMode: string
+  enabled: boolean
+  path: string
+}
+
+type MockPreset = {
+  id: string
+  name: string
+  action: ActionKind
+  targetStorageRootId: string
+  target: string
+  favoriteTargetStorageRootId: string | null
+  favoriteTarget: string | null
+  pathTemplate: string
+  tags: string[]
+  favoriteCopyEnabled: boolean
+}
+
+type MockAsset = {
+  id: string
+  title: string
+  sourceName: string
+  path: string
+  duration: string
+  resolution: string
+  reviewStatus: string
+  tags: string[]
+  retentionClass: string
+  sceneLabel: string
+  summary: string
+  area: 'Inbox' | 'Organized'
+}
+
+type MockJob = {
+  id: string
+  assetId: string
+  presetId: string
+  action: ActionKind
+  status: JobStatus
+}
+
+type MockState = {
+  storageRoots: MockStorageRoot[]
+  watchFolders: MockWatchFolder[]
+  presets: MockPreset[]
+  assets: MockAsset[]
+  jobs: MockJob[]
+}
+
+function createInitialState(): MockState {
+  const storageRoots: MockStorageRoot[] = [
+    {
+      id: 'root-nas-inbox',
+      name: 'NAS Incoming',
+      role: '未整理ソース',
+      storageType: 'Network',
+      availability: 'Online',
+      writable: true,
+      path: 'C:/mock/nas/incoming',
+    },
+    {
+      id: 'root-capture-ssd',
+      name: 'Capture SSD',
+      role: '未整理ソース',
+      storageType: 'Local',
+      availability: 'Online',
+      writable: true,
+      path: 'C:/mock/capture/drop',
+    },
+    {
+      id: 'root-library',
+      name: 'Library',
+      role: '整理先ライブラリ',
+      storageType: 'Local',
+      availability: 'Online',
+      writable: true,
+      path: 'C:/mock/library',
+    },
+    {
+      id: 'root-favorites',
+      name: 'Favorites Mirror',
+      role: 'お気に入り退避先',
+      storageType: 'External',
+      availability: 'Online',
+      writable: true,
+      path: 'C:/mock/favorites',
+    },
+  ]
+
+  const watchFolders: MockWatchFolder[] = [
+    {
+      id: 'watch-nas-incoming',
+      storageRootId: 'root-nas-inbox',
+      storageRootName: 'NAS Incoming',
+      area: 'Inbox',
+      scanMode: '定期スキャン',
+      enabled: true,
+      path: 'C:/mock/nas/incoming',
+    },
+    {
+      id: 'watch-capture-drop',
+      storageRootId: 'root-capture-ssd',
+      storageRootName: 'Capture SSD',
+      area: 'Inbox',
+      scanMode: 'ファイル監視',
+      enabled: true,
+      path: 'C:/mock/capture/drop',
+    },
+  ]
+
+  const presets: MockPreset[] = [
+    {
+      id: 'preset-by-shot-date',
+      name: '撮影日で整理',
+      action: 'Move',
+      targetStorageRootId: 'root-library',
+      target: 'Library',
+      favoriteTargetStorageRootId: null,
+      favoriteTarget: null,
+      pathTemplate: '{yyyy}/{mm}/{dd}',
+      tags: ['sorted', 'date-based'],
+      favoriteCopyEnabled: false,
+    },
+    {
+      id: 'preset-favorite-copy',
+      name: 'お気に入りを別保管',
+      action: 'Move',
+      targetStorageRootId: 'root-library',
+      target: 'Library',
+      favoriteTargetStorageRootId: 'root-favorites',
+      favoriteTarget: 'Favorites Mirror',
+      pathTemplate: '{category}/{yyyy}/{mm}',
+      tags: ['favorite-review'],
+      favoriteCopyEnabled: true,
+    },
+  ]
+
+  const assets: MockAsset[] = [
+    {
+      id: 'asset-sample-001',
+      title: 'clip-001.mp4',
+      sourceName: 'NAS Incoming',
+      path: 'C:/mock/nas/incoming/clip-001.mp4',
+      duration: '02:32',
+      resolution: '1920×1080',
+      reviewStatus: '未確認',
+      tags: ['family', 'camera'],
+      retentionClass: '通常',
+      sceneLabel: '6 scene frames',
+      summary: 'holiday inbox sample',
+      area: 'Inbox',
+    },
+    {
+      id: 'asset-sample-002',
+      title: 'favorite-cut.mov',
+      sourceName: 'Capture SSD',
+      path: 'C:/mock/capture/drop/favorite-cut.mov',
+      duration: '01:24',
+      resolution: '3840×2160',
+      reviewStatus: '保留',
+      tags: ['favorite', 'trip'],
+      retentionClass: 'お気に入り',
+      sceneLabel: '6 scene frames',
+      summary: 'keep mirror copy',
+      area: 'Inbox',
+    },
+  ]
+
+  return { storageRoots, watchFolders, presets, assets, jobs: [] }
+}
+
+let mockState = createInitialState()
+
+function isBrowserMockMode() {
+  return typeof window !== 'undefined' && !(window as Window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__
+}
+
+function dashboardPayload() {
+  return {
+    watchSources: mockState.watchFolders.map((folder) => ({
+      name: folder.storageRootName,
+      path: folder.path,
+      mode: folder.scanMode,
+      status: 'Online',
+      assets: '初回スキャン待ち',
+    })),
+    storageTargets: mockState.storageRoots
+      .filter((root) => root.role !== '未整理ソース')
+      .map((root) => ({
+        id: root.id,
+        name: root.name,
+        note: root.role,
+        path: root.path,
+        policy: root.role === 'お気に入り退避先' ? 'コピー' : '移動',
+      })),
+    presets: mockState.presets.map((preset) => ({
+      id: preset.id,
+      name: preset.name,
+      action: preset.favoriteCopyEnabled ? `${preset.action} + Copy` : preset.action,
+      result: preset.pathTemplate,
+    })),
+    sceneFrames: ['00:24', '00:48', '01:12', '01:36', '02:00', '02:24'],
+    jobSummary: {
+      queued: mockState.jobs.filter((job) => job.status === 'Queued').length,
+      running: mockState.jobs.filter((job) => job.status === 'Running').length,
+      failed: mockState.jobs.filter((job) => job.status === 'Failed').length,
+      succeeded: mockState.jobs.filter((job) => job.status === 'Succeeded').length,
+    },
+  }
+}
+
+function configurationPayload() {
+  return {
+    storageRoots: mockState.storageRoots,
+    watchFolders: mockState.watchFolders,
+    presets: mockState.presets,
+  }
+}
+
+function inboxPayload() {
+  return {
+    assets: mockState.assets.filter((asset) => asset.area === 'Inbox'),
+    presets: mockState.presets.map((preset) => ({
+      id: preset.id,
+      name: preset.name,
+      action: preset.favoriteCopyEnabled ? `${preset.action} + Copy` : preset.action,
+      result: preset.pathTemplate,
+    })),
+  }
+}
+
+function addStorageRoot(input: {
+  name: string
+  path: string
+  storageType: string
+  role: string
+  availability: string
+  writable: boolean
+}) {
+  const id = `root-${input.name.toLowerCase().replace(/\s+/g, '-')}`
+  const roleMap: Record<string, string> = {
+    InboxSource: '未整理ソース',
+    Library: '整理先ライブラリ',
+    FavoritesBackup: 'お気に入り退避先',
+    Archive: '長期保管',
+  }
+  mockState.storageRoots.push({
+    id,
+    name: input.name,
+    role: roleMap[input.role] ?? input.role,
+    storageType: input.storageType,
+    availability: input.availability,
+    writable: input.writable,
+    path: input.path,
+  })
+  return { message: `Added storage root ${input.name}` }
+}
+
+function addWatchFolder(input: {
+  name: string
+  storageRootId: string
+  path: string
+  area: string
+  scanMode: string
+  enabled: boolean
+}) {
+  const root = mockState.storageRoots.find((item) => item.id === input.storageRootId)
+  const modeMap: Record<string, string> = { Watch: 'ファイル監視', Scheduled: '定期スキャン', Manual: '手動' }
+  mockState.watchFolders.push({
+    id: `watch-${input.name.toLowerCase().replace(/\s+/g, '-')}`,
+    storageRootId: input.storageRootId,
+    storageRootName: root?.name ?? 'Unknown',
+    area: input.area,
+    scanMode: modeMap[input.scanMode] ?? input.scanMode,
+    enabled: input.enabled,
+    path: input.path,
+  })
+  return { message: `Added watch folder ${input.name}` }
+}
+
+function addPreset(input: {
+  name: string
+  targetStorageRootId: string
+  targetPathTemplate: string
+  action: ActionKind
+  favoriteTargetStorageRootId: string | null
+  favoriteCopyEnabled: boolean
+  defaultTags: string[]
+}) {
+  const root = mockState.storageRoots.find((item) => item.id === input.targetStorageRootId)
+  const favoriteRoot = mockState.storageRoots.find((item) => item.id === input.favoriteTargetStorageRootId)
+  mockState.presets.push({
+    id: `preset-${input.name.toLowerCase().replace(/\s+/g, '-')}`,
+    name: input.name,
+    action: input.action,
+    targetStorageRootId: input.targetStorageRootId,
+    target: root?.name ?? 'Unknown',
+    favoriteTargetStorageRootId: input.favoriteTargetStorageRootId,
+    favoriteTarget: favoriteRoot?.name ?? null,
+    pathTemplate: input.targetPathTemplate,
+    tags: input.defaultTags,
+    favoriteCopyEnabled: input.favoriteCopyEnabled,
+  })
+  return { message: `Added preset ${input.name}` }
+}
+
+function queueOrganization(input: { assetId: string; presetId: string }) {
+  const preset = mockState.presets.find((item) => item.id === input.presetId)
+  const asset = mockState.assets.find((item) => item.id === input.assetId)
+  if (!preset || !asset) return { message: 'Queue failed' }
+
+  mockState.jobs.push({
+    id: `job-${mockState.jobs.length + 1}`,
+    assetId: asset.id,
+    presetId: preset.id,
+    action: preset.action,
+    status: 'Queued',
+  })
+  if (preset.favoriteCopyEnabled) {
+    mockState.jobs.push({
+      id: `job-${mockState.jobs.length + 1}`,
+      assetId: asset.id,
+      presetId: preset.id,
+      action: 'Copy',
+      status: 'Queued',
+    })
+    asset.retentionClass = 'お気に入り'
+  }
+  asset.reviewStatus = '振り分け済み'
+  asset.tags = Array.from(new Set([...asset.tags, ...preset.tags]))
+  return { message: `Queued ${preset.favoriteCopyEnabled ? 2 : 1} job(s)` }
+}
+
+function runPendingJobs() {
+  let succeeded = 0
+  for (const job of mockState.jobs) {
+    if (job.status !== 'Queued') continue
+    job.status = 'Succeeded'
+    succeeded += 1
+    const asset = mockState.assets.find((item) => item.id === job.assetId)
+    if (!asset) continue
+    if (job.action === 'Move') {
+      asset.area = 'Organized'
+      asset.reviewStatus = '整理済み'
+    }
+  }
+  return { processed: succeeded, succeeded, failed: 0, message: succeeded === 0 ? 'No pending jobs' : `Processed ${succeeded} jobs` }
+}
+
+function scanAllWatchFolders() {
+  const nextId = `asset-imported-${mockState.assets.length + 1}`
+  mockState.assets.push({
+    id: nextId,
+    title: 'scan-imported.mp4',
+    sourceName: mockState.watchFolders[0]?.storageRootName ?? 'Imported',
+    path: 'C:/mock/imported/scan-imported.mp4',
+    duration: '00:45',
+    resolution: '1280×720',
+    reviewStatus: '未確認',
+    tags: ['scan'],
+    retentionClass: '通常',
+    sceneLabel: 'scene planning pending',
+    summary: 'imported by mock scan',
+    area: 'Inbox',
+  })
+  return { message: 'Scanned 1 files / imported 1 assets' }
+}
+
+async function invokeMock<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+  switch (command) {
+    case 'app_summary':
+      return 'Web preview mode active.' as T
+    case 'bootstrap_storage_state':
+      return {
+        databasePath: 'mock://browser',
+        inboxModel: 'Logical inbox backed by many watch folders',
+        status: 'Mock bridge ready',
+      } as T
+    case 'dashboard_data':
+      return dashboardPayload() as T
+    case 'storage_configuration':
+      return configurationPayload() as T
+    case 'inbox_overview':
+      return inboxPayload() as T
+    case 'add_storage_root':
+      return addStorageRoot((args?.input ?? {}) as never) as T
+    case 'add_watch_folder':
+      return addWatchFolder((args?.input ?? {}) as never) as T
+    case 'add_preset':
+      return addPreset((args?.input ?? {}) as never) as T
+    case 'scan_all_watch_folders':
+      return scanAllWatchFolders() as T
+    case 'queue_organization_for_asset':
+      return queueOrganization((args?.input ?? {}) as never) as T
+    case 'run_pending_jobs':
+      return runPendingJobs() as T
+    default:
+      throw new Error(`Unsupported mock command: ${command}`)
+  }
+}
+
+export async function invokeCommand<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+  if (isBrowserMockMode()) {
+    return invokeMock<T>(command, args)
+  }
+  return invoke<T>(command, args)
+}

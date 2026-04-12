@@ -198,6 +198,7 @@ pub trait AssetRepository {
 
 pub trait AssetInstanceRepository {
     fn upsert_instance(&self, instance: &AssetInstance) -> anyhow::Result<()>;
+    fn list_all_instances(&self) -> anyhow::Result<Vec<AssetInstance>>;
     fn list_instances_for_asset(
         &self,
         asset_id: &VideoAssetId,
@@ -500,6 +501,20 @@ impl AssetInstanceRepository for SqliteDatabase {
             )
             .context("failed to save asset instance")?;
         Ok(())
+    }
+
+    fn list_all_instances(&self) -> anyhow::Result<Vec<AssetInstance>> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT * FROM asset_instances ORDER BY created_at_epoch_ms ASC")
+            .context("failed to prepare asset instance list query")?;
+
+        let rows = statement
+            .query_map([], row_to_instance)
+            .context("failed to query asset instances")?;
+
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .context("failed to map asset instances")
     }
 
     fn list_instances_for_asset(

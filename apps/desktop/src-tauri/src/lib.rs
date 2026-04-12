@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -13,6 +14,7 @@ use ghiaccio_db::{
     AssetInstanceRepository, AssetRepository, DatabaseLocation, JobRepository, PresetRepository,
     SqliteDatabase, StorageRepository,
 };
+use ghiaccio_media::{FfmpegInspector, MediaInspector, ProbeRequest, ThumbnailRequest};
 use ghiaccio_organizer::{plan_destination_relative_path, plan_organization};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -754,6 +756,203 @@ fn ensure_ready(app: &tauri::AppHandle) -> Result<AppContext, String> {
     Ok(context)
 }
 
+fn is_video_file(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|value| value.to_str())
+            .map(|value| value.to_ascii_lowercase())
+            .as_deref(),
+        Some("mp4" | "mov" | "mxf" | "mkv" | "avi" | "wmv" | "mts" | "m2ts" | "webm")
+    )
+}
+
+fn collect_video_files(root: &Path, files: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries = fs::read_dir(root)
+        .map_err(|error| format!("failed to read directory {}: {error}", root.display()))?;
+
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("failed to read directory entry: {error}"))?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_video_files(&path, files)?;
+        } else if is_video_file(&path) {
+            files.push(path);
+        }
+    }
+
+    Ok(())
+}
+
+fn generate_primary_thumbnail(
+    app_data_dir: &Path,
+    asset_id: &VideoAssetId,
+    video_path: &Path,
+    metadata: &Option<VideoMetadata>,
+) -> (Option<String>, ThumbnailStatus) {
+    let inspector = FfmpegInspector;
+    let thumbnail_dir = app_data_dir.join("thumbnails").join(&asset_id.0);
+    let thumbnail_path = thumbnail_dir.join("primary.jpg");
+
+    if let Err(error) = fs::create_dir_all(&thumbnail_dir) {
+        let _ = error;
+        return (None, ThumbnailStatus::Failed);
+    }
+
+    let duration_ms = metadata
+        .as_ref()
+        .and_then(|value| value.duration_ms)
+        .unwrap_or(0);
+    let position_ms = if duration_ms > 0 {
+        Some((duration_ms / 10).max(1000))
+    } else {
+        Some(1000)
+    };
+
+    let request = ThumbnailRequest {
+        input_path: video_path.to_path_buf(),
+        output_path: thumbnail_path.clone(),
+        position_ms,
+    };
+
+    match inspector.create_thumbnail(&request) {
+        Ok(_) => (
+            Some(thumbnail_path.to_string_lossy().to_string()),
+            ThumbnailStatus::Ready,
+        ),
+        Err(_) => (None, ThumbnailStatus::Failed),
+    }
+}
+
+fn ingest_video_file(
+    database: &SqliteDatabase,
+    app_data_dir: &Path,
+    watch_folder: &WatchFolder,
+    file_path: &Path,
+) -> Result<bool, String> {
+    let known_paths = database
+        .list_all_instances()
+        .map_err(|error| format!("failed to list existing instances: {error}"))?
+        .into_iter()
+        .map(|instance| instance.path)
+        .collect::<HashSet<_>>();
+
+    if known_paths.contains(file_path) {
+        return Ok(false);
+    }
+
+    let storage_root = find_storage_root(database, &watch_folder.storage_root_id.0)?;
+    let file_name = file_path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("video");
+    let file_stem = file_path
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .unwrap_or(file_name);
+    let file_metadata = fs::metadata(file_path).map_err(|error| {
+        format!(
+            "failed to read metadata for {}: {error}",
+            file_path.display()
+        )
+    })?;
+
+    let asset_id = VideoAssetId(make_id("asset", &format!("{file_stem}-{}", now_epoch_ms())));
+    let inspector = FfmpegInspector;
+    let probe_result = inspector.probe(&ProbeRequest {
+        input_path: file_path.to_path_buf(),
+    });
+
+    let (metadata_status, metadata) = match probe_result {
+        Ok(metadata) => (MetadataStatus::Ready, Some(metadata)),
+        Err(_) => (MetadataStatus::Failed, None),
+    };
+
+    let (primary_thumbnail_id, thumbnail_status) =
+        generate_primary_thumbnail(app_data_dir, &asset_id, file_path, &metadata);
+
+    let asset = VideoAsset {
+        id: asset_id.clone(),
+        area: AssetArea::Inbox,
+        review_status: ReviewStatus::New,
+        retention_class: RetentionClass::Normal,
+        imported_at_epoch_ms: now_epoch_ms(),
+        last_reviewed_at_epoch_ms: None,
+        metadata_status,
+        thumbnail_status,
+        metadata,
+        primary_thumbnail_id,
+        tags: vec![],
+        rating: None,
+        comment: Some(format!("Imported from {}", storage_root.name)),
+    };
+    let instance = AssetInstance {
+        id: AssetInstanceId(make_id("instance", &asset_id.0)),
+        asset_id: asset_id.clone(),
+        storage_root_id: watch_folder.storage_root_id.clone(),
+        watch_folder_id: Some(watch_folder.id.clone()),
+        path: file_path.to_path_buf(),
+        file_size_bytes: file_metadata.len(),
+        kind: AssetInstanceKind::Primary,
+        status: AssetInstanceStatus::Present,
+        discovered_at_epoch_ms: now_epoch_ms(),
+        created_at_epoch_ms: now_epoch_ms(),
+    };
+
+    database
+        .upsert_asset(&asset)
+        .map_err(|error| format!("failed to save imported asset: {error}"))?;
+    database
+        .upsert_instance(&instance)
+        .map_err(|error| format!("failed to save imported asset instance: {error}"))?;
+    database
+        .record_history_event(
+            &asset_id,
+            "asset_scanned",
+            Some(
+                &json!({
+                    "watchFolderId": watch_folder.id.0,
+                    "path": file_path.display().to_string()
+                })
+                .to_string(),
+            ),
+        )
+        .map_err(|error| format!("failed to record scan history: {error}"))?;
+
+    Ok(true)
+}
+
+fn scan_all_watch_folders_internal(
+    database: &SqliteDatabase,
+    app_data_dir: &Path,
+) -> Result<OperationResult, String> {
+    let watch_folders = database
+        .list_watch_folders()
+        .map_err(|error| format!("failed to load watch folders: {error}"))?;
+    let mut scanned_files = 0usize;
+    let mut imported_assets = 0usize;
+
+    for watch_folder in watch_folders
+        .into_iter()
+        .filter(|watch_folder| watch_folder.enabled && watch_folder.area == AssetArea::Inbox)
+    {
+        if !watch_folder.path.exists() {
+            continue;
+        }
+        let mut files = Vec::new();
+        collect_video_files(&watch_folder.path, &mut files)?;
+        scanned_files += files.len();
+        for file_path in files {
+            if ingest_video_file(database, app_data_dir, &watch_folder, &file_path)? {
+                imported_assets += 1;
+            }
+        }
+    }
+
+    Ok(OperationResult {
+        message: format!("Scanned {scanned_files} files / imported {imported_assets} assets"),
+    })
+}
+
 fn storage_root_name<'a>(storage_roots: &'a [StorageRoot], id: &StorageRootId) -> &'a str {
     storage_roots
         .iter()
@@ -1392,6 +1591,12 @@ fn add_preset(app: tauri::AppHandle, input: CreatePresetInput) -> Result<Operati
 }
 
 #[tauri::command]
+fn scan_all_watch_folders(app: tauri::AppHandle) -> Result<OperationResult, String> {
+    let context = ensure_ready(&app)?;
+    scan_all_watch_folders_internal(&context.database, &context.app_data_dir)
+}
+
+#[tauri::command]
 fn queue_organization_for_asset(
     app: tauri::AppHandle,
     input: QueueOrganizationInput,
@@ -1421,6 +1626,7 @@ pub fn run() {
             add_storage_root,
             add_watch_folder,
             add_preset,
+            scan_all_watch_folders,
             queue_organization_for_asset,
             run_pending_jobs
         ])

@@ -25,4 +25,5 @@ tauri = { version = "2.10.3", features = [] }
 tauri-plugin-log = "2"
 ghiaccio-core = { path = "../../../crates/core" }
 ghiaccio-db = { path = "../../../crates/db" }
+ghiaccio-media = { path = "../../../crates/media" }
 ghiaccio-organizer = { path = "../../../crates/organizer" }

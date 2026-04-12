@@ -1,6 +1,6 @@
-import { invoke } from '@tauri-apps/api/core'
 import { useEffect, useState } from 'react'
 import './App.css'
+import { invokeCommand } from './desktopApi'
 
 type BootstrapState = { databasePath: string; inboxModel: string; status: string }
 type DashboardWatchSource = { name: string; path: string; mode: string; status: string; assets: string }
@@ -112,11 +112,11 @@ function App() {
 
   async function refreshAll() {
     const [summaryText, bootstrapState, dashboardData, configData, inboxData] = await Promise.all([
-      invoke<string>('app_summary').catch(() => 'Web preview mode active.'),
-      invoke<BootstrapState>('bootstrap_storage_state').catch(() => null),
-      invoke<DashboardData>('dashboard_data').catch(() => null),
-      invoke<StorageConfigurationData>('storage_configuration').catch(() => null),
-      invoke<InboxOverviewData>('inbox_overview').catch(() => null),
+      invokeCommand<string>('app_summary').catch(() => 'Web preview mode active.'),
+      invokeCommand<BootstrapState>('bootstrap_storage_state').catch(() => null),
+      invokeCommand<DashboardData>('dashboard_data').catch(() => null),
+      invokeCommand<StorageConfigurationData>('storage_configuration').catch(() => null),
+      invokeCommand<InboxOverviewData>('inbox_overview').catch(() => null),
     ])
 
     setSummary(summaryText)
@@ -151,21 +151,21 @@ function App() {
   }, [inboxAssets, selectedAssetId])
 
   async function submitStorageRoot() {
-    const result = await invoke<OperationResult>('add_storage_root', { input: storageRootForm })
+    const result = await invokeCommand<OperationResult>('add_storage_root', { input: storageRootForm })
     setMessage(result.message)
     setStorageRootForm(initialStorageRootForm)
     await refreshAll()
   }
 
   async function submitWatchFolder() {
-    const result = await invoke<OperationResult>('add_watch_folder', { input: watchFolderForm })
+    const result = await invokeCommand<OperationResult>('add_watch_folder', { input: watchFolderForm })
     setMessage(result.message)
     setWatchFolderForm((current) => ({ ...initialWatchFolderForm, storageRootId: current.storageRootId }))
     await refreshAll()
   }
 
   async function submitPreset() {
-    const result = await invoke<OperationResult>('add_preset', {
+    const result = await invokeCommand<OperationResult>('add_preset', {
       input: {
         ...presetForm,
         favoriteTargetStorageRootId: presetForm.favoriteTargetStorageRootId || null,
@@ -185,7 +185,7 @@ function App() {
 
   async function queuePreset(presetId: string) {
     if (!selectedAsset) return
-    const result = await invoke<OperationResult>('queue_organization_for_asset', {
+    const result = await invokeCommand<OperationResult>('queue_organization_for_asset', {
       input: { assetId: selectedAsset.id, presetId },
     })
     setMessage(result.message)
@@ -193,8 +193,14 @@ function App() {
   }
 
   async function runJobs() {
-    const result = await invoke<JobExecutionResult>('run_pending_jobs')
+    const result = await invokeCommand<JobExecutionResult>('run_pending_jobs')
     setMessage(`${result.message} / success=${result.succeeded} failed=${result.failed}`)
+    await refreshAll()
+  }
+
+  async function scanWatchSources() {
+    const result = await invokeCommand<OperationResult>('scan_all_watch_folders')
+    setMessage(result.message)
     await refreshAll()
   }
 
@@ -232,6 +238,9 @@ function App() {
         </div>
 
         <div className="sidebar-actions">
+          <button type="button" className="button secondary" onClick={() => void scanWatchSources()}>
+            watch source をスキャン
+          </button>
           <button type="button" className="button primary" onClick={() => void runJobs()}>
             キュー済みジョブを実行
           </button>
@@ -284,22 +293,22 @@ function App() {
             <article className="panel">
               <div className="section-heading"><div><span className="panel-kicker">追加</span><h2>storage root</h2></div></div>
               <div className="form-grid">
-                <input value={storageRootForm.name} onChange={(e) => setStorageRootForm({ ...storageRootForm, name: e.target.value })} placeholder="表示名" />
-                <input value={storageRootForm.path} onChange={(e) => setStorageRootForm({ ...storageRootForm, path: e.target.value })} placeholder="パス" />
-                <select value={storageRootForm.storageType} onChange={(e) => setStorageRootForm({ ...storageRootForm, storageType: e.target.value })}><option>Local</option><option>External</option><option>Network</option></select>
-                <select value={storageRootForm.role} onChange={(e) => setStorageRootForm({ ...storageRootForm, role: e.target.value })}><option>InboxSource</option><option>Library</option><option>FavoritesBackup</option><option>Archive</option></select>
-                <select value={storageRootForm.availability} onChange={(e) => setStorageRootForm({ ...storageRootForm, availability: e.target.value })}><option>Online</option><option>Offline</option><option>Unknown</option></select>
+                <input aria-label="storage-root-name" value={storageRootForm.name} onChange={(e) => setStorageRootForm({ ...storageRootForm, name: e.target.value })} placeholder="表示名" />
+                <input aria-label="storage-root-path" value={storageRootForm.path} onChange={(e) => setStorageRootForm({ ...storageRootForm, path: e.target.value })} placeholder="パス" />
+                <select aria-label="storage-root-type" value={storageRootForm.storageType} onChange={(e) => setStorageRootForm({ ...storageRootForm, storageType: e.target.value })}><option>Local</option><option>External</option><option>Network</option></select>
+                <select aria-label="storage-root-role" value={storageRootForm.role} onChange={(e) => setStorageRootForm({ ...storageRootForm, role: e.target.value })}><option>InboxSource</option><option>Library</option><option>FavoritesBackup</option><option>Archive</option></select>
+                <select aria-label="storage-root-availability" value={storageRootForm.availability} onChange={(e) => setStorageRootForm({ ...storageRootForm, availability: e.target.value })}><option>Online</option><option>Offline</option><option>Unknown</option></select>
                 <button type="button" className="button primary" onClick={() => void submitStorageRoot()}>保存</button>
               </div>
             </article>
             <article className="panel">
               <div className="section-heading"><div><span className="panel-kicker">追加</span><h2>watch folder</h2></div></div>
               <div className="form-grid">
-                <input value={watchFolderForm.name} onChange={(e) => setWatchFolderForm({ ...watchFolderForm, name: e.target.value })} placeholder="識別名" />
-                <select value={watchFolderForm.storageRootId} onChange={(e) => setWatchFolderForm({ ...watchFolderForm, storageRootId: e.target.value })}>{storageRoots.map((root) => <option key={root.id} value={root.id}>{root.name}</option>)}</select>
-                <input value={watchFolderForm.path} onChange={(e) => setWatchFolderForm({ ...watchFolderForm, path: e.target.value })} placeholder="監視パス" />
-                <select value={watchFolderForm.area} onChange={(e) => setWatchFolderForm({ ...watchFolderForm, area: e.target.value })}><option>Inbox</option><option>Organized</option></select>
-                <select value={watchFolderForm.scanMode} onChange={(e) => setWatchFolderForm({ ...watchFolderForm, scanMode: e.target.value })}><option>Watch</option><option>Scheduled</option><option>Manual</option></select>
+                <input aria-label="watch-folder-name" value={watchFolderForm.name} onChange={(e) => setWatchFolderForm({ ...watchFolderForm, name: e.target.value })} placeholder="識別名" />
+                <select aria-label="watch-folder-root" value={watchFolderForm.storageRootId} onChange={(e) => setWatchFolderForm({ ...watchFolderForm, storageRootId: e.target.value })}>{storageRoots.map((root) => <option key={root.id} value={root.id}>{root.name}</option>)}</select>
+                <input aria-label="watch-folder-path" value={watchFolderForm.path} onChange={(e) => setWatchFolderForm({ ...watchFolderForm, path: e.target.value })} placeholder="監視パス" />
+                <select aria-label="watch-folder-area" value={watchFolderForm.area} onChange={(e) => setWatchFolderForm({ ...watchFolderForm, area: e.target.value })}><option>Inbox</option><option>Organized</option></select>
+                <select aria-label="watch-folder-mode" value={watchFolderForm.scanMode} onChange={(e) => setWatchFolderForm({ ...watchFolderForm, scanMode: e.target.value })}><option>Watch</option><option>Scheduled</option><option>Manual</option></select>
                 <button type="button" className="button primary" onClick={() => void submitWatchFolder()}>保存</button>
               </div>
             </article>
@@ -325,12 +334,12 @@ function App() {
             <article className="panel">
               <div className="section-heading"><div><span className="panel-kicker">追加</span><h2>preset</h2></div></div>
               <div className="form-grid">
-                <input value={presetForm.name} onChange={(e) => setPresetForm({ ...presetForm, name: e.target.value })} placeholder="名称" />
-                <select value={presetForm.targetStorageRootId} onChange={(e) => setPresetForm({ ...presetForm, targetStorageRootId: e.target.value })}>{storageRoots.map((root) => <option key={root.id} value={root.id}>{root.name}</option>)}</select>
-                <input value={presetForm.targetPathTemplate} onChange={(e) => setPresetForm({ ...presetForm, targetPathTemplate: e.target.value })} placeholder="{yyyy}/{mm}/{dd}" />
-                <select value={presetForm.action} onChange={(e) => setPresetForm({ ...presetForm, action: e.target.value })}><option>Move</option><option>Copy</option></select>
-                <input value={presetForm.defaultTags} onChange={(e) => setPresetForm({ ...presetForm, defaultTags: e.target.value })} placeholder="tag1, tag2" />
-                <select value={presetForm.favoriteTargetStorageRootId} onChange={(e) => setPresetForm({ ...presetForm, favoriteTargetStorageRootId: e.target.value })}>
+                <input aria-label="preset-name" value={presetForm.name} onChange={(e) => setPresetForm({ ...presetForm, name: e.target.value })} placeholder="名称" />
+                <select aria-label="preset-target-root" value={presetForm.targetStorageRootId} onChange={(e) => setPresetForm({ ...presetForm, targetStorageRootId: e.target.value })}>{storageRoots.map((root) => <option key={root.id} value={root.id}>{root.name}</option>)}</select>
+                <input aria-label="preset-path-template" value={presetForm.targetPathTemplate} onChange={(e) => setPresetForm({ ...presetForm, targetPathTemplate: e.target.value })} placeholder="{yyyy}/{mm}/{dd}" />
+                <select aria-label="preset-action" value={presetForm.action} onChange={(e) => setPresetForm({ ...presetForm, action: e.target.value })}><option>Move</option><option>Copy</option></select>
+                <input aria-label="preset-tags" value={presetForm.defaultTags} onChange={(e) => setPresetForm({ ...presetForm, defaultTags: e.target.value })} placeholder="tag1, tag2" />
+                <select aria-label="preset-favorite-root" value={presetForm.favoriteTargetStorageRootId} onChange={(e) => setPresetForm({ ...presetForm, favoriteTargetStorageRootId: e.target.value })}>
                   <option value="">お気に入り先なし</option>
                   {storageRoots.map((root) => <option key={root.id} value={root.id}>{root.name}</option>)}
                 </select>
@@ -354,7 +363,7 @@ function App() {
               <div className="section-heading"><div><span className="panel-kicker">inbox</span><h2>未整理グリッド</h2></div></div>
               <div className="thumb-grid">
                 {inboxAssets.map((asset) => (
-                  <button key={asset.id} type="button" className={`asset-tile ${selectedAsset?.id === asset.id ? 'selected' : ''}`} onClick={() => setSelectedAssetId(asset.id)}>
+                  <button key={asset.id} type="button" aria-label={`asset-${asset.id}`} className={`asset-tile ${selectedAsset?.id === asset.id ? 'selected' : ''}`} onClick={() => setSelectedAssetId(asset.id)}>
                     <div className="asset-thumb"><span>{asset.duration}</span></div>
                     <strong>{asset.title}</strong>
                     <span>{asset.sourceName}</span>

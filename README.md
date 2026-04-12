@@ -70,3 +70,4 @@ Current modeling direction:
 - SQLite schema bootstrap exists under `crates/db/migrations`
 - desktop dashboard bootstraps first-run example storage roots, watch folders, and presets from SQLite
 - desktop workbench can now add settings, queue organization jobs, and execute demo move/copy operations
+- browser-mode Playwright coverage exists for the main UI flows via `apps/desktop/src/desktopApi.ts`

@@ -245,6 +245,9 @@ Already completed:
 - inbox view is now a thumbnail-style workbench with selection, metadata detail, preset enqueue, and job execution
 - desktop shell now seeds demo files under app data so queued move/copy jobs can be executed locally
 - organization jobs now support queueing, execution, copy-for-favorite behavior, and asset history recording
+- desktop shell now supports `scan_all_watch_folders` to import newly discovered video files into inbox
+- browser-mode mock bridge exists in the frontend so Playwright can verify UI flows without a live Tauri bridge
+- Playwright E2E coverage exists for dashboard load, scanning, settings creation, preset queueing, and job execution
 
 Current files of interest:
 
@@ -254,6 +257,9 @@ Current files of interest:
 - [apps/desktop/package.json](/C:/Users/mail/Documents/git/ghiaccio-vault/apps/desktop/package.json)
 - [apps/desktop/src-tauri/Cargo.toml](/C:/Users/mail/Documents/git/ghiaccio-vault/apps/desktop/src-tauri/Cargo.toml)
 - [apps/desktop/src-tauri/tauri.conf.json](/C:/Users/mail/Documents/git/ghiaccio-vault/apps/desktop/src-tauri/tauri.conf.json)
+- [apps/desktop/src/desktopApi.ts](/C:/Users/mail/Documents/git/ghiaccio-vault/apps/desktop/src/desktopApi.ts)
+- [apps/desktop/playwright.config.ts](/C:/Users/mail/Documents/git/ghiaccio-vault/apps/desktop/playwright.config.ts)
+- [apps/desktop/tests/app.spec.ts](/C:/Users/mail/Documents/git/ghiaccio-vault/apps/desktop/tests/app.spec.ts)
 - [crates/core/src/domain.rs](/C:/Users/mail/Documents/git/ghiaccio-vault/crates/core/src/domain.rs)
 - [crates/media/src/lib.rs](/C:/Users/mail/Documents/git/ghiaccio-vault/crates/media/src/lib.rs)
 - [crates/db/src/lib.rs](/C:/Users/mail/Documents/git/ghiaccio-vault/crates/db/src/lib.rs)
@@ -286,6 +292,7 @@ Useful commands:
 pnpm.cmd desktop:web
 pnpm.cmd desktop:dev
 pnpm.cmd desktop:build
+pnpm.cmd --dir apps/desktop e2e
 cargo check --workspace
 ```
 
@@ -294,6 +301,7 @@ Notes:
 - `desktop:web` runs the Vite UI only
 - `desktop:dev` is the intended desktop dev entrypoint
 - `desktop:build` is the intended packaged desktop build entrypoint
+- `apps/desktop e2e` runs Playwright against the browser-mode mock bridge
 
 ## Build Status
 
@@ -301,6 +309,7 @@ Current verified state:
 
 - `cargo check --workspace` succeeded
 - `pnpm.cmd --dir apps/desktop build` succeeded
+- `pnpm.cmd --dir apps/desktop e2e` succeeded
 - `pnpm.cmd --dir apps/desktop tauri build --debug` succeeded
 - SQLite schema bootstrap in `crates/db` compiles successfully
 - `cargo test -p ghiaccio-media` succeeded
@@ -326,8 +335,8 @@ Recommended implementation order:
    - `thumbnails`
    - `organization_presets`
    - `organization_jobs`
-3. Replace the demo thumbnail placeholders with real generated thumbnails from `crates/media`.
-4. Persist and display scene thumbnails from the `thumbnails` table rather than synthetic labels.
+3. Persist generated thumbnails into the `thumbnails` table and render them in inbox tiles.
+4. Add scene thumbnail generation and render real scene strips in the detail pane.
 5. Add edit/delete flows for storage roots, watch folders, and presets.
 6. Improve job execution with retry controls, conflict review, and offline-storage recovery.
 7. Expand asset history into a visible audit log in the UI.
