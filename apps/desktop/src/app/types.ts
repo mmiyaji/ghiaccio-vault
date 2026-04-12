@@ -84,7 +84,14 @@ export type InboxAssetRow = {
   summary: string
 }
 
-export type InboxOverviewData = { assets: InboxAssetRow[]; presets: DashboardPreset[] }
+export type InboxPageData = {
+  assets: InboxAssetRow[]
+  presets: DashboardPreset[]
+  total: number
+  offset: number
+  limit: number
+  hasMore: boolean
+}
 export type OperationResult = { message: string }
 export type JobExecutionResult = { processed: number; succeeded: number; failed: number; message: string }
 export type Section = 'dashboard' | 'inbox' | 'storage' | 'presets'

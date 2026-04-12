@@ -174,38 +174,27 @@ function createInitialState(): MockState {
     },
   ]
 
-  const assets: MockAsset[] = [
-    {
-      id: 'asset-sample-001',
-      title: 'clip-001.mp4',
-      sourceName: 'NAS Incoming',
-      path: 'C:/mock/nas/incoming/clip-001.mp4',
-      thumbnailPath: placeholderThumbnail('clip-001'),
-      duration: '02:32',
-      resolution: '1920x1080',
-      reviewStatus: 'New',
-      tags: ['family', 'camera'],
-      retentionClass: 'Normal',
+  const assets: MockAsset[] = Array.from({ length: 180 }, (_, index) => {
+    const assetNumber = index + 1
+    const sourceName = assetNumber % 3 === 0 ? 'NAS Incoming' : 'Capture SSD'
+    const durationMinutes = String((assetNumber % 54) + 1).padStart(2, '0')
+    const durationSeconds = String((assetNumber * 7) % 60).padStart(2, '0')
+    return {
+      id: `asset-sample-${String(assetNumber).padStart(3, '0')}`,
+      title: `clip-${String(assetNumber).padStart(3, '0')}.mp4`,
+      sourceName,
+      path: `C:/mock/${sourceName === 'NAS Incoming' ? 'nas/incoming' : 'capture/drop'}/clip-${String(assetNumber).padStart(3, '0')}.mp4`,
+      thumbnailPath: placeholderThumbnail(`clip-${String(assetNumber).padStart(3, '0')}`),
+      duration: `${durationMinutes}:${durationSeconds}`,
+      resolution: assetNumber % 4 === 0 ? '3840x2160' : '1920x1080',
+      reviewStatus: assetNumber % 5 === 0 ? 'Triaged' : 'New',
+      tags: assetNumber % 6 === 0 ? ['favorite', 'camera'] : ['camera'],
+      retentionClass: assetNumber % 6 === 0 ? 'Favorite' : 'Normal',
       sceneLabel: '6 scene frames',
-      summary: 'holiday inbox sample',
+      summary: assetNumber % 6 === 0 ? 'keep mirror copy' : 'holiday inbox sample',
       area: 'Inbox',
-    },
-    {
-      id: 'asset-sample-002',
-      title: 'favorite-cut.mov',
-      sourceName: 'Capture SSD',
-      path: 'C:/mock/capture/drop/favorite-cut.mov',
-      thumbnailPath: placeholderThumbnail('favorite-cut'),
-      duration: '01:24',
-      resolution: '3840x2160',
-      reviewStatus: 'Triaged',
-      tags: ['favorite', 'trip'],
-      retentionClass: 'Favorite',
-      sceneLabel: '6 scene frames',
-      summary: 'keep mirror copy',
-      area: 'Inbox',
-    },
-  ]
+    }
+  })
 
   return {
     storageRoots,
@@ -268,15 +257,37 @@ function configurationPayload() {
   }
 }
 
-function inboxPayload() {
+function compareAssets(left: MockAsset, right: MockAsset, sortKey: string) {
+  switch (sortKey) {
+    case 'source':
+      return left.sourceName.localeCompare(right.sourceName) || left.title.localeCompare(right.title)
+    case 'duration':
+      return right.duration.localeCompare(left.duration) || left.title.localeCompare(right.title)
+    case 'review':
+      return left.reviewStatus.localeCompare(right.reviewStatus) || left.title.localeCompare(right.title)
+    case 'title':
+    default:
+      return left.title.localeCompare(right.title)
+  }
+}
+
+function inboxPayload(offset = 0, limit = 60, sortKey = 'title') {
+  const assets = mockState.assets
+    .filter((asset) => asset.area === 'Inbox')
+    .sort((left, right) => compareAssets(left, right, sortKey))
+  const page = assets.slice(offset, offset + limit)
   return {
-    assets: mockState.assets.filter((asset) => asset.area === 'Inbox'),
+    assets: page,
     presets: mockState.presets.map((preset) => ({
       id: preset.id,
       name: preset.name,
       action: preset.favoriteCopyEnabled ? `${preset.action} + Copy` : preset.action,
       result: preset.pathTemplate,
     })),
+    total: assets.length,
+    offset,
+    limit,
+    hasMore: offset + page.length < assets.length,
   }
 }
 
@@ -475,6 +486,12 @@ async function invokeMock<T>(command: string, args?: Record<string, unknown>): P
       return configurationPayload() as T
     case 'inbox_overview':
       return inboxPayload() as T
+    case 'inbox_assets_page':
+      return inboxPayload(
+        Number((args?.input as Record<string, unknown> | undefined)?.offset ?? 0),
+        Number((args?.input as Record<string, unknown> | undefined)?.limit ?? 60),
+        String((args?.input as Record<string, unknown> | undefined)?.sortKey ?? 'title'),
+      ) as T
     case 'media_tools_configuration':
       return mediaToolsPayload() as T
     case 'add_storage_root':

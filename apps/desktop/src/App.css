@@ -466,6 +466,14 @@
   margin-top: 18px;
 }
 
+.results-toolbar {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  align-items: center;
+  margin-top: 16px;
+}
+
 .view-toolbar {
   display: flex;
   flex-wrap: wrap;
@@ -734,6 +742,7 @@
 
   .notification-banner,
   .preset-row,
+  .results-toolbar,
   .view-toolbar,
   .toolbar-group {
     flex-direction: column;

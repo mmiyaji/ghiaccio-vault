@@ -11,6 +11,9 @@ import type {
 type Props = {
   assets: InboxAssetRow[]
   presets: DashboardPreset[]
+  totalAssets: number
+  hasMore: boolean
+  isLoadingMore: boolean
   selectedAsset: InboxAssetRow | null
   selectedAssetId: string | null
   inboxViewMode: InboxViewMode
@@ -23,6 +26,7 @@ type Props = {
   onQueuePreset: (presetId: string) => void | Promise<void>
   onRegenerateSelected: () => void | Promise<void>
   onRegenerateMissing: () => void | Promise<void>
+  onLoadMore: () => void | Promise<void>
   isRegenerating: boolean
   regenerationMessage: string | null
 }
@@ -30,6 +34,9 @@ type Props = {
 export function InboxSection({
   assets,
   presets,
+  totalAssets,
+  hasMore,
+  isLoadingMore,
   selectedAsset,
   selectedAssetId,
   inboxViewMode,
@@ -42,6 +49,7 @@ export function InboxSection({
   onQueuePreset,
   onRegenerateSelected,
   onRegenerateMissing,
+  onLoadMore,
   isRegenerating,
   regenerationMessage,
 }: Props) {
@@ -102,6 +110,22 @@ export function InboxSection({
           </div>
         ) : null}
 
+        <div className="results-toolbar">
+          <span className="toolbar-label">
+            {assets.length.toLocaleString()} / {totalAssets.toLocaleString()} 件を表示
+          </span>
+          {hasMore ? (
+            <button
+              type="button"
+              className="button secondary"
+              onClick={() => void onLoadMore()}
+              disabled={isLoadingMore}
+            >
+              {isLoadingMore ? '読み込み中...' : 'さらに読み込む'}
+            </button>
+          ) : null}
+        </div>
+
         <div className={inboxViewMode === 'grid' ? 'thumb-grid' : 'asset-list'} style={gridStyle}>
           {assets.map((asset) => (
             <button
@@ -117,6 +141,8 @@ export function InboxSection({
                     src={resolveAssetImageSrc(asset.thumbnailPath) ?? undefined}
                     alt=""
                     className="asset-thumb-image"
+                    loading="lazy"
+                    decoding="async"
                   />
                 ) : null}
                 <span>{asset.duration}</span>

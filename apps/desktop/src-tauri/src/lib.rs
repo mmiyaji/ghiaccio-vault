@@ -160,6 +160,17 @@ struct InboxOverviewData {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+struct InboxPageData {
+    assets: Vec<InboxAssetRow>,
+    presets: Vec<DashboardPreset>,
+    total: usize,
+    offset: usize,
+    limit: usize,
+    has_more: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct OperationResult {
     message: String,
 }
@@ -232,6 +243,14 @@ struct MediaToolsConfig {
 struct SaveMediaToolsInput {
     ffmpeg_path: String,
     ffprobe_path: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InboxPageInput {
+    offset: usize,
+    limit: usize,
+    sort_key: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -436,6 +455,19 @@ fn format_duration(duration_ms: Option<u64>) -> String {
     let minutes = total_seconds / 60;
     let seconds = total_seconds % 60;
     format!("{minutes:02}:{seconds:02}")
+}
+
+fn duration_to_seconds(value: &str) -> u64 {
+    let mut parts = value.split(':');
+    let minutes = parts
+        .next()
+        .and_then(|part| part.parse::<u64>().ok())
+        .unwrap_or(0);
+    let seconds = parts
+        .next()
+        .and_then(|part| part.parse::<u64>().ok())
+        .unwrap_or(0);
+    (minutes * 60) + seconds
 }
 
 fn format_resolution(metadata: &Option<VideoMetadata>) -> String {
@@ -1545,31 +1577,79 @@ fn build_inbox_row(
     })
 }
 
+fn sort_inbox_rows(assets: &mut [InboxAssetRow], sort_key: &str) {
+    assets.sort_by(|left, right| match sort_key {
+        "source" => left
+            .source_name
+            .cmp(&right.source_name)
+            .then_with(|| left.title.cmp(&right.title)),
+        "duration" => duration_to_seconds(&right.duration)
+            .cmp(&duration_to_seconds(&left.duration))
+            .then_with(|| left.title.cmp(&right.title)),
+        "review" => left
+            .review_status
+            .cmp(&right.review_status)
+            .then_with(|| left.title.cmp(&right.title)),
+        _ => left.title.cmp(&right.title),
+    });
+}
+
+fn inbox_presets(database: &SqliteDatabase) -> Result<Vec<DashboardPreset>, String> {
+    let presets = database
+        .list_presets()
+        .map_err(|error| format!("failed to load presets: {error}"))?;
+
+    Ok(presets
+        .into_iter()
+        .map(|preset| DashboardPreset {
+            id: preset.id.0,
+            name: preset.name,
+            action: preset_action_label(preset.action, preset.favorite_copy_enabled),
+            result: preset.target_path_template,
+        })
+        .collect())
+}
+
 fn load_inbox_overview(database: &SqliteDatabase) -> Result<InboxOverviewData, String> {
+    let page = load_inbox_page(database, 0, usize::MAX / 4, "title")?;
+
+    Ok(InboxOverviewData {
+        assets: page.assets,
+        presets: page.presets,
+    })
+}
+
+fn load_inbox_page(
+    database: &SqliteDatabase,
+    offset: usize,
+    limit: usize,
+    sort_key: &str,
+) -> Result<InboxPageData, String> {
     let storage_roots = database
         .list_storage_roots()
         .map_err(|error| format!("failed to load storage roots: {error}"))?;
     let assets = database
         .list_inbox_assets()
         .map_err(|error| format!("failed to load inbox assets: {error}"))?;
-    let presets = database
-        .list_presets()
-        .map_err(|error| format!("failed to load presets: {error}"))?;
+    let mut rows = assets
+        .into_iter()
+        .map(|asset| build_inbox_row(database, &storage_roots, asset))
+        .collect::<Result<Vec<_>, _>>()?;
+    sort_inbox_rows(&mut rows, sort_key);
+    let total = rows.len();
+    let page_assets = rows
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .collect::<Vec<_>>();
 
-    Ok(InboxOverviewData {
-        assets: assets
-            .into_iter()
-            .map(|asset| build_inbox_row(database, &storage_roots, asset))
-            .collect::<Result<Vec<_>, _>>()?,
-        presets: presets
-            .into_iter()
-            .map(|preset| DashboardPreset {
-                id: preset.id.0,
-                name: preset.name,
-                action: preset_action_label(preset.action, preset.favorite_copy_enabled),
-                result: preset.target_path_template,
-            })
-            .collect(),
+    Ok(InboxPageData {
+        assets: page_assets,
+        presets: inbox_presets(database)?,
+        total,
+        offset,
+        limit,
+        has_more: offset.saturating_add(limit) < total,
     })
 }
 
@@ -1907,6 +1987,15 @@ fn inbox_overview(app: tauri::AppHandle) -> Result<InboxOverviewData, String> {
 }
 
 #[tauri::command]
+fn inbox_assets_page(
+    app: tauri::AppHandle,
+    input: InboxPageInput,
+) -> Result<InboxPageData, String> {
+    let context = ensure_ready(&app)?;
+    load_inbox_page(&context.database, input.offset, input.limit, &input.sort_key)
+}
+
+#[tauri::command]
 fn add_storage_root(
     app: tauri::AppHandle,
     input: CreateStorageRootInput,
@@ -2134,6 +2223,7 @@ pub fn run() {
             storage_configuration,
             media_tools_configuration,
             inbox_overview,
+            inbox_assets_page,
             add_storage_root,
             add_watch_folder,
             add_preset,

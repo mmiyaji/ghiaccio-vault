@@ -17,7 +17,7 @@ test('scan action imports a new inbox asset in browser mock mode', async ({ page
 test('storage and preset forms add rows in browser mock mode', async ({ page }) => {
   await page.goto('/')
 
-  await page.getByRole('button', { name: /保管場所/ }).click()
+  await page.getByRole('button', { name: '保管場所と取り込み設定' }).click()
   await page.getByLabel('storage-root-name').fill('Archive NAS')
   await page.getByLabel('storage-root-path').fill('C:/mock/archive-nas')
   await page.getByLabel('storage-root-type').selectOption('Network')
@@ -92,4 +92,13 @@ test('inbox view controls switch layout and slider size', async ({ page }) => {
 
   await expect(page.locator('.thumb-grid')).toBeVisible()
   await expect(page.locator('.thumb-grid')).toHaveAttribute('style', /320px/)
+})
+
+test('inbox loads more assets on demand', async ({ page }) => {
+  await page.goto('/')
+
+  await page.getByRole('button', { name: '未整理一覧' }).click()
+  await expect(page.locator('.asset-tile')).toHaveCount(60)
+  await page.getByRole('button', { name: 'さらに読み込む' }).click()
+  await expect(page.locator('.asset-tile')).toHaveCount(120)
 })
