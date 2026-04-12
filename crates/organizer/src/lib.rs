@@ -18,10 +18,9 @@ pub fn plan_organization(
     preset: &OrganizationPreset,
     requested_at_epoch_ms: u64,
 ) -> anyhow::Result<OrganizationJob> {
-    let file_name = source_instance
-        .path
-        .file_name()
-        .ok_or_else(|| anyhow::anyhow!("asset path has no file name: {:?}", source_instance.path))?;
+    let file_name = source_instance.path.file_name().ok_or_else(|| {
+        anyhow::anyhow!("asset path has no file name: {:?}", source_instance.path)
+    })?;
 
     // Placeholder until path template expansion is implemented.
     let destination_path = PathBuf::from(&preset.target_path_template).join(file_name);

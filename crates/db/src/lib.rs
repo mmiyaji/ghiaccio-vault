@@ -7,7 +7,7 @@ use ghiaccio_core::domain::{
     OrganizationJobStatus, OrganizationPreset, OrganizationPresetId, StorageRoot, StorageRootId,
     VideoAsset, VideoAssetId, VideoMetadata, WatchFolder, WatchFolderId,
 };
-use rusqlite::{params, Connection, OptionalExtension, Row};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::de::DeserializeOwned;
 
 const INITIAL_MIGRATION_VERSION: &str = "0001_initial";
@@ -41,7 +41,10 @@ impl SqliteDatabase {
         }
 
         let connection = Connection::open(location.as_path()).with_context(|| {
-            format!("failed to open sqlite database {}", location.as_path().display())
+            format!(
+                "failed to open sqlite database {}",
+                location.as_path().display()
+            )
         })?;
 
         Self::from_connection(connection)
@@ -115,12 +118,14 @@ fn text_to_enum<T: DeserializeOwned>(value: String) -> anyhow::Result<T> {
 }
 
 fn decode_metadata(value: Option<String>) -> anyhow::Result<Option<VideoMetadata>> {
-    value.map(|json| serde_json::from_str(&json).context("failed to decode metadata json"))
+    value
+        .map(|json| serde_json::from_str(&json).context("failed to decode metadata json"))
         .transpose()
 }
 
 fn encode_metadata(value: &Option<VideoMetadata>) -> anyhow::Result<Option<String>> {
-    value.as_ref()
+    value
+        .as_ref()
         .map(|metadata| serde_json::to_string(metadata).context("failed to encode metadata json"))
         .transpose()
 }
@@ -408,8 +413,11 @@ impl AssetRepository for SqliteDatabase {
         )
         .context("failed to save asset")?;
 
-        tx.execute("DELETE FROM asset_tags WHERE asset_id = ?1", [asset.id.0.clone()])
-            .context("failed to clear asset tags")?;
+        tx.execute(
+            "DELETE FROM asset_tags WHERE asset_id = ?1",
+            [asset.id.0.clone()],
+        )
+        .context("failed to clear asset tags")?;
 
         for tag in &asset.tags {
             tx.execute(
@@ -427,9 +435,11 @@ impl AssetRepository for SqliteDatabase {
         let tags = self.load_tags_for_asset(id)?;
 
         self.connection
-            .query_row("SELECT * FROM assets WHERE id = ?1", [id.0.clone()], |row| {
-                row_to_asset(row, tags.clone())
-            })
+            .query_row(
+                "SELECT * FROM assets WHERE id = ?1",
+                [id.0.clone()],
+                |row| row_to_asset(row, tags.clone()),
+            )
             .optional()
             .context("failed to load asset")
     }
@@ -552,7 +562,10 @@ impl PresetRepository for SqliteDatabase {
                     preset.target_path_template,
                     preset.naming_pattern,
                     enum_to_text(&preset.action)?,
-                    preset.favorite_target_storage_root_id.as_ref().map(|v| v.0.clone()),
+                    preset
+                        .favorite_target_storage_root_id
+                        .as_ref()
+                        .map(|v| v.0.clone()),
                     i64::from(preset.favorite_copy_enabled),
                     encode_tags(&preset.default_tags)?,
                     now,
@@ -596,7 +609,9 @@ impl JobRepository for SqliteDatabase {
                     job.source_path.to_string_lossy().to_string(),
                     job.destination_path.to_string_lossy().to_string(),
                     job.source_storage_root_id.as_ref().map(|v| v.0.clone()),
-                    job.destination_storage_root_id.as_ref().map(|v| v.0.clone()),
+                    job.destination_storage_root_id
+                        .as_ref()
+                        .map(|v| v.0.clone()),
                     job.requested_at_epoch_ms,
                     job.completed_at_epoch_ms,
                     job.error_message,
@@ -784,7 +799,10 @@ mod tests {
         assert_eq!(db.list_pending_jobs()?.len(), 1);
 
         let loaded_asset = db.get_asset(&asset.id)?.context("asset should exist")?;
-        assert_eq!(loaded_asset.tags, vec!["cat".to_string(), "favorite".to_string()]);
+        assert_eq!(
+            loaded_asset.tags,
+            vec!["cat".to_string(), "favorite".to_string()]
+        );
         assert_eq!(db.list_inbox_assets()?.len(), 1);
 
         Ok(())

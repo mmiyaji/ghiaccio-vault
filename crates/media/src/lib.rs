@@ -1,10 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use anyhow::{bail, Context};
-use ghiaccio_core::domain::{
-    ThumbnailArtifact, ThumbnailKind, ThumbnailSource, VideoMetadata,
-};
+use anyhow::{Context, bail};
+use ghiaccio_core::domain::{ThumbnailArtifact, ThumbnailKind, ThumbnailSource, VideoMetadata};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,8 +68,14 @@ impl FfmpegInspector {
         let parsed: FfprobeResult =
             serde_json::from_str(output).context("failed to parse ffprobe json")?;
 
-        let video_stream = parsed.streams.iter().find(|stream| stream.codec_type == Some("video".into()));
-        let audio_stream = parsed.streams.iter().find(|stream| stream.codec_type == Some("audio".into()));
+        let video_stream = parsed
+            .streams
+            .iter()
+            .find(|stream| stream.codec_type == Some("video".into()));
+        let audio_stream = parsed
+            .streams
+            .iter()
+            .find(|stream| stream.codec_type == Some("audio".into()));
 
         let duration_ms = parsed
             .format
@@ -150,7 +154,9 @@ impl MediaInspector for FfmpegInspector {
     fn probe(&self, request: &ProbeRequest) -> anyhow::Result<VideoMetadata> {
         let output = Self::ffprobe_command(&request.input_path)
             .output()
-            .with_context(|| format!("failed to run ffprobe for {}", request.input_path.display()))?;
+            .with_context(|| {
+                format!("failed to run ffprobe for {}", request.input_path.display())
+            })?;
 
         if !output.status.success() {
             bail!(
@@ -166,7 +172,9 @@ impl MediaInspector for FfmpegInspector {
     fn create_thumbnail(&self, request: &ThumbnailRequest) -> anyhow::Result<ThumbnailArtifact> {
         let output = Self::ffmpeg_thumbnail_command(request)
             .output()
-            .with_context(|| format!("failed to run ffmpeg for {}", request.input_path.display()))?;
+            .with_context(|| {
+                format!("failed to run ffmpeg for {}", request.input_path.display())
+            })?;
 
         if !output.status.success() {
             bail!(
@@ -272,6 +280,9 @@ mod tests {
 
         assert_eq!(requests.len(), 3);
         assert_eq!(requests[0].position_ms, Some(2500));
-        assert_eq!(requests[2].output_path, PathBuf::from("thumbs").join("scene-02.jpg"));
+        assert_eq!(
+            requests[2].output_path,
+            PathBuf::from("thumbs").join("scene-02.jpg")
+        );
     }
 }

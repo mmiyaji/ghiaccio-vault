@@ -8,6 +8,8 @@ Primary project brief for future sessions:
 
 - [docs/project-brief.md](/C:/Users/mail/Documents/git/ghiaccio-vault/docs/project-brief.md)
 
+This brief also contains the current UI design policy. Future sessions should follow that before changing dashboard styling.
+
 ## Tooling
 
 - Rust toolchain management: `rustup`
@@ -66,3 +68,4 @@ Current modeling direction:
 - explicit support for local disks, removable drives, and NAS paths
 - logical assets separated from physical file instances
 - SQLite schema bootstrap exists under `crates/db/migrations`
+- desktop dashboard bootstraps first-run example storage roots, watch folders, and presets from SQLite

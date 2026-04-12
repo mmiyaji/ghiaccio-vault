@@ -55,6 +55,57 @@ Why not split into another repository yet:
 - a monorepo is simpler for early-stage iteration
 - separate repos would add unnecessary versioning and release coordination overhead
 
+## Design Direction
+
+The dashboard UI should follow the Digital Agency design direction.
+
+Primary references:
+
+- [Digital Agency Design System](https://design.digital.go.jp/dads/)
+- [Service design / design system](https://www.digital.go.jp/policies/servicedesign/designsystem)
+- [Color palette](https://design.digital.go.jp/dads/foundations/color/color-palette/)
+- [Dashboard design guidebook](https://www.digital.go.jp/resources/dashboard-guidebook)
+- [HTML example components](https://github.com/digital-go-jp/design-system-example-components-html)
+- [React example components](https://github.com/digital-go-jp/design-system-example-components-react)
+
+### Required UI Principles
+
+- Use the full application window. Do not center the whole app inside a narrow marketing-style canvas.
+- Prefer a dashboard layout with a persistent side panel and a main content area.
+- Prioritize information hierarchy, operational clarity, and scannability over visual novelty.
+- Prefer neutral backgrounds, subdued borders, and restrained blue-accent usage.
+- Use dashboard patterns aligned with the Digital Agency guidebook:
+  - notification banners
+  - summary/KPI blocks
+  - tables/data tables
+  - chips/labels for status
+  - step navigation for setup flows
+- Keep components visually calm and administrative rather than promotional.
+
+### Explicitly Avoid
+
+- colorful accent strips on top of cards
+- decorative gradients as a primary visual device
+- landing-page hero composition that wastes large areas of desktop space
+- card-heavy AI-generated dashboard tropes with excessive elevation or ornamental chrome
+- visually loud accent colors outside a limited, purposeful role
+
+### Current UI Interpretation
+
+The current dashboard is intentionally:
+
+- full-width
+- side-panel based
+- table-driven for operational data
+- banner-driven for alerts
+- compatible with later replacement by DADS-like components
+
+Relevant files:
+
+- [apps/desktop/src/App.tsx](/C:/Users/mail/Documents/git/ghiaccio-vault/apps/desktop/src/App.tsx)
+- [apps/desktop/src/App.css](/C:/Users/mail/Documents/git/ghiaccio-vault/apps/desktop/src/App.css)
+- [apps/desktop/src/index.css](/C:/Users/mail/Documents/git/ghiaccio-vault/apps/desktop/src/index.css)
+
 ## Product Boundaries
 
 ### Desktop App Responsibilities
@@ -185,6 +236,10 @@ Already completed:
 - SQLite bootstrap API added via `SqliteDatabase::open`
 - initial `ffprobe` execution, metadata parsing, and scene thumbnail planning added in `crates/media`
 - initial storage-aware dashboard screen added in `apps/desktop/src/App.tsx`
+- dashboard visual direction aligned with Digital Agency design guidance and dashboard guidebook patterns
+- desktop dashboard now reads repository-backed storage roots, watch folders, and presets from SQLite
+- first-run seed data bootstraps example inbox sources, storage targets, and organization presets
+- sidebar navigation now exposes read-only storage and preset views backed by the same SQLite seed data
 
 Current files of interest:
 
@@ -266,11 +321,12 @@ Recommended implementation order:
    - `thumbnails`
    - `organization_presets`
    - `organization_jobs`
-3. Expand `crates/media` with scene thumbnail extraction and thumbnail sizing metadata.
-4. Build the first inbox grid and metadata side panel.
-5. Add preset-based move/copy actions from inbox to organized storage.
-6. Add favorite-copy handling and retry behavior for offline storage.
-7. Add background job execution and failure recovery rules.
+3. Replace example-seeded dashboard data with editable settings screens for storage roots and watch folders.
+4. Expand `crates/media` with scene thumbnail extraction and thumbnail sizing metadata.
+5. Build the first inbox grid and metadata side panel.
+6. Add preset-based move/copy actions from inbox to organized storage.
+7. Add favorite-copy handling and retry behavior for offline storage.
+8. Add background job execution and failure recovery rules.
 
 ## Design Principles For Future Sessions
 
@@ -282,6 +338,7 @@ Recommended implementation order:
 - Avoid overengineering a server architecture before the desktop workflow exists.
 - Model inbox as a logical aggregation of many watch folders.
 - Do not assume one asset has exactly one physical file path.
+- Preserve the current Digital Agency-inspired dashboard direction unless there is an explicit product reason to change it.
 
 ## If You Start A New Session
 
