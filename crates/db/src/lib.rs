@@ -3,8 +3,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use ghiaccio_core::domain::{
-    AssetArea, AssetInstance, AssetInstanceId, OrganizationJob, OrganizationJobId,
-    OrganizationJobStatus, OrganizationPreset, OrganizationPresetId, StorageRoot, StorageRootId,
+    AssetArea, AssetInstance, AssetInstanceId, MediaEnrichmentJob, MediaEnrichmentJobId,
+    OrganizationJob, OrganizationJobId, OrganizationJobStatus, OrganizationPreset,
+    OrganizationPresetId, ScanSession, ScanSessionId, StorageRoot, StorageRootId,
     ThumbnailArtifact, VideoAsset, VideoAssetId, VideoMetadata, WatchFolder, WatchFolderId,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -14,6 +15,8 @@ const INITIAL_MIGRATION_VERSION: &str = "0001_initial";
 const INITIAL_MIGRATION_SQL: &str = include_str!("../migrations/0001_initial.sql");
 const APP_SETTINGS_MIGRATION_VERSION: &str = "0002_app_settings";
 const APP_SETTINGS_MIGRATION_SQL: &str = include_str!("../migrations/0002_app_settings.sql");
+const SCAN_PIPELINE_MIGRATION_VERSION: &str = "0003_scan_pipeline";
+const SCAN_PIPELINE_MIGRATION_SQL: &str = include_str!("../migrations/0003_scan_pipeline.sql");
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DatabaseLocation {
@@ -72,25 +75,41 @@ impl SqliteDatabase {
     }
 
     pub fn apply_migrations(&self) -> anyhow::Result<()> {
-        self.connection
-            .execute_batch(INITIAL_MIGRATION_SQL)
-            .context("failed to execute initial sqlite schema")?;
-        self.connection
-            .execute_batch(APP_SETTINGS_MIGRATION_SQL)
-            .context("failed to execute app settings sqlite schema")?;
+        self.apply_migration(INITIAL_MIGRATION_VERSION, INITIAL_MIGRATION_SQL)
+            .context("failed to apply initial migration")?;
+        self.apply_migration(APP_SETTINGS_MIGRATION_VERSION, APP_SETTINGS_MIGRATION_SQL)
+            .context("failed to apply app settings migration")?;
+        self.apply_migration(SCAN_PIPELINE_MIGRATION_VERSION, SCAN_PIPELINE_MIGRATION_SQL)
+            .context("failed to apply scan pipeline migration")?;
+
+        Ok(())
+    }
+
+    fn apply_migration(&self, version: &str, sql: &str) -> anyhow::Result<()> {
+        let already_applied = self
+            .connection
+            .query_row(
+                "SELECT 1 FROM schema_migrations WHERE version = ?1",
+                [version],
+                |_| Ok(()),
+            )
+            .optional()
+            .context("failed to query schema migration")?
+            .is_some();
+
+        if already_applied {
+            return Ok(());
+        }
 
         self.connection
-            .execute(
-                "INSERT OR IGNORE INTO schema_migrations(version, applied_at_epoch_ms) VALUES (?1, ?2)",
-                (INITIAL_MIGRATION_VERSION, now_epoch_ms()?),
-            )
-            .context("failed to record schema migration")?;
+            .execute_batch(sql)
+            .with_context(|| format!("failed to execute migration {version}"))?;
         self.connection
             .execute(
-                "INSERT OR IGNORE INTO schema_migrations(version, applied_at_epoch_ms) VALUES (?1, ?2)",
-                (APP_SETTINGS_MIGRATION_VERSION, now_epoch_ms()?),
+                "INSERT INTO schema_migrations(version, applied_at_epoch_ms) VALUES (?1, ?2)",
+                (version, now_epoch_ms()?),
             )
-            .context("failed to record app settings migration")?;
+            .with_context(|| format!("failed to record migration {version}"))?;
 
         Ok(())
     }
@@ -230,6 +249,15 @@ pub trait AssetInstanceRepository {
     ) -> anyhow::Result<Vec<AssetInstance>>;
 }
 
+pub trait ScanSessionRepository {
+    fn upsert_scan_session(&self, session: &ScanSession) -> anyhow::Result<()>;
+}
+
+pub trait MediaEnrichmentRepository {
+    fn upsert_media_enrichment_job(&self, job: &MediaEnrichmentJob) -> anyhow::Result<()>;
+    fn list_pending_media_enrichment_jobs(&self) -> anyhow::Result<Vec<MediaEnrichmentJob>>;
+}
+
 pub trait StorageRepository {
     fn list_storage_roots(&self) -> anyhow::Result<Vec<StorageRoot>>;
     fn list_watch_folders(&self) -> anyhow::Result<Vec<WatchFolder>>;
@@ -267,6 +295,46 @@ fn row_to_instance(row: &Row<'_>) -> rusqlite::Result<AssetInstance> {
         status: text_to_enum(row.get("status")?).map_err(to_sql_err)?,
         discovered_at_epoch_ms: row.get("discovered_at_epoch_ms")?,
         created_at_epoch_ms: row.get("created_at_epoch_ms")?,
+        modified_at_epoch_ms: row.get("modified_at_epoch_ms")?,
+        content_signature: row.get("content_signature")?,
+        last_seen_scan_session_id: row
+            .get::<_, Option<String>>("last_seen_scan_session_id")?
+            .map(ScanSessionId),
+    })
+}
+
+fn row_to_scan_session(row: &Row<'_>) -> rusqlite::Result<ScanSession> {
+    Ok(ScanSession {
+        id: ScanSessionId(row.get("id")?),
+        watch_folder_id: row.get::<_, Option<String>>("watch_folder_id")?.map(WatchFolderId),
+        status: text_to_enum(row.get("status")?).map_err(to_sql_err)?,
+        started_at_epoch_ms: row.get("started_at_epoch_ms")?,
+        completed_at_epoch_ms: row.get("completed_at_epoch_ms")?,
+        directories_scanned: row.get("directories_scanned")?,
+        files_scanned: row.get("files_scanned")?,
+        discovered_assets: row.get("discovered_assets")?,
+        changed_assets: row.get("changed_assets")?,
+        unchanged_assets: row.get("unchanged_assets")?,
+        missing_assets: row.get("missing_assets")?,
+        enqueued_media_jobs: row.get("enqueued_media_jobs")?,
+        error_message: row.get("error_message")?,
+    })
+}
+
+fn row_to_media_enrichment_job(row: &Row<'_>) -> rusqlite::Result<MediaEnrichmentJob> {
+    Ok(MediaEnrichmentJob {
+        id: MediaEnrichmentJobId(row.get("id")?),
+        asset_id: VideoAssetId(row.get("asset_id")?),
+        scan_session_id: row
+            .get::<_, Option<String>>("scan_session_id")?
+            .map(ScanSessionId),
+        kind: text_to_enum(row.get("kind")?).map_err(to_sql_err)?,
+        status: text_to_enum(row.get("status")?).map_err(to_sql_err)?,
+        priority: row.get("priority")?,
+        requested_at_epoch_ms: row.get("requested_at_epoch_ms")?,
+        started_at_epoch_ms: row.get("started_at_epoch_ms")?,
+        completed_at_epoch_ms: row.get("completed_at_epoch_ms")?,
+        error_message: row.get("error_message")?,
     })
 }
 
@@ -621,8 +689,9 @@ impl AssetInstanceRepository for SqliteDatabase {
             .execute(
                 "INSERT INTO asset_instances (
                     id, asset_id, storage_root_id, watch_folder_id, path, file_size_bytes, kind, status,
-                    discovered_at_epoch_ms, created_at_epoch_ms, updated_at_epoch_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                    discovered_at_epoch_ms, created_at_epoch_ms, updated_at_epoch_ms,
+                    modified_at_epoch_ms, content_signature, last_seen_scan_session_id
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
                  ON CONFLICT(id) DO UPDATE SET
                     asset_id = excluded.asset_id,
                     storage_root_id = excluded.storage_root_id,
@@ -633,7 +702,10 @@ impl AssetInstanceRepository for SqliteDatabase {
                     status = excluded.status,
                     discovered_at_epoch_ms = excluded.discovered_at_epoch_ms,
                     created_at_epoch_ms = excluded.created_at_epoch_ms,
-                    updated_at_epoch_ms = excluded.updated_at_epoch_ms",
+                    updated_at_epoch_ms = excluded.updated_at_epoch_ms,
+                    modified_at_epoch_ms = excluded.modified_at_epoch_ms,
+                    content_signature = excluded.content_signature,
+                    last_seen_scan_session_id = excluded.last_seen_scan_session_id",
                 params![
                     instance.id.0,
                     instance.asset_id.0,
@@ -646,6 +718,12 @@ impl AssetInstanceRepository for SqliteDatabase {
                     instance.discovered_at_epoch_ms,
                     instance.created_at_epoch_ms,
                     now,
+                    instance.modified_at_epoch_ms,
+                    instance.content_signature,
+                    instance
+                        .last_seen_scan_session_id
+                        .as_ref()
+                        .map(|v| v.0.clone()),
                 ],
             )
             .context("failed to save asset instance")?;
@@ -683,6 +761,109 @@ impl AssetInstanceRepository for SqliteDatabase {
 
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .context("failed to map asset instances")
+    }
+}
+
+impl ScanSessionRepository for SqliteDatabase {
+    fn upsert_scan_session(&self, session: &ScanSession) -> anyhow::Result<()> {
+        self.connection
+            .execute(
+                "INSERT INTO scan_sessions (
+                    id, watch_folder_id, status, started_at_epoch_ms, completed_at_epoch_ms,
+                    directories_scanned, files_scanned, discovered_assets, changed_assets,
+                    unchanged_assets, missing_assets, enqueued_media_jobs, error_message
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                 ON CONFLICT(id) DO UPDATE SET
+                    watch_folder_id = excluded.watch_folder_id,
+                    status = excluded.status,
+                    started_at_epoch_ms = excluded.started_at_epoch_ms,
+                    completed_at_epoch_ms = excluded.completed_at_epoch_ms,
+                    directories_scanned = excluded.directories_scanned,
+                    files_scanned = excluded.files_scanned,
+                    discovered_assets = excluded.discovered_assets,
+                    changed_assets = excluded.changed_assets,
+                    unchanged_assets = excluded.unchanged_assets,
+                    missing_assets = excluded.missing_assets,
+                    enqueued_media_jobs = excluded.enqueued_media_jobs,
+                    error_message = excluded.error_message",
+                params![
+                    session.id.0,
+                    session.watch_folder_id.as_ref().map(|v| v.0.clone()),
+                    enum_to_text(&session.status)?,
+                    session.started_at_epoch_ms,
+                    session.completed_at_epoch_ms,
+                    session.directories_scanned,
+                    session.files_scanned,
+                    session.discovered_assets,
+                    session.changed_assets,
+                    session.unchanged_assets,
+                    session.missing_assets,
+                    session.enqueued_media_jobs,
+                    session.error_message,
+                ],
+            )
+            .context("failed to save scan session")?;
+        Ok(())
+    }
+}
+
+impl MediaEnrichmentRepository for SqliteDatabase {
+    fn upsert_media_enrichment_job(&self, job: &MediaEnrichmentJob) -> anyhow::Result<()> {
+        let now = now_epoch_ms()?;
+        self.connection
+            .execute(
+                "INSERT INTO media_enrichment_jobs (
+                    id, asset_id, scan_session_id, kind, status, priority, requested_at_epoch_ms,
+                    started_at_epoch_ms, completed_at_epoch_ms, error_message, created_at_epoch_ms, updated_at_epoch_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                 ON CONFLICT(id) DO UPDATE SET
+                    asset_id = excluded.asset_id,
+                    scan_session_id = excluded.scan_session_id,
+                    kind = excluded.kind,
+                    status = excluded.status,
+                    priority = excluded.priority,
+                    requested_at_epoch_ms = excluded.requested_at_epoch_ms,
+                    started_at_epoch_ms = excluded.started_at_epoch_ms,
+                    completed_at_epoch_ms = excluded.completed_at_epoch_ms,
+                    error_message = excluded.error_message,
+                    updated_at_epoch_ms = excluded.updated_at_epoch_ms",
+                params![
+                    job.id.0,
+                    job.asset_id.0,
+                    job.scan_session_id.as_ref().map(|v| v.0.clone()),
+                    enum_to_text(&job.kind)?,
+                    enum_to_text(&job.status)?,
+                    job.priority,
+                    job.requested_at_epoch_ms,
+                    job.started_at_epoch_ms,
+                    job.completed_at_epoch_ms,
+                    job.error_message,
+                    now,
+                    now,
+                ],
+            )
+            .context("failed to save media enrichment job")?;
+        Ok(())
+    }
+
+    fn list_pending_media_enrichment_jobs(&self) -> anyhow::Result<Vec<MediaEnrichmentJob>> {
+        let queued = enum_to_text(&ghiaccio_core::domain::MediaEnrichmentJobStatus::Queued)?;
+        let running = enum_to_text(&ghiaccio_core::domain::MediaEnrichmentJobStatus::Running)?;
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT * FROM media_enrichment_jobs
+                 WHERE status IN (?1, ?2)
+                 ORDER BY priority DESC, requested_at_epoch_ms ASC",
+            )
+            .context("failed to prepare media enrichment query")?;
+
+        let rows = statement
+            .query_map(params![queued, running], row_to_media_enrichment_job)
+            .context("failed to query media enrichment jobs")?;
+
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .context("failed to map media enrichment jobs")
     }
 }
 
@@ -937,6 +1118,9 @@ mod tests {
             status: AssetInstanceStatus::Present,
             discovered_at_epoch_ms: 10,
             created_at_epoch_ms: 10,
+            modified_at_epoch_ms: Some(10),
+            content_signature: Some("12345:10".into()),
+            last_seen_scan_session_id: None,
         }
     }
 

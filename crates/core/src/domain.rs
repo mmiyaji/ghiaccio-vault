@@ -26,6 +26,12 @@ pub struct OrganizationPresetId(pub String);
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct OrganizationJobId(pub String);
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ScanSessionId(pub String);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct MediaEnrichmentJobId(pub String);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MetadataStatus {
     Missing,
@@ -55,6 +61,28 @@ pub enum OrganizationJobStatus {
 pub enum OrganizationActionKind {
     Move,
     Copy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScanSessionStatus {
+    Running,
+    Completed,
+    Cancelled,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MediaEnrichmentJobKind {
+    HydrateAsset,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MediaEnrichmentJobStatus {
+    Queued,
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,6 +213,9 @@ pub struct AssetInstance {
     pub status: AssetInstanceStatus,
     pub discovered_at_epoch_ms: u64,
     pub created_at_epoch_ms: u64,
+    pub modified_at_epoch_ms: Option<u64>,
+    pub content_signature: Option<String>,
+    pub last_seen_scan_session_id: Option<ScanSessionId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -229,6 +260,37 @@ pub struct OrganizationJob {
     pub source_storage_root_id: Option<StorageRootId>,
     pub destination_storage_root_id: Option<StorageRootId>,
     pub requested_at_epoch_ms: u64,
+    pub completed_at_epoch_ms: Option<u64>,
+    pub error_message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanSession {
+    pub id: ScanSessionId,
+    pub watch_folder_id: Option<WatchFolderId>,
+    pub status: ScanSessionStatus,
+    pub started_at_epoch_ms: u64,
+    pub completed_at_epoch_ms: Option<u64>,
+    pub directories_scanned: u64,
+    pub files_scanned: u64,
+    pub discovered_assets: u64,
+    pub changed_assets: u64,
+    pub unchanged_assets: u64,
+    pub missing_assets: u64,
+    pub enqueued_media_jobs: u64,
+    pub error_message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaEnrichmentJob {
+    pub id: MediaEnrichmentJobId,
+    pub asset_id: VideoAssetId,
+    pub scan_session_id: Option<ScanSessionId>,
+    pub kind: MediaEnrichmentJobKind,
+    pub status: MediaEnrichmentJobStatus,
+    pub priority: i32,
+    pub requested_at_epoch_ms: u64,
+    pub started_at_epoch_ms: Option<u64>,
     pub completed_at_epoch_ms: Option<u64>,
     pub error_message: Option<String>,
 }

@@ -195,6 +195,7 @@ ghiaccio-vault/
     organizer/            Organization planning boundary
   docs/
     project-brief.md      This handoff document
+    scan-strategy.md      Target design for inventory scan and thumbnail pipeline
 ```
 
 Intended near-future structure:
@@ -218,6 +219,29 @@ The most important modeling decision is this:
 - `VideoAsset` is logical
 - `AssetInstance` is physical
 - `StorageRoot` and `WatchFolder` define where files live and how they enter the inbox
+
+## Scan And Enrichment Direction
+
+The target scan model is documented in:
+
+- [docs/scan-strategy.md](/C:/Users/mail/Documents/git/ghiaccio-vault/docs/scan-strategy.md)
+
+Future sessions should follow that document when changing:
+
+- recursive scan behavior
+- DB indexing of discovered files
+- changed/missing file handling
+- metadata extraction
+- thumbnail generation
+- cancellation support
+- progress and ETA reporting
+
+The important architectural direction is:
+
+- separate lightweight inventory scan from heavy media enrichment
+- avoid running `ffprobe` / `ffmpeg` inline during directory traversal by default
+- use queue-driven enrichment for metadata, primary thumbnails, and scene thumbnails
+- preserve partial progress on cancellation
 
 ## Current Implementation State
 
@@ -253,6 +277,8 @@ Already completed:
 - desktop shell now seeds demo files under app data so queued move/copy jobs can be executed locally
 - organization jobs now support queueing, execution, copy-for-favorite behavior, and asset history recording
 - desktop shell now supports `scan_all_watch_folders` to import newly discovered video files into inbox
+- recursive scan now records a `scan session`, performs lightweight inventory-only indexing, and queues media enrichment work instead of probing media inline during traversal
+- `regenerate_missing_media` now processes queued media enrichment jobs before falling back to ad hoc regeneration
 - browser-mode mock bridge exists in the frontend so Playwright can verify UI flows without a live Tauri bridge
 - Playwright E2E coverage exists for dashboard load, scanning, settings creation, preset queueing, and job execution
 - storage settings now explain the relationship between `保管場所` → `取り込みフォルダ` → `未整理一覧` directly in the UI

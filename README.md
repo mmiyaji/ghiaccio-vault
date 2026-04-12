@@ -7,8 +7,10 @@ Windows-first video organizer built with Rust.
 Primary project brief for future sessions:
 
 - [docs/project-brief.md](/C:/Users/mail/Documents/git/ghiaccio-vault/docs/project-brief.md)
+- [docs/scan-strategy.md](/C:/Users/mail/Documents/git/ghiaccio-vault/docs/scan-strategy.md)
 
 This brief also contains the current UI design policy. Future sessions should follow that before changing dashboard styling.
+Use the scan strategy document before changing inventory scan, thumbnail generation, progress reporting, or cancellation behavior.
 
 ## Tooling
 

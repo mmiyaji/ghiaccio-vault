@@ -7,15 +7,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ghiaccio_core::domain::{
     AssetArea, AssetInstance, AssetInstanceId, AssetInstanceKind, AssetInstanceStatus,
-    MetadataStatus, OrganizationActionKind, OrganizationJob, OrganizationJobId,
-    OrganizationJobStatus, OrganizationPreset, OrganizationPresetId, RetentionClass, ReviewStatus,
-    ScanMode, StorageAvailability, StorageRole, StorageRoot, StorageRootId, StorageType,
-    ThumbnailArtifact, ThumbnailKind, ThumbnailSource, ThumbnailStatus, VideoAsset, VideoAssetId,
-    VideoMetadata, WatchFolder, WatchFolderId,
+    MediaEnrichmentJob, MediaEnrichmentJobId, MediaEnrichmentJobKind,
+    MediaEnrichmentJobStatus, MetadataStatus, OrganizationActionKind, OrganizationJob,
+    OrganizationJobId, OrganizationJobStatus, OrganizationPreset, OrganizationPresetId,
+    RetentionClass, ReviewStatus, ScanMode, ScanSession, ScanSessionId, ScanSessionStatus,
+    StorageAvailability, StorageRole, StorageRoot, StorageRootId, StorageType, ThumbnailArtifact,
+    ThumbnailKind, ThumbnailSource, ThumbnailStatus, VideoAsset, VideoAssetId, VideoMetadata,
+    WatchFolder, WatchFolderId,
 };
 use ghiaccio_db::{
-    AssetInstanceRepository, AssetRepository, DatabaseLocation, JobRepository, PresetRepository,
-    SettingsRepository, SqliteDatabase, StorageRepository, ThumbnailRepository,
+    AssetInstanceRepository, AssetRepository, DatabaseLocation, JobRepository,
+    MediaEnrichmentRepository, PresetRepository, ScanSessionRepository, SettingsRepository,
+    SqliteDatabase, StorageRepository, ThumbnailRepository,
 };
 use ghiaccio_media::{FfmpegInspector, FfmpegPaths, MediaInspector, ProbeRequest, ThumbnailRequest};
 use ghiaccio_organizer::{plan_destination_relative_path, plan_organization};
@@ -786,6 +789,9 @@ fn seed_demo_state(database: &SqliteDatabase, app_data_dir: &Path) -> Result<(),
                 status: AssetInstanceStatus::Present,
                 discovered_at_epoch_ms: 1_744_292_400_000,
                 created_at_epoch_ms: 1_744_292_400_000,
+                modified_at_epoch_ms: Some(1_744_292_400_000),
+                content_signature: Some("154000000:1744292400000".into()),
+                last_seen_scan_session_id: None,
             },
         ),
         (
@@ -825,6 +831,9 @@ fn seed_demo_state(database: &SqliteDatabase, app_data_dir: &Path) -> Result<(),
                 status: AssetInstanceStatus::Present,
                 discovered_at_epoch_ms: 1_744_295_100_000,
                 created_at_epoch_ms: 1_744_295_100_000,
+                modified_at_epoch_ms: Some(1_744_295_100_000),
+                content_signature: Some("460000000:1744295100000".into()),
+                last_seen_scan_session_id: None,
             },
         ),
         (
@@ -864,6 +873,9 @@ fn seed_demo_state(database: &SqliteDatabase, app_data_dir: &Path) -> Result<(),
                 status: AssetInstanceStatus::Present,
                 discovered_at_epoch_ms: 1_744_300_500_000,
                 created_at_epoch_ms: 1_744_300_500_000,
+                modified_at_epoch_ms: Some(1_744_300_500_000),
+                content_signature: Some("1800000000:1744300500000".into()),
+                last_seen_scan_session_id: None,
             },
         ),
     ];
@@ -1344,24 +1356,48 @@ fn save_generated_thumbnails(
         .map_err(|error| format!("failed to save thumbnails: {error}"))
 }
 
-fn ingest_video_file(
+fn modified_epoch_ms(metadata: &fs::Metadata) -> Option<u64> {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|value| value.duration_since(UNIX_EPOCH).ok())
+        .map(|value| value.as_millis() as u64)
+}
+
+fn content_signature(file_size_bytes: u64, modified_at_epoch_ms: Option<u64>) -> String {
+    format!("{file_size_bytes}:{}", modified_at_epoch_ms.unwrap_or(0))
+}
+
+fn queue_media_enrichment_job(
     database: &SqliteDatabase,
-    app_data_dir: &Path,
-    inspector: &FfmpegInspector,
+    asset_id: &VideoAssetId,
+    scan_session_id: &ScanSessionId,
+    priority: i32,
+) -> Result<(), String> {
+    let job = MediaEnrichmentJob {
+        id: MediaEnrichmentJobId(format!("media-{}", asset_id.0)),
+        asset_id: asset_id.clone(),
+        scan_session_id: Some(scan_session_id.clone()),
+        kind: MediaEnrichmentJobKind::HydrateAsset,
+        status: MediaEnrichmentJobStatus::Queued,
+        priority,
+        requested_at_epoch_ms: now_epoch_ms(),
+        started_at_epoch_ms: None,
+        completed_at_epoch_ms: None,
+        error_message: None,
+    };
+    database
+        .upsert_media_enrichment_job(&job)
+        .map_err(|error| format!("failed to enqueue media enrichment job: {error}"))
+}
+
+fn inventory_video_file(
+    database: &SqliteDatabase,
     watch_folder: &WatchFolder,
     file_path: &Path,
-) -> Result<bool, String> {
-    let known_paths = database
-        .list_all_instances()
-        .map_err(|error| format!("failed to list existing instances: {error}"))?
-        .into_iter()
-        .map(|instance| instance.path)
-        .collect::<HashSet<_>>();
-
-    if known_paths.contains(file_path) {
-        return Ok(false);
-    }
-
+    existing_instances_by_path: &std::collections::HashMap<PathBuf, AssetInstance>,
+    scan_session_id: &ScanSessionId,
+) -> Result<&'static str, String> {
     let storage_root = find_storage_root(database, &watch_folder.storage_root_id.0)?;
     let file_name = file_path
         .file_name()
@@ -1377,19 +1413,54 @@ fn ingest_video_file(
             file_path.display()
         )
     })?;
+    let modified_at_epoch_ms = modified_epoch_ms(&file_metadata);
+    let signature = content_signature(file_metadata.len(), modified_at_epoch_ms);
+
+    if let Some(existing_instance) = existing_instances_by_path.get(file_path) {
+        let previous_signature = existing_instance.content_signature.clone();
+        let previous_modified_at = existing_instance.modified_at_epoch_ms;
+        let mut instance = existing_instance.clone();
+        instance.file_size_bytes = file_metadata.len();
+        instance.modified_at_epoch_ms = modified_at_epoch_ms;
+        instance.content_signature = Some(signature.clone());
+        instance.last_seen_scan_session_id = Some(scan_session_id.clone());
+        instance.status = AssetInstanceStatus::Present;
+        database
+            .upsert_instance(&instance)
+            .map_err(|error| format!("failed to update existing asset instance: {error}"))?;
+
+        let is_changed = previous_signature.as_deref() != Some(signature.as_str())
+            || previous_modified_at != modified_at_epoch_ms;
+
+        if is_changed {
+            let mut asset = find_asset(database, &existing_instance.asset_id.0)?;
+            asset.metadata_status = MetadataStatus::Queued;
+            asset.thumbnail_status = ThumbnailStatus::Queued;
+            database
+                .upsert_asset(&asset)
+                .map_err(|error| format!("failed to queue changed asset: {error}"))?;
+            queue_media_enrichment_job(database, &asset.id, scan_session_id, 100)?;
+            database
+                .record_history_event(
+                    &asset.id,
+                    "asset_changed_detected",
+                    Some(
+                        &json!({
+                            "watchFolderId": watch_folder.id.0,
+                            "path": file_path.display().to_string(),
+                            "signature": signature
+                        })
+                        .to_string(),
+                    ),
+                )
+                .map_err(|error| format!("failed to record changed scan history: {error}"))?;
+            return Ok("changed");
+        }
+
+        return Ok("unchanged");
+    }
 
     let asset_id = VideoAssetId(make_id("asset", &format!("{file_stem}-{}", now_epoch_ms())));
-    let probe_result = inspector.probe(&ProbeRequest {
-        input_path: file_path.to_path_buf(),
-    });
-
-    let (metadata_status, metadata) = match probe_result {
-        Ok(metadata) => (MetadataStatus::Ready, Some(metadata)),
-        Err(_) => (MetadataStatus::Failed, None),
-    };
-
-    let (thumbnails, primary_thumbnail_id, thumbnail_status) =
-        generate_thumbnail_set(inspector, app_data_dir, &asset_id, file_path, &metadata, None);
 
     let asset = VideoAsset {
         id: asset_id.clone(),
@@ -1398,10 +1469,10 @@ fn ingest_video_file(
         retention_class: RetentionClass::Normal,
         imported_at_epoch_ms: now_epoch_ms(),
         last_reviewed_at_epoch_ms: None,
-        metadata_status,
-        thumbnail_status,
-        metadata,
-        primary_thumbnail_id,
+        metadata_status: MetadataStatus::Queued,
+        thumbnail_status: ThumbnailStatus::Queued,
+        metadata: None,
+        primary_thumbnail_id: None,
         tags: vec![],
         rating: None,
         comment: Some(format!("Imported from {}", storage_root.name)),
@@ -1417,15 +1488,18 @@ fn ingest_video_file(
         status: AssetInstanceStatus::Present,
         discovered_at_epoch_ms: now_epoch_ms(),
         created_at_epoch_ms: now_epoch_ms(),
+        modified_at_epoch_ms,
+        content_signature: Some(signature.clone()),
+        last_seen_scan_session_id: Some(scan_session_id.clone()),
     };
 
     database
         .upsert_asset(&asset)
         .map_err(|error| format!("failed to save imported asset: {error}"))?;
-    save_generated_thumbnails(database, &asset_id, &thumbnails)?;
     database
         .upsert_instance(&instance)
         .map_err(|error| format!("failed to save imported asset instance: {error}"))?;
+    queue_media_enrichment_job(database, &asset.id, scan_session_id, 200)?;
     database
         .record_history_event(
             &asset_id,
@@ -1440,19 +1514,45 @@ fn ingest_video_file(
         )
         .map_err(|error| format!("failed to record scan history: {error}"))?;
 
-    Ok(true)
+    Ok("new")
 }
 
 fn scan_all_watch_folders_internal(
     database: &SqliteDatabase,
-    app_data_dir: &Path,
+    _app_data_dir: &Path,
 ) -> Result<OperationResult, String> {
-    let inspector = media_inspector_from_settings(database)?;
+    let scan_session_id = ScanSessionId(format!("scan-{}", now_epoch_ms()));
+    let mut session = ScanSession {
+        id: scan_session_id.clone(),
+        watch_folder_id: None,
+        status: ScanSessionStatus::Running,
+        started_at_epoch_ms: now_epoch_ms(),
+        completed_at_epoch_ms: None,
+        directories_scanned: 0,
+        files_scanned: 0,
+        discovered_assets: 0,
+        changed_assets: 0,
+        unchanged_assets: 0,
+        missing_assets: 0,
+        enqueued_media_jobs: 0,
+        error_message: None,
+    };
+    database
+        .upsert_scan_session(&session)
+        .map_err(|error| format!("failed to create scan session: {error}"))?;
+
     let watch_folders = database
         .list_watch_folders()
         .map_err(|error| format!("failed to load watch folders: {error}"))?;
-    let mut scanned_files = 0usize;
-    let mut imported_assets = 0usize;
+    let existing_instances = database
+        .list_all_instances()
+        .map_err(|error| format!("failed to load existing instances: {error}"))?;
+    let existing_instances_by_path = existing_instances
+        .iter()
+        .cloned()
+        .map(|instance| (instance.path.clone(), instance))
+        .collect::<std::collections::HashMap<_, _>>();
+    let mut seen_paths = HashSet::new();
 
     for watch_folder in watch_folders
         .into_iter()
@@ -1463,16 +1563,61 @@ fn scan_all_watch_folders_internal(
         }
         let mut files = Vec::new();
         collect_video_files(&watch_folder.path, &mut files)?;
-        scanned_files += files.len();
+        session.files_scanned += files.len() as u64;
         for file_path in files {
-            if ingest_video_file(database, app_data_dir, &inspector, &watch_folder, &file_path)? {
-                imported_assets += 1;
+            seen_paths.insert(file_path.clone());
+            match inventory_video_file(
+                database,
+                &watch_folder,
+                &file_path,
+                &existing_instances_by_path,
+                &scan_session_id,
+            )? {
+                "new" => {
+                    session.discovered_assets += 1;
+                    session.enqueued_media_jobs += 1;
+                }
+                "changed" => {
+                    session.changed_assets += 1;
+                    session.enqueued_media_jobs += 1;
+                }
+                _ => {
+                    session.unchanged_assets += 1;
+                }
             }
         }
+        session.directories_scanned += 1;
     }
 
+    for instance in existing_instances {
+        if instance.watch_folder_id.is_none() || seen_paths.contains(&instance.path) {
+            continue;
+        }
+        let mut missing_instance = instance.clone();
+        missing_instance.status = AssetInstanceStatus::Missing;
+        missing_instance.last_seen_scan_session_id = Some(scan_session_id.clone());
+        database
+            .upsert_instance(&missing_instance)
+            .map_err(|error| format!("failed to mark missing instance: {error}"))?;
+        session.missing_assets += 1;
+    }
+
+    session.status = ScanSessionStatus::Completed;
+    session.completed_at_epoch_ms = Some(now_epoch_ms());
+    database
+        .upsert_scan_session(&session)
+        .map_err(|error| format!("failed to finalize scan session: {error}"))?;
+
     Ok(OperationResult {
-        message: format!("Scanned {scanned_files} files / imported {imported_assets} assets"),
+        message: format!(
+            "Scanned {} files / new {} / changed {} / unchanged {} / missing {} / queued {} media job(s)",
+            session.files_scanned,
+            session.discovered_assets,
+            session.changed_assets,
+            session.unchanged_assets,
+            session.missing_assets,
+            session.enqueued_media_jobs
+        ),
     })
 }
 
@@ -1566,6 +1711,45 @@ fn regenerate_missing_media_internal(
     database: &SqliteDatabase,
     app_data_dir: &Path,
 ) -> Result<OperationResult, String> {
+    let queued_jobs = database
+        .list_pending_media_enrichment_jobs()
+        .map_err(|error| format!("failed to load media enrichment queue: {error}"))?;
+
+    if !queued_jobs.is_empty() {
+        let mut processed = 0usize;
+        for mut job in queued_jobs {
+            job.status = MediaEnrichmentJobStatus::Running;
+            job.started_at_epoch_ms = Some(now_epoch_ms());
+            database
+                .upsert_media_enrichment_job(&job)
+                .map_err(|error| format!("failed to mark media job running: {error}"))?;
+
+            match regenerate_asset_media_internal(database, app_data_dir, &job.asset_id.0) {
+                Ok(_) => {
+                    job.status = MediaEnrichmentJobStatus::Succeeded;
+                    job.completed_at_epoch_ms = Some(now_epoch_ms());
+                    job.error_message = None;
+                    database
+                        .upsert_media_enrichment_job(&job)
+                        .map_err(|error| format!("failed to mark media job succeeded: {error}"))?;
+                    processed += 1;
+                }
+                Err(error_message) => {
+                    job.status = MediaEnrichmentJobStatus::Failed;
+                    job.completed_at_epoch_ms = Some(now_epoch_ms());
+                    job.error_message = Some(error_message);
+                    database
+                        .upsert_media_enrichment_job(&job)
+                        .map_err(|error| format!("failed to mark media job failed: {error}"))?;
+                }
+            }
+        }
+
+        return Ok(OperationResult {
+            message: format!("Processed {processed} queued media job(s)"),
+        });
+    }
+
     let assets = database
         .list_inbox_assets()
         .map_err(|error| format!("failed to load inbox assets: {error}"))?;
@@ -2316,6 +2500,9 @@ fn run_pending_jobs_internal(database: &SqliteDatabase) -> Result<JobExecutionRe
                         status: AssetInstanceStatus::Present,
                         discovered_at_epoch_ms: now_epoch_ms(),
                         created_at_epoch_ms: now_epoch_ms(),
+                        modified_at_epoch_ms: None,
+                        content_signature: None,
+                        last_seen_scan_session_id: None,
                     };
                     database
                         .upsert_instance(&new_instance)
