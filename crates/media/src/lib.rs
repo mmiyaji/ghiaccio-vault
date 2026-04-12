@@ -24,6 +24,12 @@ pub struct ThumbnailRequest {
     pub position_ms: Option<u64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SceneThumbnailPlan {
+    pub count: usize,
+    pub positions_ms: Vec<u64>,
+}
+
 pub trait MediaInspector {
     fn backend(&self) -> MediaBackend;
     fn probe(&self, request: &ProbeRequest) -> anyhow::Result<VideoMetadata>;
@@ -96,6 +102,43 @@ impl FfmpegInspector {
             bitrate,
             raw_probe_json: Some(output.to_owned()),
         })
+    }
+
+    pub fn plan_scene_thumbnails(duration_ms: u64, count: usize) -> SceneThumbnailPlan {
+        if duration_ms == 0 || count == 0 {
+            return SceneThumbnailPlan {
+                count: 0,
+                positions_ms: Vec::new(),
+            };
+        }
+
+        let slots = count as u64 + 1;
+        let positions_ms = (1..=count)
+            .map(|index| ((duration_ms as f64) * (index as f64 / slots as f64)).round() as u64)
+            .collect::<Vec<_>>();
+
+        SceneThumbnailPlan {
+            count,
+            positions_ms,
+        }
+    }
+
+    pub fn build_scene_thumbnail_requests(
+        input_path: &Path,
+        output_dir: &Path,
+        duration_ms: u64,
+        count: usize,
+    ) -> Vec<ThumbnailRequest> {
+        Self::plan_scene_thumbnails(duration_ms, count)
+            .positions_ms
+            .into_iter()
+            .enumerate()
+            .map(|(index, position_ms)| ThumbnailRequest {
+                input_path: input_path.to_path_buf(),
+                output_path: output_dir.join(format!("scene-{index:02}.jpg")),
+                position_ms: Some(position_ms),
+            })
+            .collect()
     }
 }
 
@@ -210,5 +253,25 @@ mod tests {
     #[test]
     fn formats_thumbnail_seek_position() {
         assert_eq!(format_seconds(12345), "12.345");
+    }
+
+    #[test]
+    fn plans_evenly_distributed_scene_thumbnails() {
+        let plan = FfmpegInspector::plan_scene_thumbnails(12_000, 4);
+        assert_eq!(plan.positions_ms, vec![2400, 4800, 7200, 9600]);
+    }
+
+    #[test]
+    fn builds_scene_thumbnail_requests() {
+        let requests = FfmpegInspector::build_scene_thumbnail_requests(
+            Path::new("input.mp4"),
+            Path::new("thumbs"),
+            10_000,
+            3,
+        );
+
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].position_ms, Some(2500));
+        assert_eq!(requests[2].output_path, PathBuf::from("thumbs").join("scene-02.jpg"));
     }
 }

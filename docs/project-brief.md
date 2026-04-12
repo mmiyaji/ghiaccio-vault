@@ -183,7 +183,7 @@ Already completed:
 - domain model revised to support multiple inbox sources, NAS paths, and multi-instance assets
 - initial SQLite schema added in `crates/db/migrations/0001_initial.sql`
 - SQLite bootstrap API added via `SqliteDatabase::open`
-- initial `ffprobe` execution and metadata parsing added in `crates/media`
+- initial `ffprobe` execution, metadata parsing, and scene thumbnail planning added in `crates/media`
 
 Current files of interest:
 
