@@ -1,22 +1,27 @@
 :root {
-  --text: #373334;
-  --text-h: #181312;
-  --muted-strong: #6b5d56;
-  --bg: #efe6da;
-  --panel: rgba(250, 246, 240, 0.82);
-  --border: rgba(55, 47, 43, 0.14);
-  --status-bg: rgba(117, 160, 126, 0.12);
-  --status-border: rgba(117, 160, 126, 0.25);
+  --text: #333333;
+  --text-h: #1f1f1f;
+  --muted-strong: #5f6368;
+  --bg: #f8f9fa;
+  --panel: #ffffff;
+  --panel-muted: #f1f3f5;
+  --border: #d0d7de;
+  --border-strong: #b8c0c8;
+  --status-bg: #eef6ff;
+  --status-border: #8cb4e8;
+  --accent: #005ac2;
+  --accent-hover: #00479a;
+  --accent-soft: #e8f0fe;
+  --success-soft: #edf7ed;
   --shadow:
-    rgba(93, 65, 44, 0.12) 0 24px 60px -28px,
-    rgba(30, 18, 12, 0.12) 0 18px 24px -20px;
+    rgba(15, 23, 42, 0.06) 0 1px 2px 0,
+    rgba(15, 23, 42, 0.04) 0 4px 12px -4px;
 
-  --sans: 'Segoe UI', 'Yu Gothic UI', sans-serif;
-  --heading: Georgia, 'Times New Roman', serif;
+  --sans: 'BIZ UDPGothic', 'Yu Gothic UI', 'Segoe UI', sans-serif;
+  --heading: 'BIZ UDPGothic', 'Yu Gothic UI', 'Segoe UI', sans-serif;
   --mono: ui-monospace, Consolas, monospace;
 
-  font: 18px/145% var(--sans);
-  letter-spacing: 0.18px;
+  font: 16px/1.6 var(--sans);
   color: var(--text);
   background: var(--bg);
   font-synthesis: none;
@@ -30,8 +35,8 @@
 }
 
 #root {
-  width: min(1200px, 100%);
-  margin: 0 auto;
+  width: 100%;
+  margin: 0;
   min-height: 100svh;
   box-sizing: border-box;
 }
@@ -40,35 +45,40 @@ body {
   margin: 0;
   min-width: 320px;
   min-height: 100vh;
-  background:
-    radial-gradient(circle at top, rgba(255, 255, 255, 0.72), transparent 35%),
-    linear-gradient(180deg, #f6f0e8 0%, #efe6da 100%);
+  background: var(--bg);
 }
 
 h1,
 h2,
 h3 {
   font-family: var(--heading);
-  font-weight: 600;
+  font-weight: 700;
   color: var(--text-h);
 }
 
 h1 {
-  font-size: clamp(2.6rem, 6vw, 4.8rem);
-  line-height: 0.98;
-  letter-spacing: -0.04em;
-  margin: 10px 0 18px;
+  font-size: clamp(2rem, 4vw, 2.75rem);
+  line-height: 1.2;
+  letter-spacing: 0;
+  margin: 8px 0 16px;
 }
 h2 {
-  font-size: 1.55rem;
-  line-height: 1.1;
-  margin: 10px 0 12px;
+  font-size: 1.5rem;
+  line-height: 1.35;
+  margin: 8px 0 12px;
 }
 h3 {
-  font-size: 1.1rem;
+  font-size: 1.0625rem;
   margin: 0 0 8px;
 }
 
 p {
   margin: 0;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
 }

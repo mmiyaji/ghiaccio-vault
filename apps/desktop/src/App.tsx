@@ -14,47 +14,52 @@ const watchSources = [
     path: '\\\\nas\\videos\\incoming',
     mode: 'Scheduled scan',
     status: 'Online',
+    assets: '248件',
   },
   {
     name: 'Capture SSD',
     path: 'D:\\capture\\drop',
     mode: 'File watch',
     status: 'Online',
+    assets: '56件',
   },
   {
     name: 'Archive USB',
     path: 'F:\\camera-dump',
     mode: 'Manual',
-    status: 'Offline safe',
+    status: 'Needs check',
+    assets: '接続待ち',
   },
 ]
 
 const storageTargets = [
   {
     name: 'Library',
-    note: 'Primary organized storage',
+    note: '主保存先',
     path: 'E:\\vault\\library\\{category}\\{yyyy}\\{mm}',
+    policy: '移動',
   },
   {
     name: 'Favorites Mirror',
-    note: 'Copy-only protected storage',
+    note: 'お気に入り保全先',
     path: 'G:\\vault-favorites\\{yyyy}\\{mm}',
+    policy: '複製',
   },
 ]
 
 const presets = [
   {
-    name: 'Sort by shoot date',
+    name: '撮影日で整理',
     action: 'Move',
     result: '{yyyy}/{mm}/{dd}',
   },
   {
-    name: 'Keep favorite copy',
+    name: 'お気に入りを複製',
     action: 'Move + Copy',
     result: 'Library + Favorites Mirror',
   },
   {
-    name: 'Inbox hold',
+    name: '保留',
     action: 'Tag only',
     result: 'Deferred review',
   },
@@ -100,16 +105,32 @@ function App() {
 
   return (
     <main className="app-shell">
-      <section className="hero-panel">
-        <p className="eyebrow">Ghiaccio Vault</p>
-        <h1>Logical inbox, many storages, one triage surface.</h1>
-        <p className="lead">
-          This first screen is the operator view for a storage-aware organizer:
-          many watch folders feed one inbox, every video can keep backup copies,
-          and sorting rules land assets into structured library paths.
-        </p>
-        <div className="status-card">
-          <span className="status-label">Desktop status</span>
+      <aside className="sidebar">
+        <div className="sidebar-head">
+          <p className="eyebrow">ダッシュボード</p>
+          <h1>Ghiaccio Vault</h1>
+          <p className="lead">
+            複数のストレージや NAS 上の未整理動画を集約し、ルールに沿って整理するための初期画面です。
+          </p>
+        </div>
+
+        <nav className="sidebar-nav" aria-label="主要メニュー">
+          <button type="button" className="nav-item active">
+            ダッシュボード
+          </button>
+          <button type="button" className="nav-item">
+            未整理一覧
+          </button>
+          <button type="button" className="nav-item">
+            ストレージ設定
+          </button>
+          <button type="button" className="nav-item">
+            整理プリセット
+          </button>
+        </nav>
+
+        <div className="status-card sidebar-status">
+          <span className="status-label">デスクトップ状態</span>
           <strong>{summary}</strong>
           {bootstrap ? (
             <div className="status-meta">
@@ -119,104 +140,201 @@ function App() {
             </div>
           ) : null}
         </div>
-        <div className="hero-actions">
+
+        <div className="sidebar-actions">
           <button type="button" className="button primary">
-            Add watch folder
+            未整理フォルダを追加
           </button>
           <button type="button" className="button secondary">
-            Open library rules
+            設定
           </button>
         </div>
-      </section>
+      </aside>
 
-      <section className="grid">
-        <article className="panel accent">
-          <span className="panel-kicker">Watch Sources</span>
-          <h2>Logical inbox across local disks and NAS</h2>
-          <p className="panel-copy">
-            Inbox is not a single folder. It is a merged review queue sourced
-            from many watch folders with different scan policies.
-          </p>
-          <div className="source-list">
-            {watchSources.map((source) => (
-              <div key={source.path} className="source-row">
-                <div>
-                  <strong>{source.name}</strong>
-                  <p>{source.path}</p>
-                </div>
-                <div className="source-meta">
-                  <span>{source.mode}</span>
-                  <span>{source.status}</span>
-                </div>
-              </div>
-            ))}
-          </div>
-        </article>
-        <article className="panel warm">
-          <span className="panel-kicker">Storage Strategy</span>
-          <h2>Structured targets and protected copies</h2>
-          <p className="panel-copy">
-            Organized storage uses path templates. Favorites can keep an extra
-            copy in separate backup storage instead of sharing the same disk.
-          </p>
-          <div className="target-stack">
-            {storageTargets.map((target) => (
-              <div key={target.name} className="target-card">
-                <strong>{target.name}</strong>
-                <span>{target.note}</span>
-                <code>{target.path}</code>
-              </div>
-            ))}
-          </div>
-        </article>
-        <article className="panel">
-          <span className="panel-kicker">Preset Console</span>
-          <h2>Single-action sort decisions</h2>
-          <div className="preset-list">
-            {presets.map((preset) => (
-              <div key={preset.name} className="preset-row">
-                <div>
-                  <strong>{preset.name}</strong>
-                  <p>{preset.result}</p>
-                </div>
-                <span className="pill">{preset.action}</span>
-              </div>
-            ))}
-          </div>
-        </article>
-        <article className="panel">
-          <span className="panel-kicker">Scene Preview</span>
-          <h2>Representative frames before a move</h2>
-          <p className="panel-copy">
-            Scene thumbnails reduce false moves when title cards or black frames
-            make a single poster image unreliable.
-          </p>
-          <div className="scene-strip">
-            {sceneFrames.map((frame, index) => (
-              <div key={frame} className={`scene-frame ${index === 2 ? 'selected' : ''}`}>
-                <span>{frame}</span>
-              </div>
-            ))}
-          </div>
-        </article>
-        <article className="panel wide">
-          <span className="panel-kicker">First Run</span>
-          <div className="roadmap">
+      <div className="dashboard">
+        <section className="hero-panel">
+          <div className="section-heading">
             <div>
-              <h3>1. Register storage</h3>
-              <p>Add NAS shares, local drop folders, and backup targets as named storage roots.</p>
-            </div>
-            <div>
-              <h3>2. Define watch folders</h3>
-              <p>Choose whether each source is watched, scanned on schedule, or manual only.</p>
-            </div>
-            <div>
-              <h3>3. Sort with presets</h3>
-              <p>Move into dated library paths, or create a favorite mirror copy at the same time.</p>
+              <p className="panel-kicker">概要</p>
+              <h2>論理 inbox と整理ルールの運用状況</h2>
             </div>
           </div>
-        </article>
-      </section>
+
+          <div className="notification-banner" role="status" aria-live="polite">
+            <div>
+              <strong>接続確認が必要なストレージがあります。</strong>
+              <p>Archive USB はオフラインのため、再接続後に手動スキャンを実行してください。</p>
+            </div>
+            <span className="chip-label warning">要確認</span>
+          </div>
+
+          <div className="summary-grid">
+            <div className="summary-card">
+              <span className="summary-label">未整理ソース</span>
+              <strong>3</strong>
+              <p>ローカル・外付け・NAS を統合表示</p>
+            </div>
+            <div className="summary-card">
+              <span className="summary-label">保存先</span>
+              <strong>2</strong>
+              <p>整理先とお気に入りコピー先を分離</p>
+            </div>
+            <div className="summary-card">
+              <span className="summary-label">整理プリセット</span>
+              <strong>3</strong>
+              <p>日付別、分類別、保留などを想定</p>
+            </div>
+          </div>
+        </section>
+
+        <section className="grid">
+          <article className="panel">
+            <div className="section-heading">
+              <div>
+                <span className="panel-kicker">未整理フォルダ</span>
+                <h2>複数の watch source を 1 つの受信箱として扱う</h2>
+              </div>
+            </div>
+            <p className="panel-copy">
+              未整理領域は 1 つのフォルダではなく、複数の監視対象をまとめた論理的な inbox として扱います。
+            </p>
+            <div className="table-wrap">
+              <table className="data-table">
+                <caption className="sr-only">未整理フォルダ一覧</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">名称</th>
+                    <th scope="col">パス</th>
+                    <th scope="col">方式</th>
+                    <th scope="col">状態</th>
+                    <th scope="col">件数</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {watchSources.map((source) => (
+                    <tr key={source.path}>
+                      <th scope="row">{source.name}</th>
+                      <td>
+                        <code>{source.path}</code>
+                      </td>
+                      <td>{source.mode}</td>
+                      <td>
+                        <span
+                          className={`chip-label ${source.status === 'Online' ? 'success' : 'warning'}`}
+                        >
+                          {source.status}
+                        </span>
+                      </td>
+                      <td>{source.assets}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </article>
+
+          <article className="panel">
+            <div className="section-heading">
+              <div>
+                <span className="panel-kicker">整理先ストレージ</span>
+                <h2>整理先とお気に入り保全先を分離する</h2>
+              </div>
+            </div>
+            <p className="panel-copy">
+              保存先はパステンプレートで構造化し、お気に入りは別ストレージにコピーを保持できます。
+            </p>
+            <div className="table-wrap">
+              <table className="data-table">
+                <caption className="sr-only">整理先ストレージ一覧</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">保存先</th>
+                    <th scope="col">用途</th>
+                    <th scope="col">パステンプレート</th>
+                    <th scope="col">方針</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {storageTargets.map((target) => (
+                    <tr key={target.name}>
+                      <th scope="row">{target.name}</th>
+                      <td>{target.note}</td>
+                      <td>
+                        <code>{target.path}</code>
+                      </td>
+                      <td>
+                        <span className="chip-label neutral">{target.policy}</span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </article>
+
+          <article className="panel">
+            <div className="section-heading">
+              <div>
+                <span className="panel-kicker">整理プリセット</span>
+                <h2>1 操作で移動・コピー方針を決める</h2>
+              </div>
+            </div>
+            <div className="preset-list">
+              {presets.map((preset) => (
+                <div key={preset.name} className="preset-row">
+                  <div>
+                    <strong>{preset.name}</strong>
+                    <p>{preset.result}</p>
+                  </div>
+                  <span className="pill">{preset.action}</span>
+                </div>
+              ))}
+            </div>
+          </article>
+
+          <article className="panel">
+            <div className="section-heading">
+              <div>
+                <span className="panel-kicker">シーンサムネイル</span>
+                <h2>移動前に複数フレームで内容を確認する</h2>
+              </div>
+            </div>
+            <p className="panel-copy">
+              代表サムネイルだけでは判断しづらい動画のために、複数のフレームを確認できる前提で設計します。
+            </p>
+            <div className="scene-strip">
+              {sceneFrames.map((frame, index) => (
+                <div key={frame} className={`scene-frame ${index === 2 ? 'selected' : ''}`}>
+                  <span>{frame}</span>
+                </div>
+              ))}
+            </div>
+          </article>
+
+          <article className="panel wide">
+            <div className="section-heading">
+              <div>
+                <span className="panel-kicker">初回設定の流れ</span>
+                <h2>最初に必要な 3 つの設定</h2>
+              </div>
+            </div>
+            <ol className="step-navigation">
+              <li>
+                <h3>1. ストレージを登録</h3>
+                <p>NAS 共有、ローカルフォルダ、バックアップ先を storage root として登録します。</p>
+              </li>
+              <li>
+                <h3>2. 未整理フォルダを指定</h3>
+                <p>監視、定期スキャン、手動のみのいずれで扱うかを source ごとに定義します。</p>
+              </li>
+              <li>
+                <h3>3. 整理ルールを作成</h3>
+                <p>日付別の整理先や、お気に入り時の複製先を preset として保存します。</p>
+              </li>
+            </ol>
+          </article>
+        </section>
+      </div>
     </main>
   )
 }
