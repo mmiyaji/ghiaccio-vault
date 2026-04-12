@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core'
+import { convertFileSrc, invoke } from '@tauri-apps/api/core'
 
 type JobStatus = 'Queued' | 'Running' | 'Failed' | 'Succeeded'
 type ActionKind = 'Move' | 'Copy'
@@ -41,6 +41,7 @@ type MockAsset = {
   title: string
   sourceName: string
   path: string
+  thumbnailPath: string | null
   duration: string
   resolution: string
   reviewStatus: string
@@ -69,6 +70,20 @@ type MockState = {
     ffmpegPath: string
     ffprobePath: string
   }
+}
+
+function placeholderThumbnail(label: string, tone: 'default' | 'success' = 'default') {
+  const palette =
+    tone === 'success'
+      ? { background: '#dff3e5', card: '#c6e8d0', text: '#1f5f36' }
+      : { background: '#d9e6f5', card: '#b9cee8', text: '#1d3557' }
+  return `data:image/svg+xml;utf8,${encodeURIComponent(`
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360">
+      <rect width="640" height="360" fill="${palette.background}"/>
+      <rect x="24" y="24" width="592" height="312" rx="18" fill="${palette.card}"/>
+      <text x="40" y="314" fill="${palette.text}" font-size="28" font-family="Segoe UI, sans-serif">${label}</text>
+    </svg>
+  `)}`
 }
 
 function createInitialState(): MockState {
@@ -165,6 +180,7 @@ function createInitialState(): MockState {
       title: 'clip-001.mp4',
       sourceName: 'NAS Incoming',
       path: 'C:/mock/nas/incoming/clip-001.mp4',
+      thumbnailPath: placeholderThumbnail('clip-001'),
       duration: '02:32',
       resolution: '1920x1080',
       reviewStatus: 'New',
@@ -179,6 +195,7 @@ function createInitialState(): MockState {
       title: 'favorite-cut.mov',
       sourceName: 'Capture SSD',
       path: 'C:/mock/capture/drop/favorite-cut.mov',
+      thumbnailPath: placeholderThumbnail('favorite-cut'),
       duration: '01:24',
       resolution: '3840x2160',
       reviewStatus: 'Triaged',
@@ -392,6 +409,7 @@ function scanAllWatchFolders() {
     title: 'scan-imported.mp4',
     sourceName: mockState.watchFolders[0]?.storageRootName ?? 'Imported',
     path: 'C:/mock/imported/scan-imported.mp4',
+    thumbnailPath: placeholderThumbnail('scan-imported'),
     duration: '00:45',
     resolution: '1280x720',
     reviewStatus: 'New',
@@ -425,10 +443,19 @@ function cancelMediaToolsDownload() {
 }
 
 function regenerateAssetMedia(input: { assetId: string }) {
+  const asset = mockState.assets.find((item) => item.id === input.assetId)
+  if (asset) {
+    asset.thumbnailPath = placeholderThumbnail('regenerated', 'success')
+  }
   return { message: `Regenerated media info for ${input.assetId}` }
 }
 
 function regenerateMissingMedia() {
+  for (const asset of mockState.assets) {
+    if (!asset.thumbnailPath) {
+      asset.thumbnailPath = placeholderThumbnail('regenerated', 'success')
+    }
+  }
   return { message: 'Regenerated media info for 1 asset(s)' }
 }
 
@@ -482,4 +509,15 @@ export async function invokeCommand<T>(command: string, args?: Record<string, un
     return invokeMock<T>(command, args)
   }
   return invoke<T>(command, args)
+}
+
+export function resolveAssetImageSrc(path: string | null | undefined) {
+  if (!path) return null
+  if (path.startsWith('data:') || path.startsWith('http://') || path.startsWith('https://')) {
+    return path
+  }
+  if (isBrowserMockMode()) {
+    return path
+  }
+  return convertFileSrc(path)
 }

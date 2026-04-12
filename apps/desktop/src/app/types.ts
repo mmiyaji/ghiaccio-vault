@@ -74,6 +74,7 @@ export type InboxAssetRow = {
   title: string
   sourceName: string
   path: string
+  thumbnailPath: string | null
   duration: string
   resolution: string
   reviewStatus: string

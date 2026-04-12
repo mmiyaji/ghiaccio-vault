@@ -1,4 +1,5 @@
 import type { CSSProperties } from 'react'
+import { resolveAssetImageSrc } from '../../desktopApi'
 import { retentionLabel, reviewStatusLabel } from '../labels'
 import type {
   DashboardPreset,
@@ -22,6 +23,8 @@ type Props = {
   onQueuePreset: (presetId: string) => void | Promise<void>
   onRegenerateSelected: () => void | Promise<void>
   onRegenerateMissing: () => void | Promise<void>
+  isRegenerating: boolean
+  regenerationMessage: string | null
 }
 
 export function InboxSection({
@@ -39,6 +42,8 @@ export function InboxSection({
   onQueuePreset,
   onRegenerateSelected,
   onRegenerateMissing,
+  isRegenerating,
+  regenerationMessage,
 }: Props) {
   const gridStyle = { '--thumb-min-width': `${thumbnailSize}px` } as CSSProperties
 
@@ -55,8 +60,12 @@ export function InboxSection({
         <div className="view-toolbar" aria-label="inbox-view-controls">
           <div className="toolbar-group">
             <span className="toolbar-label">表示</span>
-            <button type="button" aria-label="inbox-view-grid" className={`toolbar-toggle ${inboxViewMode === 'grid' ? 'active' : ''}`} onClick={() => onViewModeChange('grid')}>グリッド</button>
-            <button type="button" aria-label="inbox-view-list" className={`toolbar-toggle ${inboxViewMode === 'list' ? 'active' : ''}`} onClick={() => onViewModeChange('list')}>リスト</button>
+            <button type="button" aria-label="inbox-view-grid" className={`toolbar-toggle ${inboxViewMode === 'grid' ? 'active' : ''}`} onClick={() => onViewModeChange('grid')}>
+              グリッド
+            </button>
+            <button type="button" aria-label="inbox-view-list" className={`toolbar-toggle ${inboxViewMode === 'list' ? 'active' : ''}`} onClick={() => onViewModeChange('list')}>
+              リスト
+            </button>
           </div>
 
           <label className="toolbar-field">
@@ -76,14 +85,22 @@ export function InboxSection({
           </label>
 
           <div className="toolbar-group">
-            <button type="button" className="button secondary" onClick={() => void onRegenerateMissing()}>
+            <button type="button" className="button secondary" onClick={() => void onRegenerateMissing()} disabled={isRegenerating}>
               未生成分を再取得
             </button>
-            <button type="button" className="button secondary" onClick={() => void onRegenerateSelected()} disabled={!selectedAsset}>
+            <button type="button" className="button secondary" onClick={() => void onRegenerateSelected()} disabled={!selectedAsset || isRegenerating}>
               選択中を再取得
             </button>
           </div>
         </div>
+
+        {isRegenerating ? (
+          <div className="inline-progress" role="status" aria-live="polite">
+            <div className="inline-progress__spinner" aria-hidden="true" />
+            <strong>再取得中</strong>
+            <span>{regenerationMessage ?? 'サムネイルと動画情報を更新しています。'}</span>
+          </div>
+        ) : null}
 
         <div className={inboxViewMode === 'grid' ? 'thumb-grid' : 'asset-list'} style={gridStyle}>
           {assets.map((asset) => (
@@ -94,7 +111,16 @@ export function InboxSection({
               className={`asset-tile ${inboxViewMode === 'list' ? 'list' : ''} ${selectedAssetId === asset.id ? 'selected' : ''}`}
               onClick={() => onSelectAsset(asset.id)}
             >
-              <div className="asset-thumb"><span>{asset.duration}</span></div>
+              <div className="asset-thumb">
+                {asset.thumbnailPath ? (
+                  <img
+                    src={resolveAssetImageSrc(asset.thumbnailPath) ?? undefined}
+                    alt=""
+                    className="asset-thumb-image"
+                  />
+                ) : null}
+                <span>{asset.duration}</span>
+              </div>
               <div className="asset-meta">
                 <strong>{asset.title}</strong>
                 <span>{asset.sourceName}</span>
@@ -109,7 +135,12 @@ export function InboxSection({
       <article className="panel detail-panel">
         {selectedAsset ? (
           <>
-            <div className="section-heading"><div><span className="panel-kicker">詳細</span><h2>{selectedAsset.title}</h2></div></div>
+            <div className="section-heading">
+              <div>
+                <span className="panel-kicker">詳細</span>
+                <h2>{selectedAsset.title}</h2>
+              </div>
+            </div>
             <p className="panel-copy">{selectedAsset.summary}</p>
             <div className="detail-list">
               <div><span>取り込み元</span><strong>{selectedAsset.sourceName}</strong></div>
@@ -121,6 +152,7 @@ export function InboxSection({
               <div><span>シーン確認</span><strong>{selectedAsset.sceneLabel}</strong></div>
               <div><span>タグ</span><strong>{selectedAsset.tags.join(', ') || 'なし'}</strong></div>
             </div>
+            {isRegenerating ? <span className="chip-label neutral">再取得中</span> : null}
             <div className="preset-actions">
               {presets.map((preset) => (
                 <button key={preset.id} type="button" className="button secondary" onClick={() => void onQueuePreset(preset.id)}>

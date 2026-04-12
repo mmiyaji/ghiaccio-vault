@@ -40,6 +40,8 @@ function App() {
   const [isRunningJobs, setIsRunningJobs] = useState(false)
   const [isDownloadingMediaTools, setIsDownloadingMediaTools] = useState(false)
   const [downloadOverlayMessage, setDownloadOverlayMessage] = useState('FFmpeg をダウンロードしています...')
+  const [isRegeneratingMedia, setIsRegeneratingMedia] = useState(false)
+  const [regenerationMessage, setRegenerationMessage] = useState<string | null>(null)
   const [inboxViewMode, setInboxViewMode] = useState<InboxViewMode>('grid')
   const [inboxSortKey, setInboxSortKey] = useState<InboxSortKey>('title')
   const [thumbnailSize, setThumbnailSize] = useState(220)
@@ -177,17 +179,31 @@ function App() {
 
   async function regenerateSelectedMedia() {
     if (!selectedAsset) return
-    const result = await invokeCommand<OperationResult>('regenerate_asset_media', {
-      input: { assetId: selectedAsset.id },
-    })
-    setMessage(result.message)
-    await refreshAll()
+    setIsRegeneratingMedia(true)
+    setRegenerationMessage(`${selectedAsset.title} の情報を更新しています...`)
+    try {
+      const result = await invokeCommand<OperationResult>('regenerate_asset_media', {
+        input: { assetId: selectedAsset.id },
+      })
+      setMessage(result.message)
+      await refreshAll()
+    } finally {
+      setIsRegeneratingMedia(false)
+      setRegenerationMessage(null)
+    }
   }
 
   async function regenerateMissingMedia() {
-    const result = await invokeCommand<OperationResult>('regenerate_missing_media')
-    setMessage(result.message)
-    await refreshAll()
+    setIsRegeneratingMedia(true)
+    setRegenerationMessage('未生成のサムネイルと動画情報を再取得しています...')
+    try {
+      const result = await invokeCommand<OperationResult>('regenerate_missing_media')
+      setMessage(result.message)
+      await refreshAll()
+    } finally {
+      setIsRegeneratingMedia(false)
+      setRegenerationMessage(null)
+    }
   }
 
   async function runJobs() {
@@ -317,6 +333,8 @@ function App() {
             onQueuePreset={queuePreset}
             onRegenerateSelected={regenerateSelectedMedia}
             onRegenerateMissing={regenerateMissingMedia}
+            isRegenerating={isRegeneratingMedia}
+            regenerationMessage={regenerationMessage}
           />
         ) : null}
       </div>
