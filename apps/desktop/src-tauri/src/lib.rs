@@ -1298,6 +1298,42 @@ fn generate_thumbnail_set(
     (thumbnails, primary_thumbnail_id, status)
 }
 
+fn rebuild_non_primary_thumbnail_set(
+    inspector: &FfmpegInspector,
+    thumbnail_dir: &Path,
+    asset_id: &VideoAssetId,
+    video_path: &Path,
+    duration_ms: Option<u64>,
+    primary_position_ms: Option<u64>,
+    primary_thumbnail: ThumbnailArtifact,
+    desired_non_primary_count: usize,
+) -> Result<Vec<ThumbnailArtifact>, String> {
+    let random_positions =
+        pseudo_random_positions(duration_ms, desired_non_primary_count, primary_position_ms);
+    let mut thumbnails = Vec::with_capacity(1 + random_positions.len());
+    thumbnails.push(primary_thumbnail);
+
+    for (index, position_ms) in random_positions.into_iter().enumerate() {
+        let output_path = thumbnail_dir.join(format!("scene-random-{:02}.jpg", index + 1));
+        let request = ThumbnailRequest {
+            input_path: video_path.to_path_buf(),
+            output_path: output_path.clone(),
+            position_ms: Some(position_ms),
+        };
+        let mut generated = inspector
+            .create_thumbnail(&request)
+            .map_err(|error| format!("failed to regenerate thumbnail: {error}"))?;
+        generated.id = format!("{}:scene-random:{:02}", asset_id.0, index + 1);
+        generated.kind = ThumbnailKind::Scene;
+        generated.time_ms = Some(position_ms);
+        generated.source = ThumbnailSource::Auto;
+        generated.generated_at_epoch_ms = now_epoch_ms();
+        thumbnails.push(generated);
+    }
+
+    Ok(thumbnails)
+}
+
 fn save_generated_thumbnails(
     database: &SqliteDatabase,
     asset_id: &VideoAssetId,
@@ -1653,50 +1689,25 @@ fn regenerate_non_primary_thumbnails_random_internal(
         .list_thumbnails_for_asset(&asset.id)
         .map_err(|error| format!("failed to load thumbnails: {error}"))?;
 
-    let primary_position_ms = thumbnails
-        .iter()
+    let primary_thumbnail = thumbnails
+        .drain(..)
         .find(|thumbnail| thumbnail.kind == ThumbnailKind::Primary)
-        .and_then(|thumbnail| thumbnail.time_ms);
-    let non_primary_indices = thumbnails
-        .iter()
-        .enumerate()
-        .filter_map(|(index, thumbnail)| {
-            (thumbnail.kind != ThumbnailKind::Primary).then_some(index)
-        })
-        .collect::<Vec<_>>();
-
-    if non_primary_indices.is_empty() {
-        return Ok(OperationResult {
-            message: "No non-primary thumbnails to regenerate".into(),
-        });
-    }
-
-    let random_positions = pseudo_random_positions(
-        asset.metadata.as_ref().and_then(|value| value.duration_ms),
-        non_primary_indices.len(),
-        primary_position_ms,
-    );
+        .ok_or_else(|| format!("primary thumbnail not found for asset {}", asset.id.0))?;
+    let primary_position_ms = primary_thumbnail.time_ms;
     let thumbnail_dir = app_data_dir.join("thumbnails").join(&asset.id.0);
     fs::create_dir_all(&thumbnail_dir)
         .map_err(|error| format!("failed to create thumbnail dir: {error}"))?;
-
-    for (index, thumbnail_index) in non_primary_indices.into_iter().enumerate() {
-        let position_ms = random_positions[index];
-        let output_path = thumbnail_dir.join(format!("scene-random-{:02}.jpg", index + 1));
-        let request = ThumbnailRequest {
-            input_path: primary_instance.path.clone(),
-            output_path: output_path.clone(),
-            position_ms: Some(position_ms),
-        };
-        let generated = inspector
-            .create_thumbnail(&request)
-            .map_err(|error| format!("failed to regenerate thumbnail: {error}"))?;
-        let thumbnail = &mut thumbnails[thumbnail_index];
-        thumbnail.path = generated.path;
-        thumbnail.time_ms = Some(position_ms);
-        thumbnail.source = ThumbnailSource::Auto;
-        thumbnail.generated_at_epoch_ms = now_epoch_ms();
-    }
+    let non_primary_target_count = 4usize;
+    let thumbnails = rebuild_non_primary_thumbnail_set(
+        &inspector,
+        &thumbnail_dir,
+        &asset.id,
+        &primary_instance.path,
+        asset.metadata.as_ref().and_then(|value| value.duration_ms),
+        primary_position_ms,
+        primary_thumbnail,
+        non_primary_target_count,
+    )?;
 
     database
         .replace_thumbnails(&asset.id, &thumbnails)
@@ -1710,7 +1721,10 @@ fn regenerate_non_primary_thumbnails_random_internal(
         .map_err(|error| format!("failed to record thumbnail regeneration history: {error}"))?;
 
     Ok(OperationResult {
-        message: "Regenerated non-primary thumbnails".into(),
+        message: format!(
+            "Regenerated non-primary thumbnails ({})",
+            thumbnails.len().saturating_sub(1)
+        ),
     })
 }
 

@@ -123,7 +123,20 @@ test('selected asset can regenerate non-primary thumbnails randomly', async ({ p
   await page.getByLabel('asset-asset-sample-001').click()
   await page.getByLabel('regenerate-non-primary-random').click()
 
-  await expect(page.getByText('Regenerated non-primary thumbnails')).toBeVisible()
+  await expect(page.getByText('Regenerated non-primary thumbnails (4)')).toBeVisible()
+})
+
+test('random regeneration backfills scene thumbnails when only primary exists', async ({ page }) => {
+  await page.goto('/')
+
+  await openInbox(page)
+  await page.getByLabel('asset-asset-sample-002').click()
+  await expect(page.locator('.scene-thumb-card')).toHaveCount(1)
+
+  await page.getByLabel('regenerate-non-primary-random').click()
+
+  await expect(page.getByText('Regenerated non-primary thumbnails (4)')).toBeVisible()
+  await expect(page.locator('.scene-thumb-card')).toHaveCount(5)
 })
 
 test('inbox supports sidebar collapse and batch asset regeneration', async ({ page }) => {

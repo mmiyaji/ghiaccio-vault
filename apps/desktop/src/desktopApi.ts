@@ -206,16 +206,18 @@ function createInitialState(): MockState {
     }
   })
 
-  const sceneThumbnails = assets.flatMap((asset) =>
-    Array.from({ length: 5 }, (_, index) => ({
+  const sceneThumbnails = assets.flatMap((asset) => {
+    const count = asset.id === 'asset-sample-002' ? 1 : 5
+    const primaryIndex = count === 1 ? 0 : 2
+    return Array.from({ length: count }, (_, index) => ({
       id: `${asset.id}:scene:${index + 1}`,
       assetId: asset.id,
       path: placeholderThumbnail(`${asset.title}-s${index + 1}`),
       timeMs: (index + 1) * 30_000,
-      isPrimary: index === 2,
+      isPrimary: index === primaryIndex,
       source: 'Auto' as const,
-    })),
-  )
+    }))
+  })
 
   for (const asset of assets) {
     const primary = sceneThumbnails.find(
@@ -548,16 +550,24 @@ function generateThumbnailAt(input: { assetId: string; timeSeconds: number }) {
 }
 
 function regenerateNonPrimaryThumbnailsRandom(input: { assetId: string }) {
-  let sequence = 0
-  for (const thumbnail of mockState.sceneThumbnails.filter(
-    (item) => item.assetId === input.assetId && !item.isPrimary,
-  )) {
-    sequence += 1
-    thumbnail.path = placeholderThumbnail(`random-${sequence}`, 'success')
-    thumbnail.timeMs = (sequence * 47 * 1000) + 15_000
-    thumbnail.source = 'Auto'
+  const thumbnails = mockState.sceneThumbnails.filter((item) => item.assetId === input.assetId)
+  const primary = thumbnails.find((item) => item.isPrimary)
+  if (!primary) {
+    return { message: 'No primary thumbnail available' }
   }
-  return { message: 'Regenerated non-primary thumbnails' }
+  mockState.sceneThumbnails = mockState.sceneThumbnails.filter(
+    (item) => item.assetId !== input.assetId || item.isPrimary,
+  )
+  const generated = Array.from({ length: 4 }, (_, index) => ({
+    id: `${input.assetId}:scene-random:${index + 1}`,
+    assetId: input.assetId,
+    path: placeholderThumbnail(`random-${index + 1}`, 'success'),
+    timeMs: (index + 1) * 47_000 + 15_000,
+    isPrimary: false,
+    source: 'Auto' as const,
+  }))
+  mockState.sceneThumbnails.push(...generated)
+  return { message: 'Regenerated non-primary thumbnails (4)' }
 }
 
 async function invokeMock<T>(command: string, args?: Record<string, unknown>): Promise<T> {
