@@ -6,10 +6,6 @@ import { PresetsSection } from './app/sections/PresetsSection'
 import { StorageSection } from './app/sections/StorageSection'
 import {
   type AssetDetailData,
-  initialMediaToolsForm,
-  initialPresetForm,
-  initialStorageRootForm,
-  initialWatchFolderForm,
   type BootstrapState,
   type DashboardData,
   type DashboardPreset,
@@ -22,10 +18,29 @@ import {
   type OperationResult,
   type Section,
   type StorageConfigurationData,
+  initialMediaToolsForm,
+  initialPresetForm,
+  initialStorageRootForm,
+  initialWatchFolderForm,
 } from './app/types'
 import { invokeCommand } from './desktopApi'
 
 const INBOX_PAGE_SIZE = 60
+
+function sectionTitle(section: Section) {
+  switch (section) {
+    case 'dashboard':
+      return 'ダッシュボード'
+    case 'inbox':
+      return '未整理一覧'
+    case 'storage':
+      return '保管場所と取り込み設定'
+    case 'presets':
+      return '整理ルール'
+    default:
+      return ''
+  }
+}
 
 function App() {
   const [summary, setSummary] = useState('Connecting to desktop shell...')
@@ -42,7 +57,8 @@ function App() {
   const [section, setSection] = useState<Section>('dashboard')
   const [selectedAssetId, setSelectedAssetId] = useState<string | null>(null)
   const [selectedAssetIds, setSelectedAssetIds] = useState<string[]>([])
-  const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false)
+  const [isSidebarPinned, setIsSidebarPinned] = useState(true)
+  const [isSidebarDrawerOpen, setIsSidebarDrawerOpen] = useState(false)
   const [storageRootForm, setStorageRootForm] = useState(initialStorageRootForm)
   const [watchFolderForm, setWatchFolderForm] = useState(initialWatchFolderForm)
   const [presetForm, setPresetForm] = useState(initialPresetForm)
@@ -51,7 +67,7 @@ function App() {
   const [isRunningJobs, setIsRunningJobs] = useState(false)
   const [isDownloadingMediaTools, setIsDownloadingMediaTools] = useState(false)
   const [downloadOverlayMessage, setDownloadOverlayMessage] = useState(
-    'FFmpeg をダウンロードしています..',
+    'FFmpeg をダウンロードしています。',
   )
   const [isRegeneratingMedia, setIsRegeneratingMedia] = useState(false)
   const [regenerationMessage, setRegenerationMessage] = useState<string | null>(null)
@@ -223,8 +239,8 @@ function App() {
 
   async function downloadMediaTools() {
     setIsDownloadingMediaTools(true)
-    setDownloadOverlayMessage('FFmpeg をダウンロードしています..')
-    setMessage('FFmpeg をダウンロードしています..')
+    setDownloadOverlayMessage('FFmpeg をダウンロードしています。')
+    setMessage('FFmpeg をダウンロードしています。')
 
     try {
       const result = await invokeCommand<OperationResult>('download_media_tools')
@@ -238,7 +254,7 @@ function App() {
   }
 
   async function cancelMediaToolsDownload() {
-    setDownloadOverlayMessage('キャンセルしています..')
+    setDownloadOverlayMessage('キャンセルしています。')
     const result = await invokeCommand<OperationResult>('cancel_media_tools_download')
     setMessage(result.message)
   }
@@ -253,13 +269,15 @@ function App() {
   }
 
   async function regenerateSelectedMedia() {
-    const assetIds = selectedAssetIds.length > 0 ? selectedAssetIds : selectedAsset ? [selectedAsset.id] : []
+    const assetIds =
+      selectedAssetIds.length > 0 ? selectedAssetIds : selectedAsset ? [selectedAsset.id] : []
     if (assetIds.length === 0) return
+
     setIsRegeneratingMedia(true)
     setRegenerationMessage(
       assetIds.length === 1
-        ? `${selectedAsset?.title ?? '選択中の動画'} の情報を再取得しています..`
-        : `${assetIds.length} 件の動画情報を再取得しています..`,
+        ? `${selectedAsset?.title ?? '選択中の動画'} の再取得を実行しています。`
+        : `${assetIds.length} 件の動画を再取得しています。`,
     )
 
     try {
@@ -287,7 +305,7 @@ function App() {
 
   async function regenerateMissingMedia() {
     setIsRegeneratingMedia(true)
-    setRegenerationMessage('未生成のサムネイルと動画情報を再取得しています..')
+    setRegenerationMessage('未生成のサムネイルと動画情報を再取得しています。')
 
     try {
       const result = await invokeCommand<OperationResult>('regenerate_missing_media')
@@ -308,12 +326,15 @@ function App() {
   async function regenerateNonPrimaryRandom() {
     if (!selectedAsset) return
     setIsRegeneratingMedia(true)
-    setRegenerationMessage('代表以外の候補サムネイルをランダムに再生成しています..')
+    setRegenerationMessage('代表以外の候補サムネイルをランダムに再取得しています。')
 
     try {
-      const result = await invokeCommand<OperationResult>('regenerate_non_primary_thumbnails_random', {
-        input: { assetId: selectedAsset.id },
-      })
+      const result = await invokeCommand<OperationResult>(
+        'regenerate_non_primary_thumbnails_random',
+        {
+          input: { assetId: selectedAsset.id },
+        },
+      )
       setMessage(result.message)
       const detail = await invokeCommand<AssetDetailData>('asset_detail', {
         input: { assetId: selectedAsset.id },
@@ -327,7 +348,7 @@ function App() {
 
   async function runJobs() {
     setIsRunningJobs(true)
-    setMessage('ジョブを実行しています..')
+    setMessage('ジョブを実行しています。')
 
     try {
       const result = await invokeCommand<JobExecutionResult>('run_pending_jobs')
@@ -340,7 +361,7 @@ function App() {
 
   async function scanWatchSources() {
     setIsScanning(true)
-    setMessage('取り込み元をスキャンしています..')
+    setMessage('取り込み元をスキャンしています。')
 
     try {
       const result = await invokeCommand<OperationResult>('scan_all_watch_folders')
@@ -364,6 +385,18 @@ function App() {
     setSelectedAssetDetail(detail)
   }
 
+  async function generateThumbnailAt(timeSeconds: number) {
+    if (!selectedAsset) return
+    const result = await invokeCommand<OperationResult>('generate_thumbnail_at', {
+      input: { assetId: selectedAsset.id, timeSeconds },
+    })
+    setMessage(result.message)
+    const detail = await invokeCommand<AssetDetailData>('asset_detail', {
+      input: { assetId: selectedAsset.id },
+    }).catch(() => null)
+    setSelectedAssetDetail(detail)
+  }
+
   function toggleAssetSelection(assetId: string) {
     setSelectedAssetIds((current) =>
       current.includes(assetId)
@@ -380,20 +413,33 @@ function App() {
     setSelectedAssetIds([])
   }
 
-  async function generateThumbnailAt(timeSeconds: number) {
-    if (!selectedAsset) return
-    const result = await invokeCommand<OperationResult>('generate_thumbnail_at', {
-      input: { assetId: selectedAsset.id, timeSeconds },
+  function openSidebarDrawer() {
+    setIsSidebarDrawerOpen(true)
+  }
+
+  function closeSidebarDrawer() {
+    setIsSidebarDrawerOpen(false)
+  }
+
+  function toggleSidebarPinned() {
+    setIsSidebarPinned((current) => {
+      const next = !current
+      if (next) {
+        closeSidebarDrawer()
+      }
+      return next
     })
-    setMessage(result.message)
-    const detail = await invokeCommand<AssetDetailData>('asset_detail', {
-      input: { assetId: selectedAsset.id },
-    }).catch(() => null)
-    setSelectedAssetDetail(detail)
+  }
+
+  function handleSectionChange(nextSection: Section) {
+    setSection(nextSection)
+    if (!isSidebarPinned) {
+      closeSidebarDrawer()
+    }
   }
 
   return (
-    <main className={`app-shell ${isSidebarCollapsed ? 'sidebar-collapsed' : ''}`}>
+    <main className={`app-shell ${isSidebarPinned ? 'sidebar-pinned' : 'sidebar-collapsed'}`}>
       {isDownloadingMediaTools ? (
         <div
           className="blocking-overlay"
@@ -404,7 +450,7 @@ function App() {
           <div className="blocking-overlay__panel">
             <div className="blocking-overlay__spinner" aria-hidden="true" />
             <p className="panel-kicker">ダウンロード中</p>
-            <h2 id="download-overlay-title">FFmpeg ツールを準備しています</h2>
+            <h2 id="download-overlay-title">FFmpeg ツールを取得しています</h2>
             <p className="panel-copy">{downloadOverlayMessage}</p>
             <div className="blocking-overlay__actions">
               <button
@@ -422,53 +468,88 @@ function App() {
         </div>
       ) : null}
 
-      <aside className="sidebar">
+      {!isSidebarPinned && isSidebarDrawerOpen ? (
+        <button
+          type="button"
+          className="sidebar-drawer-backdrop"
+          aria-label="close-sidebar-drawer"
+          onClick={closeSidebarDrawer}
+        />
+      ) : null}
+
+      <aside
+        className={`sidebar ${!isSidebarPinned ? 'sidebar--drawer' : ''} ${
+          isSidebarDrawerOpen ? 'sidebar--drawer-open' : ''
+        }`}
+      >
         <div className="sidebar-head">
           <div className="sidebar-head__top">
             <div>
               <p className="eyebrow">Desktop Organizer</p>
               <h1>Ghiaccio Vault</h1>
             </div>
-            <button
-              type="button"
-              className="button secondary sidebar-toggle"
-              aria-label="toggle-sidebar"
-              onClick={() => setIsSidebarCollapsed((current) => !current)}
-            >
-              {isSidebarCollapsed ? '展開' : '折りたたむ'}
-            </button>
+            <div className="sidebar-head__actions">
+              {!isSidebarPinned ? (
+                <button
+                  type="button"
+                  className="icon-button"
+                  aria-label="close-sidebar-drawer"
+                  onClick={closeSidebarDrawer}
+                >
+                  <span
+                    className="icon-button__glyph icon-button__glyph--close"
+                    aria-hidden="true"
+                  />
+                </button>
+              ) : null}
+              <button
+                type="button"
+                className="icon-button"
+                aria-label="toggle-sidebar-pinned"
+                onClick={toggleSidebarPinned}
+              >
+                <span
+                  className={`icon-button__glyph ${
+                    isSidebarPinned
+                      ? 'icon-button__glyph--panel-close'
+                      : 'icon-button__glyph--panel-open'
+                  }`}
+                  aria-hidden="true"
+                />
+              </button>
+            </div>
           </div>
           <p className="lead">
-            複数の保管場所にある未整理動画を一つの未整理一覧に集約し、整理ルールで移動・複製するための画面です。
+            複数の保管場所にある未整理動画を一つの一覧に集約し、整理ルールで移動や複製を進めるための画面です。
           </p>
         </div>
 
-        <nav className="sidebar-nav" aria-label="主メニュー">
+        <nav className="sidebar-nav" aria-label="主ナビゲーション">
           <button
             type="button"
             className={`nav-item ${section === 'dashboard' ? 'active' : ''}`}
-            onClick={() => setSection('dashboard')}
+            onClick={() => handleSectionChange('dashboard')}
           >
             ダッシュボード
           </button>
           <button
             type="button"
             className={`nav-item ${section === 'inbox' ? 'active' : ''}`}
-            onClick={() => setSection('inbox')}
+            onClick={() => handleSectionChange('inbox')}
           >
             未整理一覧
           </button>
           <button
             type="button"
             className={`nav-item ${section === 'storage' ? 'active' : ''}`}
-            onClick={() => setSection('storage')}
+            onClick={() => handleSectionChange('storage')}
           >
             保管場所と取り込み設定
           </button>
           <button
             type="button"
             className={`nav-item ${section === 'presets' ? 'active' : ''}`}
-            onClick={() => setSection('presets')}
+            onClick={() => handleSectionChange('presets')}
           >
             整理ルール
           </button>
@@ -502,7 +583,7 @@ function App() {
             onClick={() => void runJobs()}
             disabled={isRunningJobs || isDownloadingMediaTools}
           >
-            {isRunningJobs ? 'ジョブ実行中...' : 'キュー済みジョブを実行'}
+            {isRunningJobs ? '実行中...' : 'キュー済みジョブを実行'}
           </button>
           <button
             type="button"
@@ -510,12 +591,31 @@ function App() {
             onClick={() => void refreshAll()}
             disabled={isDownloadingMediaTools}
           >
-            読み直す
+            読み直し
           </button>
         </div>
       </aside>
 
       <div className="dashboard" aria-hidden={isDownloadingMediaTools}>
+        <header className="app-topbar">
+          <div className="app-topbar__left">
+            {!isSidebarPinned ? (
+              <button
+                type="button"
+                className="icon-button"
+                aria-label="open-sidebar-drawer"
+                onClick={openSidebarDrawer}
+              >
+                <span className="icon-button__glyph icon-button__glyph--menu" aria-hidden="true" />
+              </button>
+            ) : null}
+            <div className="app-topbar__titles">
+              <span className="panel-kicker">作業画面</span>
+              <strong>{sectionTitle(section)}</strong>
+            </div>
+          </div>
+        </header>
+
         {section === 'dashboard' && dashboard ? <DashboardSection dashboard={dashboard} /> : null}
         {section === 'storage' && configuration ? (
           <StorageSection

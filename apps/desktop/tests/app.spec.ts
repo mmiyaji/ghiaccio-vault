@@ -130,13 +130,15 @@ test('inbox supports sidebar collapse and batch asset regeneration', async ({ pa
   await page.goto('/')
 
   await openInbox(page)
-  await page.getByLabel('toggle-sidebar').click()
+  await page.getByLabel('toggle-sidebar-pinned').click()
   await expect(page.locator('.app-shell')).toHaveClass(/sidebar-collapsed/)
+  await page.getByLabel('open-sidebar-drawer').click()
+  await expect(page.locator('.sidebar')).toHaveClass(/sidebar--drawer-open/)
+  await page.getByLabel('close-sidebar-drawer').first().click()
 
   await page.locator('.asset-check input[type="checkbox"]').nth(0).check()
   await page.locator('.asset-check input[type="checkbox"]').nth(1).check()
   await page.getByLabel('regenerate-selected-assets').click()
-  await page.getByLabel('toggle-sidebar').click({ force: true })
 
-  await expect(page.locator('.status-card')).toContainText('Regenerated media info for 2 asset(s)')
+  await expect(page.getByText('Regenerated media info for 2 asset(s)')).toBeVisible()
 })
