@@ -1,11 +1,16 @@
 use std::path::PathBuf;
 
 use ghiaccio_core::domain::{
-    AssetArea, OrganizationActionKind, OrganizationPreset, OrganizationPresetId, ScanMode,
-    StorageAvailability, StorageRole, StorageRoot, StorageRootId, StorageType, WatchFolder,
-    WatchFolderId,
+    AssetArea, AssetInstance, AssetInstanceId, AssetInstanceKind, AssetInstanceStatus,
+    MetadataStatus, OrganizationActionKind, OrganizationPreset, OrganizationPresetId,
+    RetentionClass, ReviewStatus, ScanMode, StorageAvailability, StorageRole, StorageRoot,
+    StorageRootId, StorageType, ThumbnailStatus, VideoAsset, VideoAssetId, VideoMetadata,
+    WatchFolder, WatchFolderId,
 };
-use ghiaccio_db::{DatabaseLocation, PresetRepository, SqliteDatabase, StorageRepository};
+use ghiaccio_db::{
+    AssetInstanceRepository, AssetRepository, DatabaseLocation, PresetRepository, SqliteDatabase,
+    StorageRepository,
+};
 use serde::Serialize;
 use tauri::Manager;
 
@@ -97,6 +102,25 @@ struct StorageConfigurationData {
     storage_roots: Vec<StorageRootRow>,
     watch_folders: Vec<WatchFolderRow>,
     presets: Vec<PresetRow>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InboxAssetRow {
+    id: String,
+    title: String,
+    source_name: String,
+    path: String,
+    duration: String,
+    resolution: String,
+    review_status: String,
+    tags: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InboxOverviewData {
+    assets: Vec<InboxAssetRow>,
 }
 
 fn app_database(app: &tauri::AppHandle) -> Result<(SqliteDatabase, PathBuf), String> {
@@ -264,6 +288,144 @@ fn seed_dashboard_defaults(database: &SqliteDatabase) -> Result<(), String> {
     Ok(())
 }
 
+fn seed_inbox_assets(database: &SqliteDatabase) -> Result<(), String> {
+    if !database
+        .list_inbox_assets()
+        .map_err(|error| format!("failed to list inbox assets: {error}"))?
+        .is_empty()
+    {
+        return Ok(());
+    }
+
+    let assets = vec![
+        VideoAsset {
+            id: VideoAssetId("asset-sample-001".into()),
+            area: AssetArea::Inbox,
+            review_status: ReviewStatus::New,
+            retention_class: RetentionClass::Normal,
+            imported_at_epoch_ms: 1_744_292_400_000,
+            last_reviewed_at_epoch_ms: None,
+            metadata_status: MetadataStatus::Ready,
+            thumbnail_status: ThumbnailStatus::Ready,
+            metadata: Some(VideoMetadata {
+                duration_ms: Some(152_000),
+                width: Some(1920),
+                height: Some(1080),
+                video_codec: Some("h264".into()),
+                audio_codec: Some("aac".into()),
+                container_format: Some("mp4".into()),
+                bitrate: Some(8_500_000),
+                raw_probe_json: None,
+            }),
+            primary_thumbnail_id: Some("thumb-sample-001".into()),
+            tags: vec!["camera".into(), "family".into()],
+            rating: None,
+            comment: None,
+        },
+        VideoAsset {
+            id: VideoAssetId("asset-sample-002".into()),
+            area: AssetArea::Inbox,
+            review_status: ReviewStatus::Deferred,
+            retention_class: RetentionClass::Favorite,
+            imported_at_epoch_ms: 1_744_295_100_000,
+            last_reviewed_at_epoch_ms: Some(1_744_295_900_000),
+            metadata_status: MetadataStatus::Ready,
+            thumbnail_status: ThumbnailStatus::Ready,
+            metadata: Some(VideoMetadata {
+                duration_ms: Some(84_000),
+                width: Some(3840),
+                height: Some(2160),
+                video_codec: Some("hevc".into()),
+                audio_codec: Some("aac".into()),
+                container_format: Some("mov".into()),
+                bitrate: Some(22_000_000),
+                raw_probe_json: None,
+            }),
+            primary_thumbnail_id: Some("thumb-sample-002".into()),
+            tags: vec!["favorite".into(), "trip".into()],
+            rating: Some(5),
+            comment: Some("keep mirror copy".into()),
+        },
+        VideoAsset {
+            id: VideoAssetId("asset-sample-003".into()),
+            area: AssetArea::Inbox,
+            review_status: ReviewStatus::Triaged,
+            retention_class: RetentionClass::Normal,
+            imported_at_epoch_ms: 1_744_300_500_000,
+            last_reviewed_at_epoch_ms: Some(1_744_301_000_000),
+            metadata_status: MetadataStatus::Ready,
+            thumbnail_status: ThumbnailStatus::Queued,
+            metadata: Some(VideoMetadata {
+                duration_ms: Some(241_000),
+                width: Some(1280),
+                height: Some(720),
+                video_codec: Some("h264".into()),
+                audio_codec: Some("pcm_s16le".into()),
+                container_format: Some("mxf".into()),
+                bitrate: Some(50_000_000),
+                raw_probe_json: None,
+            }),
+            primary_thumbnail_id: None,
+            tags: vec!["capture".into()],
+            rating: None,
+            comment: Some("needs scene thumbnails".into()),
+        },
+    ];
+
+    let instances = vec![
+        AssetInstance {
+            id: AssetInstanceId("instance-sample-001".into()),
+            asset_id: VideoAssetId("asset-sample-001".into()),
+            storage_root_id: StorageRootId("root-nas-inbox".into()),
+            watch_folder_id: Some(WatchFolderId("watch-nas-incoming".into())),
+            path: PathBuf::from(r"\\nas\videos\incoming\family\clip-001.mp4"),
+            file_size_bytes: 154_000_000,
+            kind: AssetInstanceKind::Primary,
+            status: AssetInstanceStatus::Present,
+            discovered_at_epoch_ms: 1_744_292_400_000,
+            created_at_epoch_ms: 1_744_292_400_000,
+        },
+        AssetInstance {
+            id: AssetInstanceId("instance-sample-002".into()),
+            asset_id: VideoAssetId("asset-sample-002".into()),
+            storage_root_id: StorageRootId("root-capture-ssd".into()),
+            watch_folder_id: Some(WatchFolderId("watch-capture-drop".into())),
+            path: PathBuf::from(r"D:\capture\drop\trip\favorite-cut.mov"),
+            file_size_bytes: 460_000_000,
+            kind: AssetInstanceKind::Primary,
+            status: AssetInstanceStatus::Present,
+            discovered_at_epoch_ms: 1_744_295_100_000,
+            created_at_epoch_ms: 1_744_295_100_000,
+        },
+        AssetInstance {
+            id: AssetInstanceId("instance-sample-003".into()),
+            asset_id: VideoAssetId("asset-sample-003".into()),
+            storage_root_id: StorageRootId("root-archive-usb".into()),
+            watch_folder_id: Some(WatchFolderId("watch-archive-manual".into())),
+            path: PathBuf::from(r"F:\camera-dump\import\session-003.mxf"),
+            file_size_bytes: 1_800_000_000,
+            kind: AssetInstanceKind::Primary,
+            status: AssetInstanceStatus::Present,
+            discovered_at_epoch_ms: 1_744_300_500_000,
+            created_at_epoch_ms: 1_744_300_500_000,
+        },
+    ];
+
+    for asset in &assets {
+        database
+            .upsert_asset(asset)
+            .map_err(|error| format!("failed to seed asset {}: {error}", asset.id.0))?;
+    }
+
+    for instance in &instances {
+        database
+            .upsert_instance(instance)
+            .map_err(|error| format!("failed to seed asset instance {}: {error}", instance.id.0))?;
+    }
+
+    Ok(())
+}
+
 fn scan_mode_label(scan_mode: ScanMode) -> &'static str {
     match scan_mode {
         ScanMode::Watch => "ファイル監視",
@@ -314,6 +476,15 @@ fn asset_area_label(area: AssetArea) -> &'static str {
     }
 }
 
+fn review_status_label(status: ReviewStatus) -> &'static str {
+    match status {
+        ReviewStatus::New => "未確認",
+        ReviewStatus::Triaged => "振り分け済み",
+        ReviewStatus::Deferred => "保留",
+        ReviewStatus::Organized => "整理済み",
+    }
+}
+
 fn storage_type_label(storage_type: StorageType) -> &'static str {
     match storage_type {
         StorageType::Local => "Local",
@@ -334,6 +505,7 @@ fn storage_root_name<'a>(storage_roots: &'a [StorageRoot], id: &StorageRootId) -
 fn bootstrap_storage_state(app: tauri::AppHandle) -> Result<BootstrapState, String> {
     let (database, database_path) = app_database(&app)?;
     seed_dashboard_defaults(&database)?;
+    seed_inbox_assets(&database)?;
 
     Ok(BootstrapState {
         database_path: database_path.display().to_string(),
@@ -346,6 +518,7 @@ fn bootstrap_storage_state(app: tauri::AppHandle) -> Result<BootstrapState, Stri
 fn dashboard_data(app: tauri::AppHandle) -> Result<DashboardData, String> {
     let (database, _database_path) = app_database(&app)?;
     seed_dashboard_defaults(&database)?;
+    seed_inbox_assets(&database)?;
 
     let storage_roots = database
         .list_storage_roots()
@@ -436,6 +609,7 @@ fn dashboard_data(app: tauri::AppHandle) -> Result<DashboardData, String> {
 fn storage_configuration(app: tauri::AppHandle) -> Result<StorageConfigurationData, String> {
     let (database, _database_path) = app_database(&app)?;
     seed_dashboard_defaults(&database)?;
+    seed_inbox_assets(&database)?;
 
     let storage_roots = database
         .list_storage_roots()
@@ -494,6 +668,78 @@ fn storage_configuration(app: tauri::AppHandle) -> Result<StorageConfigurationDa
     })
 }
 
+fn format_duration(duration_ms: Option<u64>) -> String {
+    let total_seconds = duration_ms.unwrap_or(0) / 1000;
+    let minutes = total_seconds / 60;
+    let seconds = total_seconds % 60;
+    format!("{minutes:02}:{seconds:02}")
+}
+
+fn format_resolution(metadata: &Option<VideoMetadata>) -> String {
+    metadata
+        .as_ref()
+        .and_then(|metadata| metadata.width.zip(metadata.height))
+        .map(|(width, height)| format!("{width}×{height}"))
+        .unwrap_or_else(|| "未解析".into())
+}
+
+#[tauri::command]
+fn inbox_overview(app: tauri::AppHandle) -> Result<InboxOverviewData, String> {
+    let (database, _database_path) = app_database(&app)?;
+    seed_dashboard_defaults(&database)?;
+    seed_inbox_assets(&database)?;
+
+    let storage_roots = database
+        .list_storage_roots()
+        .map_err(|error| format!("failed to load storage roots: {error}"))?;
+    let assets = database
+        .list_inbox_assets()
+        .map_err(|error| format!("failed to load inbox assets: {error}"))?;
+
+    let asset_rows = assets
+        .into_iter()
+        .map(|asset| {
+            let instance = database
+                .list_instances_for_asset(&asset.id)
+                .map_err(|error| format!("failed to load asset instances: {error}"))?
+                .into_iter()
+                .next();
+
+            let (source_name, path) = if let Some(instance) = instance {
+                (
+                    storage_root_name(&storage_roots, &instance.storage_root_id).to_string(),
+                    instance.path.display().to_string(),
+                )
+            } else {
+                ("Unknown".into(), String::new())
+            };
+
+            Ok::<InboxAssetRow, String>(InboxAssetRow {
+                id: asset.id.0.clone(),
+                title: instance_title(&path, &asset.id.0),
+                source_name,
+                path,
+                duration: format_duration(
+                    asset.metadata.as_ref().and_then(|meta| meta.duration_ms),
+                ),
+                resolution: format_resolution(&asset.metadata),
+                review_status: review_status_label(asset.review_status).into(),
+                tags: asset.tags.clone(),
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    Ok(InboxOverviewData { assets: asset_rows })
+}
+
+fn instance_title(path: &str, fallback: &str) -> String {
+    PathBuf::from(path)
+        .file_name()
+        .and_then(|value| value.to_str())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| fallback.to_string())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -501,7 +747,8 @@ pub fn run() {
             app_summary,
             bootstrap_storage_state,
             dashboard_data,
-            storage_configuration
+            storage_configuration,
+            inbox_overview
         ])
         .setup(|app| {
             if cfg!(debug_assertions) {

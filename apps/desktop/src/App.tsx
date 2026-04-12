@@ -69,6 +69,21 @@ type StorageConfigurationData = {
   presets: PresetRow[]
 }
 
+type InboxAssetRow = {
+  id: string
+  title: string
+  sourceName: string
+  path: string
+  duration: string
+  resolution: string
+  reviewStatus: string
+  tags: string[]
+}
+
+type InboxOverviewData = {
+  assets: InboxAssetRow[]
+}
+
 type Section = 'dashboard' | 'inbox' | 'storage' | 'presets'
 
 function App() {
@@ -76,6 +91,7 @@ function App() {
   const [bootstrap, setBootstrap] = useState<BootstrapState | null>(null)
   const [dashboard, setDashboard] = useState<DashboardData | null>(null)
   const [configuration, setConfiguration] = useState<StorageConfigurationData | null>(null)
+  const [inboxOverview, setInboxOverview] = useState<InboxOverviewData | null>(null)
   const [section, setSection] = useState<Section>('dashboard')
 
   useEffect(() => {
@@ -129,6 +145,18 @@ function App() {
         }
       })
 
+    invoke<InboxOverviewData>('inbox_overview')
+      .then((data) => {
+        if (active) {
+          setInboxOverview(data)
+        }
+      })
+      .catch(() => {
+        if (active) {
+          setInboxOverview(null)
+        }
+      })
+
     return () => {
       active = false
     }
@@ -141,6 +169,7 @@ function App() {
   const storageRoots = configuration?.storageRoots ?? []
   const watchFolders = configuration?.watchFolders ?? []
   const presetRows = configuration?.presets ?? []
+  const inboxAssets = inboxOverview?.assets ?? []
 
   return (
     <main className="app-shell">
@@ -540,13 +569,45 @@ function App() {
               <div className="section-heading">
                 <div>
                   <span className="panel-kicker">未整理一覧</span>
-                  <h2>一覧画面の次段階実装に向けた準備状況</h2>
+                  <h2>現在の inbox asset 一覧</h2>
                 </div>
               </div>
               <p className="panel-copy">
-                次はここにサムネイルグリッド、メタデータサイドパネル、preset 実行ボタンを載せます。
-                現時点では storage root、watch folder、preset の永続化確認まで完了しています。
+                次段階ではここにサムネイルグリッドと詳細ペインを追加します。現時点では SQLite に保存された
+                inbox asset と source 情報を一覧表示しています。
               </p>
+              <div className="table-wrap">
+                <table className="data-table">
+                  <caption className="sr-only">inbox asset 一覧</caption>
+                  <thead>
+                    <tr>
+                      <th scope="col">タイトル</th>
+                      <th scope="col">source</th>
+                      <th scope="col">尺</th>
+                      <th scope="col">解像度</th>
+                      <th scope="col">レビュー状態</th>
+                      <th scope="col">タグ</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {inboxAssets.map((asset) => (
+                      <tr key={asset.id}>
+                        <th scope="row">
+                          {asset.title}
+                          <div className="table-subtext">
+                            <code>{asset.path}</code>
+                          </div>
+                        </th>
+                        <td>{asset.sourceName}</td>
+                        <td>{asset.duration}</td>
+                        <td>{asset.resolution}</td>
+                        <td>{asset.reviewStatus}</td>
+                        <td>{asset.tags.join(', ') || 'なし'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             </article>
           </section>
         ) : null}

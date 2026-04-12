@@ -240,6 +240,7 @@ Already completed:
 - desktop dashboard now reads repository-backed storage roots, watch folders, and presets from SQLite
 - first-run seed data bootstraps example inbox sources, storage targets, and organization presets
 - sidebar navigation now exposes read-only storage and preset views backed by the same SQLite seed data
+- inbox view now shows seeded sample assets and their source storage from SQLite
 
 Current files of interest:
 
@@ -323,7 +324,7 @@ Recommended implementation order:
    - `organization_jobs`
 3. Replace example-seeded dashboard data with editable settings screens for storage roots and watch folders.
 4. Expand `crates/media` with scene thumbnail extraction and thumbnail sizing metadata.
-5. Build the first inbox grid and metadata side panel.
+5. Replace the current inbox table with a thumbnail grid and metadata side panel.
 6. Add preset-based move/copy actions from inbox to organized storage.
 7. Add favorite-copy handling and retry behavior for offline storage.
 8. Add background job execution and failure recovery rules.
