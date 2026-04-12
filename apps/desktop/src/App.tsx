@@ -223,6 +223,8 @@ function App() {
   const [watchFolderForm, setWatchFolderForm] = useState(initialWatchFolderForm)
   const [presetForm, setPresetForm] = useState(initialPresetForm)
   const [message, setMessage] = useState('')
+  const [isScanning, setIsScanning] = useState(false)
+  const [isRunningJobs, setIsRunningJobs] = useState(false)
 
   async function refreshAll() {
     const [summaryText, bootstrapState, dashboardData, configData, inboxData] = await Promise.all([
@@ -307,15 +309,27 @@ function App() {
   }
 
   async function runJobs() {
-    const result = await invokeCommand<JobExecutionResult>('run_pending_jobs')
-    setMessage(`${result.message} / success=${result.succeeded} failed=${result.failed}`)
-    await refreshAll()
+    setIsRunningJobs(true)
+    setMessage('ジョブを実行しています...')
+    try {
+      const result = await invokeCommand<JobExecutionResult>('run_pending_jobs')
+      setMessage(`${result.message} / success=${result.succeeded} failed=${result.failed}`)
+      await refreshAll()
+    } finally {
+      setIsRunningJobs(false)
+    }
   }
 
   async function scanWatchSources() {
-    const result = await invokeCommand<OperationResult>('scan_all_watch_folders')
-    setMessage(result.message)
-    await refreshAll()
+    setIsScanning(true)
+    setMessage('取り込み元をスキャンしています...')
+    try {
+      const result = await invokeCommand<OperationResult>('scan_all_watch_folders')
+      setMessage(result.message)
+      await refreshAll()
+    } finally {
+      setIsScanning(false)
+    }
   }
 
   return (
@@ -359,11 +373,21 @@ function App() {
         </div>
 
         <div className="sidebar-actions">
-          <button type="button" className="button secondary" onClick={() => void scanWatchSources()}>
-            取り込み元をスキャン
+          <button
+            type="button"
+            className="button secondary"
+            onClick={() => void scanWatchSources()}
+            disabled={isScanning}
+          >
+            {isScanning ? 'スキャン中...' : '取り込み元をスキャン'}
           </button>
-          <button type="button" className="button primary" onClick={() => void runJobs()}>
-            キュー済みジョブを実行
+          <button
+            type="button"
+            className="button primary"
+            onClick={() => void runJobs()}
+            disabled={isRunningJobs}
+          >
+            {isRunningJobs ? 'ジョブ実行中...' : 'キュー済みジョブを実行'}
           </button>
           <button type="button" className="button secondary" onClick={() => void refreshAll()}>
             読み直す

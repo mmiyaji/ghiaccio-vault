@@ -415,6 +415,11 @@ fn app_context(app: &tauri::AppHandle) -> Result<AppContext, String> {
         .app_data_dir()
         .map_err(|error| format!("failed to resolve app data dir: {error}"))?;
 
+    app_context_from_dir(app_data_dir)
+}
+
+fn app_context_from_dir(app_data_dir: PathBuf) -> Result<AppContext, String> {
+
     fs::create_dir_all(&app_data_dir).map_err(|error| {
         format!(
             "failed to create app data dir {}: {error}",
@@ -752,6 +757,12 @@ fn seed_demo_state(database: &SqliteDatabase, app_data_dir: &Path) -> Result<(),
 
 fn ensure_ready(app: &tauri::AppHandle) -> Result<AppContext, String> {
     let context = app_context(app)?;
+    seed_demo_state(&context.database, &context.app_data_dir)?;
+    Ok(context)
+}
+
+fn ensure_ready_from_dir(app_data_dir: PathBuf) -> Result<AppContext, String> {
+    let context = app_context_from_dir(app_data_dir)?;
     seed_demo_state(&context.database, &context.app_data_dir)?;
     Ok(context)
 }
@@ -1591,9 +1602,18 @@ fn add_preset(app: tauri::AppHandle, input: CreatePresetInput) -> Result<Operati
 }
 
 #[tauri::command]
-fn scan_all_watch_folders(app: tauri::AppHandle) -> Result<OperationResult, String> {
-    let context = ensure_ready(&app)?;
-    scan_all_watch_folders_internal(&context.database, &context.app_data_dir)
+async fn scan_all_watch_folders(app: tauri::AppHandle) -> Result<OperationResult, String> {
+    let app_data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| format!("failed to resolve app data dir: {error}"))?;
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let context = ensure_ready_from_dir(app_data_dir)?;
+        scan_all_watch_folders_internal(&context.database, &context.app_data_dir)
+    })
+    .await
+    .map_err(|error| format!("scan task failed: {error}"))?
 }
 
 #[tauri::command]
@@ -1609,9 +1629,18 @@ fn queue_organization_for_asset(
 }
 
 #[tauri::command]
-fn run_pending_jobs(app: tauri::AppHandle) -> Result<JobExecutionResult, String> {
-    let context = ensure_ready(&app)?;
-    run_pending_jobs_internal(&context.database)
+async fn run_pending_jobs(app: tauri::AppHandle) -> Result<JobExecutionResult, String> {
+    let app_data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| format!("failed to resolve app data dir: {error}"))?;
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let context = ensure_ready_from_dir(app_data_dir)?;
+        run_pending_jobs_internal(&context.database)
+    })
+    .await
+    .map_err(|error| format!("job task failed: {error}"))?
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

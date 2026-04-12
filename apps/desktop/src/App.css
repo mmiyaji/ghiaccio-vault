@@ -129,6 +129,11 @@
   cursor: pointer;
 }
 
+.button:disabled {
+  cursor: progress;
+  opacity: 0.72;
+}
+
 .button.primary {
   background: var(--accent);
   color: #ffffff;
