@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import './App.css'
 import { invokeCommand } from './desktopApi'
 
@@ -72,6 +72,9 @@ type InboxOverviewData = { assets: InboxAssetRow[]; presets: DashboardPreset[] }
 type OperationResult = { message: string }
 type JobExecutionResult = { processed: number; succeeded: number; failed: number; message: string }
 type Section = 'dashboard' | 'inbox' | 'storage' | 'presets'
+type InboxViewMode = 'grid' | 'list'
+type InboxSortKey = 'title' | 'source' | 'duration' | 'review'
+type ThumbnailSize = 'small' | 'medium' | 'large'
 
 const initialStorageRootForm = {
   name: '',
@@ -211,6 +214,14 @@ function statusTone(status: string) {
   return status === 'Online' ? 'success' : 'warning'
 }
 
+function durationToSeconds(duration: string) {
+  const parts = duration.split(':').map((value) => Number(value))
+  if (parts.length !== 2 || parts.some(Number.isNaN)) {
+    return 0
+  }
+  return parts[0] * 60 + parts[1]
+}
+
 function App() {
   const [summary, setSummary] = useState('Connecting to desktop shell...')
   const [bootstrap, setBootstrap] = useState<BootstrapState | null>(null)
@@ -225,6 +236,9 @@ function App() {
   const [message, setMessage] = useState('')
   const [isScanning, setIsScanning] = useState(false)
   const [isRunningJobs, setIsRunningJobs] = useState(false)
+  const [inboxViewMode, setInboxViewMode] = useState<InboxViewMode>('grid')
+  const [inboxSortKey, setInboxSortKey] = useState<InboxSortKey>('title')
+  const [thumbnailSize, setThumbnailSize] = useState<ThumbnailSize>('medium')
 
   async function refreshAll() {
     const [summaryText, bootstrapState, dashboardData, configData, inboxData] = await Promise.all([
@@ -258,13 +272,31 @@ function App() {
   const watchFolders = configuration?.watchFolders ?? []
   const presets = configuration?.presets ?? []
   const inboxAssets = inboxOverview?.assets ?? []
-  const selectedAsset = inboxAssets.find((asset) => asset.id === selectedAssetId) ?? inboxAssets[0] ?? null
+  const sortedInboxAssets = useMemo(() => {
+    const items = [...inboxAssets]
+    items.sort((left, right) => {
+      switch (inboxSortKey) {
+        case 'source':
+          return left.sourceName.localeCompare(right.sourceName)
+        case 'duration':
+          return durationToSeconds(right.duration) - durationToSeconds(left.duration)
+        case 'review':
+          return left.reviewStatus.localeCompare(right.reviewStatus)
+        case 'title':
+        default:
+          return left.title.localeCompare(right.title)
+      }
+    })
+    return items
+  }, [inboxAssets, inboxSortKey])
+  const selectedAsset =
+    sortedInboxAssets.find((asset) => asset.id === selectedAssetId) ?? sortedInboxAssets[0] ?? null
 
   useEffect(() => {
-    if (!selectedAssetId && inboxAssets[0]) {
-      setSelectedAssetId(inboxAssets[0].id)
+    if (!selectedAssetId && sortedInboxAssets[0]) {
+      setSelectedAssetId(sortedInboxAssets[0].id)
     }
-  }, [inboxAssets, selectedAssetId])
+  }, [sortedInboxAssets, selectedAssetId])
 
   async function submitStorageRoot() {
     const result = await invokeCommand<OperationResult>('add_storage_root', { input: storageRootForm })
@@ -831,19 +863,83 @@ function App() {
                   <h2>取り込み済みの候補</h2>
                 </div>
               </div>
-              <div className="thumb-grid">
-                {inboxAssets.map((asset) => (
+              <div className="view-toolbar" aria-label="inbox-view-controls">
+                <div className="toolbar-group">
+                  <span className="toolbar-label">表示</span>
+                  <button
+                    type="button"
+                    aria-label="inbox-view-grid"
+                    className={`toolbar-toggle ${inboxViewMode === 'grid' ? 'active' : ''}`}
+                    onClick={() => setInboxViewMode('grid')}
+                  >
+                    グリッド
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="inbox-view-list"
+                    className={`toolbar-toggle ${inboxViewMode === 'list' ? 'active' : ''}`}
+                    onClick={() => setInboxViewMode('list')}
+                  >
+                    リスト
+                  </button>
+                </div>
+
+                <label className="toolbar-field">
+                  <span className="toolbar-label">並び順</span>
+                  <select
+                    aria-label="inbox-sort-key"
+                    value={inboxSortKey}
+                    onChange={(e) => setInboxSortKey(e.target.value as InboxSortKey)}
+                  >
+                    <option value="title">ファイル名</option>
+                    <option value="source">取り込み元</option>
+                    <option value="duration">長さ</option>
+                    <option value="review">レビュー状態</option>
+                  </select>
+                </label>
+
+                <label className="toolbar-field">
+                  <span className="toolbar-label">サムネイル</span>
+                  <select
+                    aria-label="inbox-thumbnail-size"
+                    value={thumbnailSize}
+                    onChange={(e) => setThumbnailSize(e.target.value as ThumbnailSize)}
+                  >
+                    <option value="small">小</option>
+                    <option value="medium">中</option>
+                    <option value="large">大</option>
+                  </select>
+                </label>
+              </div>
+
+              <div
+                className={
+                  inboxViewMode === 'grid'
+                    ? `thumb-grid thumb-grid-${thumbnailSize}`
+                    : 'asset-list'
+                }
+              >
+                {sortedInboxAssets.map((asset) => (
                   <button
                     key={asset.id}
                     type="button"
                     aria-label={`asset-${asset.id}`}
-                    className={`asset-tile ${selectedAsset?.id === asset.id ? 'selected' : ''}`}
+                    className={`asset-tile ${inboxViewMode === 'list' ? 'list' : ''} ${
+                      selectedAsset?.id === asset.id ? 'selected' : ''
+                    }`}
                     onClick={() => setSelectedAssetId(asset.id)}
                   >
                     <div className="asset-thumb"><span>{asset.duration}</span></div>
-                    <strong>{asset.title}</strong>
-                    <span>{asset.sourceName}</span>
-                    <span>{reviewStatusLabel(asset.reviewStatus)}</span>
+                    <div className="asset-meta">
+                      <strong>{asset.title}</strong>
+                      <span>{asset.sourceName}</span>
+                      <span>{reviewStatusLabel(asset.reviewStatus)}</span>
+                      {inboxViewMode === 'list' ? (
+                        <span className="asset-inline-meta">
+                          {asset.resolution} / {retentionLabel(asset.retentionClass)}
+                        </span>
+                      ) : null}
+                    </div>
                   </button>
                 ))}
               </div>

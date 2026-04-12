@@ -413,6 +413,70 @@
   margin-top: 18px;
 }
 
+.thumb-grid-small {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.thumb-grid-large {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.asset-list,
+.view-toolbar {
+  margin-top: 18px;
+}
+
+.view-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: end;
+}
+
+.toolbar-group {
+  display: inline-flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.toolbar-label {
+  color: var(--muted-strong);
+  font-size: 0.875rem;
+}
+
+.toolbar-field {
+  display: grid;
+  gap: 6px;
+}
+
+.toolbar-field select {
+  min-height: 40px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: #ffffff;
+}
+
+.toolbar-toggle {
+  min-height: 40px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: #ffffff;
+  color: var(--text-h);
+  cursor: pointer;
+}
+
+.toolbar-toggle.active {
+  background: var(--accent-soft);
+  border-color: #bfd4f6;
+}
+
+.asset-list {
+  display: grid;
+  gap: 10px;
+}
+
 .asset-tile {
   display: grid;
   gap: 8px;
@@ -427,6 +491,11 @@
 .asset-tile.selected {
   border-color: var(--accent);
   box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+.asset-tile.list {
+  grid-template-columns: 160px minmax(0, 1fr);
+  align-items: center;
 }
 
 .asset-thumb {
@@ -444,6 +513,22 @@
   font-family: var(--mono);
   font-size: 0.75rem;
   color: #2c3e50;
+}
+
+.asset-meta {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.asset-meta strong,
+.asset-meta span {
+  overflow-wrap: anywhere;
+}
+
+.asset-inline-meta {
+  color: var(--muted-strong);
+  font-size: 0.875rem;
 }
 
 .detail-panel {
@@ -535,13 +620,24 @@
     grid-template-columns: 1fr;
   }
 
+  .thumb-grid-small,
+  .thumb-grid-large {
+    grid-template-columns: 1fr;
+  }
+
   .notification-banner,
-  .preset-row {
+  .preset-row,
+  .view-toolbar,
+  .toolbar-group {
     flex-direction: column;
   }
 
   .scene-strip {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .asset-tile.list {
+    grid-template-columns: 1fr;
   }
 
   .diagram-arrow {
