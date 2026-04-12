@@ -1227,6 +1227,7 @@ name = "ghiaccio-desktop"
 version = "0.1.0"
 dependencies = [
  "ghiaccio-core",
+ "ghiaccio-db",
  "log",
  "serde",
  "serde_json",

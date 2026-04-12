@@ -45,6 +45,20 @@
   border: 1px solid var(--status-border);
 }
 
+.status-meta {
+  display: grid;
+  gap: 8px;
+  font-size: 14px;
+}
+
+.status-meta code {
+  overflow-wrap: anywhere;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.55);
+  font-family: var(--mono);
+}
+
 .grid {
   display: grid;
   gap: 20px;

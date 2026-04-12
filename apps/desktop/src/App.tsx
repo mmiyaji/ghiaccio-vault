@@ -2,8 +2,15 @@ import { invoke } from '@tauri-apps/api/core'
 import { useEffect, useState } from 'react'
 import './App.css'
 
+type BootstrapState = {
+  databasePath: string
+  inboxModel: string
+  status: string
+}
+
 function App() {
   const [summary, setSummary] = useState('Connecting to desktop shell...')
+  const [bootstrap, setBootstrap] = useState<BootstrapState | null>(null)
 
   useEffect(() => {
     let active = true
@@ -17,6 +24,18 @@ function App() {
       .catch(() => {
         if (active) {
           setSummary('Web preview mode active. Tauri commands become available in desktop mode.')
+        }
+      })
+
+    invoke<BootstrapState>('bootstrap_storage_state')
+      .then((state) => {
+        if (active) {
+          setBootstrap(state)
+        }
+      })
+      .catch(() => {
+        if (active) {
+          setBootstrap(null)
         }
       })
 
@@ -38,6 +57,13 @@ function App() {
         <div className="status-card">
           <span className="status-label">Desktop status</span>
           <strong>{summary}</strong>
+          {bootstrap ? (
+            <div className="status-meta">
+              <span>{bootstrap.status}</span>
+              <code>{bootstrap.databasePath}</code>
+              <span>{bootstrap.inboxModel}</span>
+            </div>
+          ) : null}
         </div>
       </section>
 
