@@ -269,6 +269,18 @@ struct GenerateThumbnailAtInput {
     time_seconds: u64,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RegenerateNonPrimaryThumbnailsInput {
+    asset_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RegenerateAssetsInput {
+    asset_ids: Vec<String>,
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
 #[serde(rename_all = "camelCase")]
 struct MediaToolsConfig {
@@ -1144,22 +1156,118 @@ fn scene_thumbnail_positions(duration_ms: Option<u64>, count: usize) -> Vec<u64>
         .collect()
 }
 
+fn scene_positions_excluding_primary(
+    duration_ms: Option<u64>,
+    count: usize,
+    primary_position_ms: u64,
+) -> Vec<u64> {
+    let max_duration = duration_ms.unwrap_or(0).max(primary_position_ms + 5_000);
+    let mut positions = FfmpegInspector::plan_scene_thumbnails(max_duration, count + 4).positions_ms;
+    positions.retain(|position| position.abs_diff(primary_position_ms) >= 4_000);
+    positions.sort_unstable();
+    positions.truncate(count);
+
+    if positions.len() >= count {
+        return positions;
+    }
+
+    let mut fallback = vec![
+        primary_position_ms.saturating_sub(20_000),
+        primary_position_ms.saturating_sub(10_000),
+        primary_position_ms + 10_000,
+        primary_position_ms + 20_000,
+        primary_position_ms + 30_000,
+    ];
+    fallback.retain(|position| *position > 0 && position.abs_diff(primary_position_ms) >= 4_000);
+
+    for candidate in fallback {
+        if positions.iter().any(|position| position.abs_diff(candidate) < 4_000) {
+            continue;
+        }
+        positions.push(candidate);
+        if positions.len() >= count {
+            break;
+        }
+    }
+
+    positions.sort_unstable();
+    positions.truncate(count);
+    positions
+}
+
+fn pseudo_random_positions(
+    duration_ms: Option<u64>,
+    count: usize,
+    excluded_position_ms: Option<u64>,
+) -> Vec<u64> {
+    let max_duration = duration_ms.unwrap_or(0).max(30_000);
+    let start = 2_000u64;
+    let end = max_duration.saturating_sub(2_000).max(start + 1);
+    let span = end.saturating_sub(start).max(1);
+    let mut seed = now_epoch_ms()
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    let mut positions = Vec::new();
+
+    while positions.len() < count {
+        seed = seed
+            .wrapping_mul(2862933555777941757)
+            .wrapping_add(3037000493);
+        let candidate = start + (seed % span);
+        let too_close_to_primary = excluded_position_ms
+            .map(|primary| primary.abs_diff(candidate) < 4_000)
+            .unwrap_or(false);
+        let too_close_to_existing = positions
+            .iter()
+            .any(|position: &u64| position.abs_diff(candidate) < 4_000);
+
+        if too_close_to_primary || too_close_to_existing {
+            continue;
+        }
+        positions.push(candidate);
+    }
+
+    positions.sort_unstable();
+    positions
+}
+
 fn generate_thumbnail_set(
     inspector: &FfmpegInspector,
     app_data_dir: &Path,
     asset_id: &VideoAssetId,
     video_path: &Path,
     metadata: &Option<VideoMetadata>,
+    preferred_primary_position_ms: Option<u64>,
 ) -> (Vec<ThumbnailArtifact>, Option<String>, ThumbnailStatus) {
     let thumbnail_dir = app_data_dir.join("thumbnails").join(&asset_id.0);
     if let Err(_error) = fs::create_dir_all(&thumbnail_dir) {
         return (Vec::new(), None, ThumbnailStatus::Failed);
     }
 
-    let positions_ms = scene_thumbnail_positions(metadata.as_ref().and_then(|value| value.duration_ms), 5);
-    let primary_index = positions_ms.len() / 2;
     let mut thumbnails = Vec::new();
+    let duration_ms = metadata.as_ref().and_then(|value| value.duration_ms);
+    let primary_position_ms = preferred_primary_position_ms.unwrap_or_else(|| {
+        scene_thumbnail_positions(duration_ms, 5)
+            .get(2)
+            .copied()
+            .unwrap_or(1_000)
+    });
+    let primary_output_path = thumbnail_dir.join("primary.jpg");
+    let primary_request = ThumbnailRequest {
+        input_path: video_path.to_path_buf(),
+        output_path: primary_output_path.clone(),
+        position_ms: Some(primary_position_ms),
+    };
 
+    if let Ok(mut artifact) = inspector.create_thumbnail(&primary_request) {
+        artifact.id = format!("{}:primary", asset_id.0);
+        artifact.kind = ThumbnailKind::Primary;
+        artifact.source = ThumbnailSource::Auto;
+        artifact.generated_at_epoch_ms = now_epoch_ms();
+        thumbnails.push(artifact);
+    }
+
+    let positions_ms = scene_positions_excluding_primary(duration_ms, 4, primary_position_ms);
     for (index, position_ms) in positions_ms.into_iter().enumerate() {
         let output_path = thumbnail_dir.join(format!("scene-{:02}.jpg", index + 1));
         let request = ThumbnailRequest {
@@ -1170,11 +1278,7 @@ fn generate_thumbnail_set(
 
         if let Ok(mut artifact) = inspector.create_thumbnail(&request) {
             artifact.id = format!("{}:scene:{:02}", asset_id.0, index + 1);
-            artifact.kind = if index == primary_index {
-                ThumbnailKind::Primary
-            } else {
-                ThumbnailKind::Scene
-            };
+            artifact.kind = ThumbnailKind::Scene;
             artifact.source = ThumbnailSource::Auto;
             artifact.generated_at_epoch_ms = now_epoch_ms();
             thumbnails.push(artifact);
@@ -1249,7 +1353,7 @@ fn ingest_video_file(
     };
 
     let (thumbnails, primary_thumbnail_id, thumbnail_status) =
-        generate_thumbnail_set(inspector, app_data_dir, &asset_id, file_path, &metadata);
+        generate_thumbnail_set(inspector, app_data_dir, &asset_id, file_path, &metadata, None);
 
     let asset = VideoAsset {
         id: asset_id.clone(),
@@ -1374,8 +1478,23 @@ fn regenerate_asset_media_internal(
         Ok(metadata) => (MetadataStatus::Ready, Some(metadata)),
         Err(_) => (MetadataStatus::Failed, None),
     };
-    let (thumbnails, primary_thumbnail_id, thumbnail_status) =
-        generate_thumbnail_set(&inspector, app_data_dir, &asset.id, &primary_instance.path, &metadata);
+    let preferred_primary_position_ms = database
+        .list_thumbnails_for_asset(&asset.id)
+        .ok()
+        .and_then(|thumbnails| {
+            thumbnails
+                .into_iter()
+                .find(|thumbnail| thumbnail.kind == ThumbnailKind::Primary)
+                .and_then(|thumbnail| thumbnail.time_ms)
+        });
+    let (thumbnails, primary_thumbnail_id, thumbnail_status) = generate_thumbnail_set(
+        &inspector,
+        app_data_dir,
+        &asset.id,
+        &primary_instance.path,
+        &metadata,
+        preferred_primary_position_ms,
+    );
 
     asset.metadata_status = metadata_status;
     asset.thumbnail_status = thumbnail_status;
@@ -1519,6 +1638,100 @@ fn generate_thumbnail_at_internal(
 
     Ok(OperationResult {
         message: format!("Generated thumbnail at {time_seconds}s"),
+    })
+}
+
+fn regenerate_non_primary_thumbnails_random_internal(
+    database: &SqliteDatabase,
+    app_data_dir: &Path,
+    asset_id: &str,
+) -> Result<OperationResult, String> {
+    let inspector = media_inspector_from_settings(database)?;
+    let asset = find_asset(database, asset_id)?;
+    let primary_instance = primary_instance_for_asset(database, &asset.id)?;
+    let mut thumbnails = database
+        .list_thumbnails_for_asset(&asset.id)
+        .map_err(|error| format!("failed to load thumbnails: {error}"))?;
+
+    let primary_position_ms = thumbnails
+        .iter()
+        .find(|thumbnail| thumbnail.kind == ThumbnailKind::Primary)
+        .and_then(|thumbnail| thumbnail.time_ms);
+    let non_primary_indices = thumbnails
+        .iter()
+        .enumerate()
+        .filter_map(|(index, thumbnail)| {
+            (thumbnail.kind != ThumbnailKind::Primary).then_some(index)
+        })
+        .collect::<Vec<_>>();
+
+    if non_primary_indices.is_empty() {
+        return Ok(OperationResult {
+            message: "No non-primary thumbnails to regenerate".into(),
+        });
+    }
+
+    let random_positions = pseudo_random_positions(
+        asset.metadata.as_ref().and_then(|value| value.duration_ms),
+        non_primary_indices.len(),
+        primary_position_ms,
+    );
+    let thumbnail_dir = app_data_dir.join("thumbnails").join(&asset.id.0);
+    fs::create_dir_all(&thumbnail_dir)
+        .map_err(|error| format!("failed to create thumbnail dir: {error}"))?;
+
+    for (index, thumbnail_index) in non_primary_indices.into_iter().enumerate() {
+        let position_ms = random_positions[index];
+        let output_path = thumbnail_dir.join(format!("scene-random-{:02}.jpg", index + 1));
+        let request = ThumbnailRequest {
+            input_path: primary_instance.path.clone(),
+            output_path: output_path.clone(),
+            position_ms: Some(position_ms),
+        };
+        let generated = inspector
+            .create_thumbnail(&request)
+            .map_err(|error| format!("failed to regenerate thumbnail: {error}"))?;
+        let thumbnail = &mut thumbnails[thumbnail_index];
+        thumbnail.path = generated.path;
+        thumbnail.time_ms = Some(position_ms);
+        thumbnail.source = ThumbnailSource::Auto;
+        thumbnail.generated_at_epoch_ms = now_epoch_ms();
+    }
+
+    database
+        .replace_thumbnails(&asset.id, &thumbnails)
+        .map_err(|error| format!("failed to save regenerated thumbnails: {error}"))?;
+    database
+        .record_history_event(
+            &asset.id,
+            "asset_non_primary_thumbnails_regenerated",
+            Some(&json!({ "count": thumbnails.len().saturating_sub(1) }).to_string()),
+        )
+        .map_err(|error| format!("failed to record thumbnail regeneration history: {error}"))?;
+
+    Ok(OperationResult {
+        message: "Regenerated non-primary thumbnails".into(),
+    })
+}
+
+fn regenerate_assets_media_internal(
+    database: &SqliteDatabase,
+    app_data_dir: &Path,
+    asset_ids: &[String],
+) -> Result<OperationResult, String> {
+    let mut processed = 0usize;
+
+    for asset_id in asset_ids {
+        regenerate_asset_media_internal(database, app_data_dir, asset_id)?;
+        processed += 1;
+    }
+
+    Ok(OperationResult {
+        message: if processed == 0 {
+            "No assets selected".into()
+        } else {
+            format!("Regenerated media info for {processed} asset(s)")
+        },
     })
 }
 
@@ -2367,6 +2580,24 @@ async fn regenerate_missing_media(app: tauri::AppHandle) -> Result<OperationResu
 }
 
 #[tauri::command]
+async fn regenerate_assets_media(
+    app: tauri::AppHandle,
+    input: RegenerateAssetsInput,
+) -> Result<OperationResult, String> {
+    let app_data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| format!("failed to resolve app data dir: {error}"))?;
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let context = ensure_ready_from_dir(app_data_dir)?;
+        regenerate_assets_media_internal(&context.database, &context.app_data_dir, &input.asset_ids)
+    })
+    .await
+    .map_err(|error| format!("media regeneration task failed: {error}"))?
+}
+
+#[tauri::command]
 fn select_primary_thumbnail(
     app: tauri::AppHandle,
     input: SelectPrimaryThumbnailInput,
@@ -2396,6 +2627,28 @@ async fn generate_thumbnail_at(
     })
     .await
     .map_err(|error| format!("thumbnail generation task failed: {error}"))?
+}
+
+#[tauri::command]
+async fn regenerate_non_primary_thumbnails_random(
+    app: tauri::AppHandle,
+    input: RegenerateNonPrimaryThumbnailsInput,
+) -> Result<OperationResult, String> {
+    let app_data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| format!("failed to resolve app data dir: {error}"))?;
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let context = ensure_ready_from_dir(app_data_dir)?;
+        regenerate_non_primary_thumbnails_random_internal(
+            &context.database,
+            &context.app_data_dir,
+            &input.asset_id,
+        )
+    })
+    .await
+    .map_err(|error| format!("thumbnail regeneration task failed: {error}"))?
 }
 
 #[tauri::command]
@@ -2459,9 +2712,11 @@ pub fn run() {
             download_media_tools,
             cancel_media_tools_download,
             regenerate_asset_media,
+            regenerate_assets_media,
             regenerate_missing_media,
             select_primary_thumbnail,
             generate_thumbnail_at,
+            regenerate_non_primary_thumbnails_random,
             scan_all_watch_folders,
             queue_organization_for_asset,
             run_pending_jobs

@@ -503,6 +503,13 @@ function regenerateMissingMedia() {
   return { message: 'Regenerated media info for 1 asset(s)' }
 }
 
+function regenerateAssetsMedia(input: { assetIds: string[] }) {
+  for (const assetId of input.assetIds) {
+    regenerateAssetMedia({ assetId })
+  }
+  return { message: `Regenerated media info for ${input.assetIds.length} asset(s)` }
+}
+
 function assetDetail(input: { assetId: string }) {
   return {
     assetId: input.assetId,
@@ -538,6 +545,19 @@ function generateThumbnailAt(input: { assetId: string; timeSeconds: number }) {
   }
   mockState.sceneThumbnails.push(thumbnail)
   return { message: `Generated thumbnail at ${input.timeSeconds}s` }
+}
+
+function regenerateNonPrimaryThumbnailsRandom(input: { assetId: string }) {
+  let sequence = 0
+  for (const thumbnail of mockState.sceneThumbnails.filter(
+    (item) => item.assetId === input.assetId && !item.isPrimary,
+  )) {
+    sequence += 1
+    thumbnail.path = placeholderThumbnail(`random-${sequence}`, 'success')
+    thumbnail.timeMs = (sequence * 47 * 1000) + 15_000
+    thumbnail.source = 'Auto'
+  }
+  return { message: 'Regenerated non-primary thumbnails' }
 }
 
 async function invokeMock<T>(command: string, args?: Record<string, unknown>): Promise<T> {
@@ -580,12 +600,16 @@ async function invokeMock<T>(command: string, args?: Record<string, unknown>): P
       return cancelMediaToolsDownload() as T
     case 'regenerate_asset_media':
       return regenerateAssetMedia((args?.input ?? {}) as never) as T
+    case 'regenerate_assets_media':
+      return regenerateAssetsMedia((args?.input ?? {}) as never) as T
     case 'regenerate_missing_media':
       return regenerateMissingMedia() as T
     case 'select_primary_thumbnail':
       return selectPrimaryThumbnail((args?.input ?? {}) as never) as T
     case 'generate_thumbnail_at':
       return generateThumbnailAt((args?.input ?? {}) as never) as T
+    case 'regenerate_non_primary_thumbnails_random':
+      return regenerateNonPrimaryThumbnailsRandom((args?.input ?? {}) as never) as T
     case 'scan_all_watch_folders':
       return scanAllWatchFolders() as T
     case 'queue_organization_for_asset':

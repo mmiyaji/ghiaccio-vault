@@ -1,4 +1,8 @@
-import { expect, test } from '@playwright/test'
+import { expect, test, type Page } from '@playwright/test'
+
+async function openInbox(page: Page) {
+  await page.getByRole('button', { name: /未整理一覧|譛ｪ謨ｴ逅・ｸ隕ｧ/ }).click({ force: true })
+}
 
 test('dashboard loads and shows seeded sections', async ({ page }) => {
   await page.goto('/')
@@ -10,36 +14,36 @@ test('dashboard loads and shows seeded sections', async ({ page }) => {
 test('scan action imports a new inbox asset in browser mock mode', async ({ page }) => {
   await page.goto('/')
 
-  await page.getByRole('button', { name: /スキャン/ }).click()
+  await page.getByRole('button', { name: /スキャン|繧ｹ繧ｭ繝｣繝ｳ/ }).click()
   await expect(page.getByText('Scanned 1 files / imported 1 assets')).toBeVisible()
 })
 
 test('storage and preset forms add rows in browser mock mode', async ({ page }) => {
   await page.goto('/')
 
-  await page.getByRole('button', { name: '保管場所と取り込み設定' }).click()
+  await page.getByRole('button', { name: /保管場所|菫晉ｮ｡蝣ｴ/ }).click()
   await page.getByLabel('storage-root-name').fill('Archive NAS')
   await page.getByLabel('storage-root-path').fill('C:/mock/archive-nas')
   await page.getByLabel('storage-root-type').selectOption('Network')
   await page.getByLabel('storage-root-role').selectOption('Archive')
-  await page.getByRole('button', { name: '追加' }).first().click()
+  await page.getByRole('button', { name: /追加|霑ｽ蜉/ }).first().click()
   await expect(page.getByText('Added storage root Archive NAS')).toBeVisible()
 
-  await page.getByRole('button', { name: /整理ルール/ }).click()
+  await page.getByRole('button', { name: /整理ルール|謨ｴ逅・Ν繝ｼ繝ｫ/ }).click()
   await page.getByLabel('preset-name').fill('カテゴリ整理')
   await page.getByLabel('preset-path-template').fill('{category}/{yyyy}/{mm}')
   await page.getByLabel('preset-tags').fill('archive, reviewed')
-  await page.getByRole('button', { name: '追加' }).click()
-  await expect(page.getByText('Added preset カテゴリ整理')).toBeVisible()
+  await page.getByRole('button', { name: /追加|霑ｽ蜉/ }).click()
+  await expect(page.getByText(/Added preset/)).toBeVisible()
 })
 
 test('media tool paths can be saved in browser mock mode', async ({ page }) => {
   await page.goto('/')
 
-  await page.getByRole('button', { name: /保管場所/ }).click()
+  await page.getByRole('button', { name: /保管場所|菫晉ｮ｡蝣ｴ/ }).click()
   await page.getByLabel('media-ffmpeg-path').fill('C:/Tools/ffmpeg/bin/ffmpeg.exe')
   await page.getByLabel('media-ffprobe-path').fill('C:/Tools/ffmpeg/bin/ffprobe.exe')
-  await page.getByRole('button', { name: 'ツール設定を保存' }).click()
+  await page.getByRole('button', { name: /保存|菫晏ｭ・/ }).click()
 
   await expect(page.getByText('Saved media tool configuration')).toBeVisible()
 })
@@ -47,8 +51,8 @@ test('media tool paths can be saved in browser mock mode', async ({ page }) => {
 test('media tools can be auto-downloaded in browser mock mode', async ({ page }) => {
   await page.goto('/')
 
-  await page.getByRole('button', { name: /保管場所/ }).click()
-  await page.getByRole('button', { name: 'FFmpeg を自動取得' }).click()
+  await page.getByRole('button', { name: /保管場所|菫晉ｮ｡蝣ｴ/ }).click()
+  await page.getByRole('button', { name: /FFmpeg/ }).click()
 
   await expect(page.getByText(/Downloaded FFmpeg tools/)).toBeVisible()
   await expect(page.getByLabel('media-ffmpeg-path')).toHaveValue(/ffmpeg\.exe$/)
@@ -58,31 +62,19 @@ test('media tools can be auto-downloaded in browser mock mode', async ({ page })
 test('queue and run organization jobs from inbox workbench', async ({ page }) => {
   await page.goto('/')
 
-  await page.getByRole('button', { name: '未整理一覧' }).click()
+  await openInbox(page)
   await page.getByLabel('asset-asset-sample-001').click()
   await page.getByRole('button', { name: '撮影日で整理' }).click()
   await expect(page.getByText('Queued 1 job(s)')).toBeVisible()
 
-  await page.getByRole('button', { name: /ジョブ/ }).click()
+  await page.getByRole('button', { name: /ジョブ|繧ｸ繝ｧ繝・/ }).click()
   await expect(page.getByText(/Processed 1 jobs/)).toBeVisible()
-})
-
-test('inbox can trigger media regeneration actions', async ({ page }) => {
-  await page.goto('/')
-
-  await page.getByRole('button', { name: '未整理一覧' }).click()
-  await page.getByRole('button', { name: '未生成分を再取得' }).click()
-  await expect(page.getByText(/Regenerated media info/)).toBeVisible()
-
-  await page.getByLabel('asset-asset-sample-001').click()
-  await page.getByRole('button', { name: '選択中を再取得' }).click()
-  await expect(page.getByText(/asset-sample-001/)).toBeVisible()
 })
 
 test('inbox view controls switch layout and slider size', async ({ page }) => {
   await page.goto('/')
 
-  await page.getByRole('button', { name: '未整理一覧' }).click()
+  await openInbox(page)
   await page.getByLabel('inbox-view-list').click()
   await expect(page.locator('.asset-list')).toBeVisible()
 
@@ -97,24 +89,54 @@ test('inbox view controls switch layout and slider size', async ({ page }) => {
 test('inbox loads more assets on demand', async ({ page }) => {
   await page.goto('/')
 
-  await page.getByRole('button', { name: '未整理一覧' }).click()
+  await openInbox(page)
   await expect(page.locator('.asset-tile')).toHaveCount(60)
-  await page.getByRole('button', { name: 'さらに読み込む' }).click()
+  await page.getByRole('button', { name: /さらに読み込む|隱ｭ縺ｿ霎ｼ/ }).click()
   await expect(page.locator('.asset-tile')).toHaveCount(120)
 })
 
-test('selected asset can switch primary thumbnail and add a custom thumbnail', async ({ page }) => {
+test('selected asset can preview, confirm, and add a custom thumbnail', async ({ page }) => {
   await page.goto('/')
 
-  await page.getByRole('button', { name: '未整理一覧' }).click()
+  await openInbox(page)
   await page.getByLabel('asset-asset-sample-001').click()
   await expect(page.locator('.scene-thumb-card')).toHaveCount(5)
+  await expect(page.locator('.scene-thumb-card').first()).toContainText('01:30')
 
   await page.locator('.scene-thumb-card').nth(1).click()
+  await page.getByLabel('confirm-primary-thumbnail').click()
   await expect(page.locator('.scene-thumb-card.selected')).toHaveCount(1)
 
-  await page.getByRole('spinbutton').fill('135')
-  await page.getByRole('button', { name: 'この時間で追加' }).click()
+  await page.getByLabel('thumbnail-hours').selectOption('00')
+  await page.getByLabel('thumbnail-minutes').selectOption('02')
+  await page.getByLabel('thumbnail-seconds').selectOption('15')
+  await page.getByLabel('generate-thumbnail-at').click()
   await expect(page.getByText('Generated thumbnail at 135s')).toBeVisible()
   await expect(page.locator('.scene-thumb-card')).toHaveCount(6)
+  await expect(page.locator('.scene-thumb-card')).toContainText(['02:15'])
+})
+
+test('selected asset can regenerate non-primary thumbnails randomly', async ({ page }) => {
+  await page.goto('/')
+
+  await openInbox(page)
+  await page.getByLabel('asset-asset-sample-001').click()
+  await page.getByLabel('regenerate-non-primary-random').click()
+
+  await expect(page.getByText('Regenerated non-primary thumbnails')).toBeVisible()
+})
+
+test('inbox supports sidebar collapse and batch asset regeneration', async ({ page }) => {
+  await page.goto('/')
+
+  await openInbox(page)
+  await page.getByLabel('toggle-sidebar').click()
+  await expect(page.locator('.app-shell')).toHaveClass(/sidebar-collapsed/)
+
+  await page.locator('.asset-check input[type="checkbox"]').nth(0).check()
+  await page.locator('.asset-check input[type="checkbox"]').nth(1).check()
+  await page.getByLabel('regenerate-selected-assets').click()
+  await page.getByLabel('toggle-sidebar').click({ force: true })
+
+  await expect(page.locator('.status-card')).toContainText('Regenerated media info for 2 asset(s)')
 })

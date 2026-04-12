@@ -41,6 +41,8 @@ function App() {
   const [mediaTools, setMediaTools] = useState<MediaToolsConfig>(initialMediaToolsForm)
   const [section, setSection] = useState<Section>('dashboard')
   const [selectedAssetId, setSelectedAssetId] = useState<string | null>(null)
+  const [selectedAssetIds, setSelectedAssetIds] = useState<string[]>([])
+  const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false)
   const [storageRootForm, setStorageRootForm] = useState(initialStorageRootForm)
   const [watchFolderForm, setWatchFolderForm] = useState(initialWatchFolderForm)
   const [presetForm, setPresetForm] = useState(initialPresetForm)
@@ -150,6 +152,12 @@ function App() {
   }, [inboxAssets, selectedAssetId])
 
   useEffect(() => {
+    setSelectedAssetIds((current) =>
+      current.filter((assetId) => inboxAssets.some((asset) => asset.id === assetId)),
+    )
+  }, [inboxAssets])
+
+  useEffect(() => {
     async function loadSelectedAssetDetail() {
       if (!selectedAssetId) {
         setSelectedAssetDetail(null)
@@ -245,20 +253,32 @@ function App() {
   }
 
   async function regenerateSelectedMedia() {
-    if (!selectedAsset) return
+    const assetIds = selectedAssetIds.length > 0 ? selectedAssetIds : selectedAsset ? [selectedAsset.id] : []
+    if (assetIds.length === 0) return
     setIsRegeneratingMedia(true)
-    setRegenerationMessage(`${selectedAsset.title} の情報を再取得しています..`)
+    setRegenerationMessage(
+      assetIds.length === 1
+        ? `${selectedAsset?.title ?? '選択中の動画'} の情報を再取得しています..`
+        : `${assetIds.length} 件の動画情報を再取得しています..`,
+    )
 
     try {
-      const result = await invokeCommand<OperationResult>('regenerate_asset_media', {
-        input: { assetId: selectedAsset.id },
-      })
+      const result =
+        assetIds.length === 1
+          ? await invokeCommand<OperationResult>('regenerate_asset_media', {
+              input: { assetId: assetIds[0] },
+            })
+          : await invokeCommand<OperationResult>('regenerate_assets_media', {
+              input: { assetIds },
+            })
       setMessage(result.message)
       await refreshInboxPage(true)
-      const detail = await invokeCommand<AssetDetailData>('asset_detail', {
-        input: { assetId: selectedAsset.id },
-      }).catch(() => null)
-      setSelectedAssetDetail(detail)
+      if (selectedAssetId && assetIds.includes(selectedAssetId)) {
+        const detail = await invokeCommand<AssetDetailData>('asset_detail', {
+          input: { assetId: selectedAssetId },
+        }).catch(() => null)
+        setSelectedAssetDetail(detail)
+      }
     } finally {
       setIsRegeneratingMedia(false)
       setRegenerationMessage(null)
@@ -279,6 +299,26 @@ function App() {
         }).catch(() => null)
         setSelectedAssetDetail(detail)
       }
+    } finally {
+      setIsRegeneratingMedia(false)
+      setRegenerationMessage(null)
+    }
+  }
+
+  async function regenerateNonPrimaryRandom() {
+    if (!selectedAsset) return
+    setIsRegeneratingMedia(true)
+    setRegenerationMessage('代表以外の候補サムネイルをランダムに再生成しています..')
+
+    try {
+      const result = await invokeCommand<OperationResult>('regenerate_non_primary_thumbnails_random', {
+        input: { assetId: selectedAsset.id },
+      })
+      setMessage(result.message)
+      const detail = await invokeCommand<AssetDetailData>('asset_detail', {
+        input: { assetId: selectedAsset.id },
+      }).catch(() => null)
+      setSelectedAssetDetail(detail)
     } finally {
       setIsRegeneratingMedia(false)
       setRegenerationMessage(null)
@@ -324,6 +364,22 @@ function App() {
     setSelectedAssetDetail(detail)
   }
 
+  function toggleAssetSelection(assetId: string) {
+    setSelectedAssetIds((current) =>
+      current.includes(assetId)
+        ? current.filter((value) => value !== assetId)
+        : [...current, assetId],
+    )
+  }
+
+  function selectVisibleAssets() {
+    setSelectedAssetIds(inboxAssets.map((asset) => asset.id))
+  }
+
+  function clearAssetSelection() {
+    setSelectedAssetIds([])
+  }
+
   async function generateThumbnailAt(timeSeconds: number) {
     if (!selectedAsset) return
     const result = await invokeCommand<OperationResult>('generate_thumbnail_at', {
@@ -337,7 +393,7 @@ function App() {
   }
 
   return (
-    <main className="app-shell">
+    <main className={`app-shell ${isSidebarCollapsed ? 'sidebar-collapsed' : ''}`}>
       {isDownloadingMediaTools ? (
         <div
           className="blocking-overlay"
@@ -368,8 +424,20 @@ function App() {
 
       <aside className="sidebar">
         <div className="sidebar-head">
-          <p className="eyebrow">Desktop Organizer</p>
-          <h1>Ghiaccio Vault</h1>
+          <div className="sidebar-head__top">
+            <div>
+              <p className="eyebrow">Desktop Organizer</p>
+              <h1>Ghiaccio Vault</h1>
+            </div>
+            <button
+              type="button"
+              className="button secondary sidebar-toggle"
+              aria-label="toggle-sidebar"
+              onClick={() => setIsSidebarCollapsed((current) => !current)}
+            >
+              {isSidebarCollapsed ? '展開' : '折りたたむ'}
+            </button>
+          </div>
           <p className="lead">
             複数の保管場所にある未整理動画を一つの未整理一覧に集約し、整理ルールで移動・複製するための画面です。
           </p>
@@ -483,16 +551,21 @@ function App() {
             isLoadingMore={isLoadingInbox}
             selectedAsset={selectedAsset}
             selectedAssetId={selectedAssetId}
+            selectedAssetIds={selectedAssetIds}
             inboxViewMode={inboxViewMode}
             inboxSortKey={inboxSortKey}
             thumbnailSize={thumbnailSize}
             onSelectAsset={setSelectedAssetId}
+            onToggleAssetSelection={toggleAssetSelection}
+            onSelectVisibleAssets={selectVisibleAssets}
+            onClearAssetSelection={clearAssetSelection}
             onViewModeChange={setInboxViewMode}
             onSortKeyChange={setInboxSortKey}
             onThumbnailSizeChange={setThumbnailSize}
             onQueuePreset={queuePreset}
             onRegenerateSelected={regenerateSelectedMedia}
             onRegenerateMissing={regenerateMissingMedia}
+            onRegenerateNonPrimaryRandom={regenerateNonPrimaryRandom}
             onSelectPrimaryThumbnail={selectPrimaryThumbnail}
             onGenerateThumbnailAt={generateThumbnailAt}
             onLoadMore={() => void refreshInboxPage(false)}
