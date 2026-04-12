@@ -69,3 +69,4 @@ Current modeling direction:
 - logical assets separated from physical file instances
 - SQLite schema bootstrap exists under `crates/db/migrations`
 - desktop dashboard bootstraps first-run example storage roots, watch folders, and presets from SQLite
+- desktop workbench can now add settings, queue organization jobs, and execute demo move/copy operations

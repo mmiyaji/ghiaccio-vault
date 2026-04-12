@@ -1,17 +1,21 @@
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use ghiaccio_core::domain::{
     AssetArea, AssetInstance, AssetInstanceId, AssetInstanceKind, AssetInstanceStatus,
-    MetadataStatus, OrganizationActionKind, OrganizationPreset, OrganizationPresetId,
-    RetentionClass, ReviewStatus, ScanMode, StorageAvailability, StorageRole, StorageRoot,
-    StorageRootId, StorageType, ThumbnailStatus, VideoAsset, VideoAssetId, VideoMetadata,
-    WatchFolder, WatchFolderId,
+    MetadataStatus, OrganizationActionKind, OrganizationJob, OrganizationJobId,
+    OrganizationJobStatus, OrganizationPreset, OrganizationPresetId, RetentionClass, ReviewStatus,
+    ScanMode, StorageAvailability, StorageRole, StorageRoot, StorageRootId, StorageType,
+    ThumbnailStatus, VideoAsset, VideoAssetId, VideoMetadata, WatchFolder, WatchFolderId,
 };
 use ghiaccio_db::{
-    AssetInstanceRepository, AssetRepository, DatabaseLocation, PresetRepository, SqliteDatabase,
-    StorageRepository,
+    AssetInstanceRepository, AssetRepository, DatabaseLocation, JobRepository, PresetRepository,
+    SqliteDatabase, StorageRepository,
 };
-use serde::Serialize;
+use ghiaccio_organizer::{plan_destination_relative_path, plan_organization};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
 use tauri::Manager;
 
 #[tauri::command]
@@ -40,6 +44,7 @@ struct DashboardWatchSource {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct DashboardStorageTarget {
+    id: String,
     name: String,
     note: String,
     path: String,
@@ -49,9 +54,19 @@ struct DashboardStorageTarget {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct DashboardPreset {
+    id: String,
     name: String,
     action: String,
     result: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DashboardJobSummary {
+    queued: usize,
+    running: usize,
+    failed: usize,
+    succeeded: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -61,11 +76,13 @@ struct DashboardData {
     storage_targets: Vec<DashboardStorageTarget>,
     presets: Vec<DashboardPreset>,
     scene_frames: Vec<String>,
+    job_summary: DashboardJobSummary,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct StorageRootRow {
+    id: String,
     name: String,
     role: String,
     storage_type: String,
@@ -77,7 +94,8 @@ struct StorageRootRow {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct WatchFolderRow {
-    name: String,
+    id: String,
+    storage_root_id: String,
     storage_root_name: String,
     area: String,
     scan_mode: String,
@@ -88,12 +106,16 @@ struct WatchFolderRow {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PresetRow {
+    id: String,
     name: String,
     action: String,
+    target_storage_root_id: String,
     target: String,
+    favorite_target_storage_root_id: Option<String>,
     favorite_target: Option<String>,
     path_template: String,
     tags: Vec<String>,
+    favorite_copy_enabled: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -115,21 +137,283 @@ struct InboxAssetRow {
     resolution: String,
     review_status: String,
     tags: Vec<String>,
+    retention_class: String,
+    scene_label: String,
+    summary: String,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct InboxOverviewData {
     assets: Vec<InboxAssetRow>,
+    presets: Vec<DashboardPreset>,
 }
 
-fn app_database(app: &tauri::AppHandle) -> Result<(SqliteDatabase, PathBuf), String> {
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OperationResult {
+    message: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct JobExecutionResult {
+    processed: usize,
+    succeeded: usize,
+    failed: usize,
+    message: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateStorageRootInput {
+    name: String,
+    path: String,
+    storage_type: String,
+    role: String,
+    availability: String,
+    writable: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateWatchFolderInput {
+    name: String,
+    storage_root_id: String,
+    path: String,
+    area: String,
+    scan_mode: String,
+    enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreatePresetInput {
+    name: String,
+    target_storage_root_id: String,
+    target_path_template: String,
+    action: String,
+    favorite_target_storage_root_id: Option<String>,
+    favorite_copy_enabled: bool,
+    default_tags: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct QueueOrganizationInput {
+    asset_id: String,
+    preset_id: String,
+}
+
+struct AppContext {
+    database: SqliteDatabase,
+    app_data_dir: PathBuf,
+    database_path: PathBuf,
+}
+
+struct DemoPaths {
+    nas_root: PathBuf,
+    capture_root: PathBuf,
+    archive_root: PathBuf,
+    library_root: PathBuf,
+    favorites_root: PathBuf,
+    nas_watch: PathBuf,
+    capture_watch: PathBuf,
+    archive_watch: PathBuf,
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn slugify(value: &str) -> String {
+    let mut slug = String::new();
+    let mut last_dash = false;
+
+    for character in value.chars() {
+        let lower = character.to_ascii_lowercase();
+        if lower.is_ascii_alphanumeric() {
+            slug.push(lower);
+            last_dash = false;
+        } else if !last_dash {
+            slug.push('-');
+            last_dash = true;
+        }
+    }
+
+    slug.trim_matches('-').to_string()
+}
+
+fn make_id(prefix: &str, value: &str) -> String {
+    let slug = slugify(value);
+    let suffix = if slug.is_empty() {
+        now_epoch_ms().to_string()
+    } else {
+        slug
+    };
+    format!("{prefix}-{suffix}")
+}
+
+fn parse_storage_type(value: &str) -> Result<StorageType, String> {
+    match value {
+        "Local" => Ok(StorageType::Local),
+        "External" => Ok(StorageType::External),
+        "Network" => Ok(StorageType::Network),
+        other => Err(format!("unsupported storage type: {other}")),
+    }
+}
+
+fn parse_storage_role(value: &str) -> Result<StorageRole, String> {
+    match value {
+        "InboxSource" => Ok(StorageRole::InboxSource),
+        "Library" => Ok(StorageRole::Library),
+        "FavoritesBackup" => Ok(StorageRole::FavoritesBackup),
+        "Archive" => Ok(StorageRole::Archive),
+        other => Err(format!("unsupported storage role: {other}")),
+    }
+}
+
+fn parse_storage_availability(value: &str) -> Result<StorageAvailability, String> {
+    match value {
+        "Online" => Ok(StorageAvailability::Online),
+        "Offline" => Ok(StorageAvailability::Offline),
+        "Unknown" => Ok(StorageAvailability::Unknown),
+        other => Err(format!("unsupported storage availability: {other}")),
+    }
+}
+
+fn parse_asset_area(value: &str) -> Result<AssetArea, String> {
+    match value {
+        "Inbox" => Ok(AssetArea::Inbox),
+        "Organized" => Ok(AssetArea::Organized),
+        other => Err(format!("unsupported asset area: {other}")),
+    }
+}
+
+fn parse_scan_mode(value: &str) -> Result<ScanMode, String> {
+    match value {
+        "Watch" => Ok(ScanMode::Watch),
+        "Scheduled" => Ok(ScanMode::Scheduled),
+        "Manual" => Ok(ScanMode::Manual),
+        other => Err(format!("unsupported scan mode: {other}")),
+    }
+}
+
+fn parse_action(value: &str) -> Result<OrganizationActionKind, String> {
+    match value {
+        "Move" => Ok(OrganizationActionKind::Move),
+        "Copy" => Ok(OrganizationActionKind::Copy),
+        other => Err(format!("unsupported action: {other}")),
+    }
+}
+
+fn scan_mode_label(scan_mode: ScanMode) -> &'static str {
+    match scan_mode {
+        ScanMode::Watch => "ファイル監視",
+        ScanMode::Scheduled => "定期スキャン",
+        ScanMode::Manual => "手動",
+    }
+}
+
+fn storage_status_label(availability: StorageAvailability) -> &'static str {
+    match availability {
+        StorageAvailability::Online => "Online",
+        StorageAvailability::Offline => "Offline",
+        StorageAvailability::Unknown => "要確認",
+    }
+}
+
+fn storage_role_label(role: StorageRole) -> &'static str {
+    match role {
+        StorageRole::InboxSource => "未整理ソース",
+        StorageRole::Library => "整理先ライブラリ",
+        StorageRole::FavoritesBackup => "お気に入り退避先",
+        StorageRole::Archive => "長期保管",
+    }
+}
+
+fn storage_policy_label(role: StorageRole) -> &'static str {
+    match role {
+        StorageRole::InboxSource => "受け入れ専用",
+        StorageRole::Library => "移動",
+        StorageRole::FavoritesBackup => "コピー",
+        StorageRole::Archive => "保管",
+    }
+}
+
+fn storage_type_label(storage_type: StorageType) -> &'static str {
+    match storage_type {
+        StorageType::Local => "Local",
+        StorageType::External => "External",
+        StorageType::Network => "Network",
+    }
+}
+
+fn review_status_label(review_status: ReviewStatus) -> &'static str {
+    match review_status {
+        ReviewStatus::New => "未確認",
+        ReviewStatus::Triaged => "振り分け済み",
+        ReviewStatus::Deferred => "保留",
+        ReviewStatus::Organized => "整理済み",
+    }
+}
+
+fn retention_label(retention_class: RetentionClass) -> &'static str {
+    match retention_class {
+        RetentionClass::Normal => "通常",
+        RetentionClass::Favorite => "お気に入り",
+        RetentionClass::Archive => "保管",
+    }
+}
+
+fn asset_area_label(area: AssetArea) -> &'static str {
+    match area {
+        AssetArea::Inbox => "Inbox",
+        AssetArea::Organized => "Organized",
+    }
+}
+
+fn preset_action_label(action: OrganizationActionKind, favorite_copy_enabled: bool) -> String {
+    match (action, favorite_copy_enabled) {
+        (OrganizationActionKind::Move, true) => "Move + Copy".into(),
+        (OrganizationActionKind::Move, false) => "Move".into(),
+        (OrganizationActionKind::Copy, true) => "Copy + Mirror".into(),
+        (OrganizationActionKind::Copy, false) => "Copy".into(),
+    }
+}
+
+fn format_duration(duration_ms: Option<u64>) -> String {
+    let total_seconds = duration_ms.unwrap_or(0) / 1000;
+    let minutes = total_seconds / 60;
+    let seconds = total_seconds % 60;
+    format!("{minutes:02}:{seconds:02}")
+}
+
+fn format_resolution(metadata: &Option<VideoMetadata>) -> String {
+    metadata
+        .as_ref()
+        .and_then(|metadata| metadata.width.zip(metadata.height))
+        .map(|(width, height)| format!("{width}×{height}"))
+        .unwrap_or_else(|| "未解析".into())
+}
+
+fn instance_title(path: &Path, fallback: &str) -> String {
+    path.file_name()
+        .and_then(|value| value.to_str())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+fn app_context(app: &tauri::AppHandle) -> Result<AppContext, String> {
     let app_data_dir = app
         .path()
         .app_data_dir()
         .map_err(|error| format!("failed to resolve app data dir: {error}"))?;
 
-    std::fs::create_dir_all(&app_data_dir).map_err(|error| {
+    fs::create_dir_all(&app_data_dir).map_err(|error| {
         format!(
             "failed to create app data dir {}: {error}",
             app_data_dir.display()
@@ -137,27 +421,76 @@ fn app_database(app: &tauri::AppHandle) -> Result<(SqliteDatabase, PathBuf), Str
     })?;
 
     let database_path = app_data_dir.join("ghiaccio-vault.sqlite3");
-    let location = DatabaseLocation::new(database_path.clone());
-    let database = SqliteDatabase::open(&location)
+    let database = SqliteDatabase::open(&DatabaseLocation::new(database_path.clone()))
         .map_err(|error| format!("failed to initialize sqlite database: {error}"))?;
 
-    Ok((database, database_path))
+    Ok(AppContext {
+        database,
+        app_data_dir,
+        database_path,
+    })
 }
 
-fn seed_dashboard_defaults(database: &SqliteDatabase) -> Result<(), String> {
-    if !database
-        .list_storage_roots()
-        .map_err(|error| format!("failed to list storage roots: {error}"))?
-        .is_empty()
-    {
-        return Ok(());
+fn demo_paths(app_data_dir: &Path) -> DemoPaths {
+    let demo_root = app_data_dir.join("demo");
+    let nas_root = demo_root.join("nas-videos");
+    let capture_root = demo_root.join("capture-ssd");
+    let archive_root = demo_root.join("archive-usb");
+    let library_root = demo_root.join("library");
+    let favorites_root = demo_root.join("favorites");
+
+    DemoPaths {
+        nas_watch: nas_root.join("incoming"),
+        capture_watch: capture_root.join("drop"),
+        archive_watch: archive_root.join("import"),
+        nas_root,
+        capture_root,
+        archive_root,
+        library_root,
+        favorites_root,
+    }
+}
+
+fn ensure_demo_file(path: &Path, label: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| {
+            format!(
+                "failed to create demo directory {}: {error}",
+                parent.display()
+            )
+        })?;
     }
 
-    let roots = vec![
+    if !path.exists() {
+        fs::write(path, format!("demo payload for {label}\n"))
+            .map_err(|error| format!("failed to create demo file {}: {error}", path.display()))?;
+    }
+
+    Ok(())
+}
+
+fn seed_demo_state(database: &SqliteDatabase, app_data_dir: &Path) -> Result<(), String> {
+    let paths = demo_paths(app_data_dir);
+    for directory in [
+        &paths.nas_watch,
+        &paths.capture_watch,
+        &paths.archive_watch,
+        &paths.library_root,
+        &paths.favorites_root,
+    ] {
+        fs::create_dir_all(directory).map_err(|error| {
+            format!(
+                "failed to create demo directory {}: {error}",
+                directory.display()
+            )
+        })?;
+    }
+
+    let storage_roots = vec![
         StorageRoot {
             id: StorageRootId("root-nas-inbox".into()),
             name: "NAS Incoming".into(),
-            root_path: PathBuf::from(r"\\nas\videos"),
+            root_path: paths.nas_root.clone(),
             storage_type: StorageType::Network,
             role: StorageRole::InboxSource,
             availability: StorageAvailability::Online,
@@ -166,7 +499,7 @@ fn seed_dashboard_defaults(database: &SqliteDatabase) -> Result<(), String> {
         StorageRoot {
             id: StorageRootId("root-capture-ssd".into()),
             name: "Capture SSD".into(),
-            root_path: PathBuf::from(r"D:\capture"),
+            root_path: paths.capture_root.clone(),
             storage_type: StorageType::Local,
             role: StorageRole::InboxSource,
             availability: StorageAvailability::Online,
@@ -175,7 +508,7 @@ fn seed_dashboard_defaults(database: &SqliteDatabase) -> Result<(), String> {
         StorageRoot {
             id: StorageRootId("root-archive-usb".into()),
             name: "Archive USB".into(),
-            root_path: PathBuf::from(r"F:\camera-dump"),
+            root_path: paths.archive_root.clone(),
             storage_type: StorageType::External,
             role: StorageRole::InboxSource,
             availability: StorageAvailability::Unknown,
@@ -184,7 +517,7 @@ fn seed_dashboard_defaults(database: &SqliteDatabase) -> Result<(), String> {
         StorageRoot {
             id: StorageRootId("root-library".into()),
             name: "Library".into(),
-            root_path: PathBuf::from(r"E:\vault\library"),
+            root_path: paths.library_root.clone(),
             storage_type: StorageType::Local,
             role: StorageRole::Library,
             availability: StorageAvailability::Online,
@@ -193,7 +526,7 @@ fn seed_dashboard_defaults(database: &SqliteDatabase) -> Result<(), String> {
         StorageRoot {
             id: StorageRootId("root-favorites".into()),
             name: "Favorites Mirror".into(),
-            root_path: PathBuf::from(r"G:\vault-favorites"),
+            root_path: paths.favorites_root.clone(),
             storage_type: StorageType::External,
             role: StorageRole::FavoritesBackup,
             availability: StorageAvailability::Online,
@@ -201,17 +534,17 @@ fn seed_dashboard_defaults(database: &SqliteDatabase) -> Result<(), String> {
         },
     ];
 
-    for root in &roots {
-        database
-            .save_storage_root(root)
-            .map_err(|error| format!("failed to seed storage root {}: {error}", root.name))?;
+    for storage_root in &storage_roots {
+        database.save_storage_root(storage_root).map_err(|error| {
+            format!("failed to save storage root {}: {error}", storage_root.name)
+        })?;
     }
 
     let watch_folders = vec![
         WatchFolder {
             id: WatchFolderId("watch-nas-incoming".into()),
             storage_root_id: StorageRootId("root-nas-inbox".into()),
-            path: PathBuf::from(r"\\nas\videos\incoming"),
+            path: paths.nas_watch.clone(),
             area: AssetArea::Inbox,
             scan_mode: ScanMode::Scheduled,
             enabled: true,
@@ -219,7 +552,7 @@ fn seed_dashboard_defaults(database: &SqliteDatabase) -> Result<(), String> {
         WatchFolder {
             id: WatchFolderId("watch-capture-drop".into()),
             storage_root_id: StorageRootId("root-capture-ssd".into()),
-            path: PathBuf::from(r"D:\capture\drop"),
+            path: paths.capture_watch.clone(),
             area: AssetArea::Inbox,
             scan_mode: ScanMode::Watch,
             enabled: true,
@@ -227,7 +560,7 @@ fn seed_dashboard_defaults(database: &SqliteDatabase) -> Result<(), String> {
         WatchFolder {
             id: WatchFolderId("watch-archive-manual".into()),
             storage_root_id: StorageRootId("root-archive-usb".into()),
-            path: PathBuf::from(r"F:\camera-dump\import"),
+            path: paths.archive_watch.clone(),
             area: AssetArea::Inbox,
             scan_mode: ScanMode::Manual,
             enabled: true,
@@ -236,10 +569,7 @@ fn seed_dashboard_defaults(database: &SqliteDatabase) -> Result<(), String> {
 
     for watch_folder in &watch_folders {
         database.save_watch_folder(watch_folder).map_err(|error| {
-            format!(
-                "failed to seed watch folder {}: {error}",
-                watch_folder.path.display()
-            )
+            format!("failed to save watch folder {}: {error}", watch_folder.id.0)
         })?;
     }
 
@@ -282,215 +612,146 @@ fn seed_dashboard_defaults(database: &SqliteDatabase) -> Result<(), String> {
     for preset in &presets {
         database
             .save_preset(preset)
-            .map_err(|error| format!("failed to seed preset {}: {error}", preset.name))?;
+            .map_err(|error| format!("failed to save preset {}: {error}", preset.name))?;
+    }
+
+    let sample_data = vec![
+        (
+            paths.nas_watch.join("family").join("clip-001.mp4"),
+            VideoAsset {
+                id: VideoAssetId("asset-sample-001".into()),
+                area: AssetArea::Inbox,
+                review_status: ReviewStatus::New,
+                retention_class: RetentionClass::Normal,
+                imported_at_epoch_ms: 1_744_292_400_000,
+                last_reviewed_at_epoch_ms: None,
+                metadata_status: MetadataStatus::Ready,
+                thumbnail_status: ThumbnailStatus::Ready,
+                metadata: Some(VideoMetadata {
+                    duration_ms: Some(152_000),
+                    width: Some(1920),
+                    height: Some(1080),
+                    video_codec: Some("h264".into()),
+                    audio_codec: Some("aac".into()),
+                    container_format: Some("mp4".into()),
+                    bitrate: Some(8_500_000),
+                    raw_probe_json: None,
+                }),
+                primary_thumbnail_id: Some("thumb-sample-001".into()),
+                tags: vec!["family".into(), "camera".into()],
+                rating: None,
+                comment: Some("holiday inbox sample".into()),
+            },
+            AssetInstance {
+                id: AssetInstanceId("instance-sample-001".into()),
+                asset_id: VideoAssetId("asset-sample-001".into()),
+                storage_root_id: StorageRootId("root-nas-inbox".into()),
+                watch_folder_id: Some(WatchFolderId("watch-nas-incoming".into())),
+                path: paths.nas_watch.join("family").join("clip-001.mp4"),
+                file_size_bytes: 154_000_000,
+                kind: AssetInstanceKind::Primary,
+                status: AssetInstanceStatus::Present,
+                discovered_at_epoch_ms: 1_744_292_400_000,
+                created_at_epoch_ms: 1_744_292_400_000,
+            },
+        ),
+        (
+            paths.capture_watch.join("trip").join("favorite-cut.mov"),
+            VideoAsset {
+                id: VideoAssetId("asset-sample-002".into()),
+                area: AssetArea::Inbox,
+                review_status: ReviewStatus::Deferred,
+                retention_class: RetentionClass::Favorite,
+                imported_at_epoch_ms: 1_744_295_100_000,
+                last_reviewed_at_epoch_ms: Some(1_744_295_900_000),
+                metadata_status: MetadataStatus::Ready,
+                thumbnail_status: ThumbnailStatus::Ready,
+                metadata: Some(VideoMetadata {
+                    duration_ms: Some(84_000),
+                    width: Some(3840),
+                    height: Some(2160),
+                    video_codec: Some("hevc".into()),
+                    audio_codec: Some("aac".into()),
+                    container_format: Some("mov".into()),
+                    bitrate: Some(22_000_000),
+                    raw_probe_json: None,
+                }),
+                primary_thumbnail_id: Some("thumb-sample-002".into()),
+                tags: vec!["favorite".into(), "trip".into()],
+                rating: Some(5),
+                comment: Some("keep mirror copy".into()),
+            },
+            AssetInstance {
+                id: AssetInstanceId("instance-sample-002".into()),
+                asset_id: VideoAssetId("asset-sample-002".into()),
+                storage_root_id: StorageRootId("root-capture-ssd".into()),
+                watch_folder_id: Some(WatchFolderId("watch-capture-drop".into())),
+                path: paths.capture_watch.join("trip").join("favorite-cut.mov"),
+                file_size_bytes: 460_000_000,
+                kind: AssetInstanceKind::Primary,
+                status: AssetInstanceStatus::Present,
+                discovered_at_epoch_ms: 1_744_295_100_000,
+                created_at_epoch_ms: 1_744_295_100_000,
+            },
+        ),
+        (
+            paths.archive_watch.join("session-003.mxf"),
+            VideoAsset {
+                id: VideoAssetId("asset-sample-003".into()),
+                area: AssetArea::Inbox,
+                review_status: ReviewStatus::Triaged,
+                retention_class: RetentionClass::Normal,
+                imported_at_epoch_ms: 1_744_300_500_000,
+                last_reviewed_at_epoch_ms: Some(1_744_301_000_000),
+                metadata_status: MetadataStatus::Ready,
+                thumbnail_status: ThumbnailStatus::Queued,
+                metadata: Some(VideoMetadata {
+                    duration_ms: Some(241_000),
+                    width: Some(1280),
+                    height: Some(720),
+                    video_codec: Some("h264".into()),
+                    audio_codec: Some("pcm_s16le".into()),
+                    container_format: Some("mxf".into()),
+                    bitrate: Some(50_000_000),
+                    raw_probe_json: None,
+                }),
+                primary_thumbnail_id: None,
+                tags: vec!["capture".into()],
+                rating: None,
+                comment: Some("needs scene thumbnails".into()),
+            },
+            AssetInstance {
+                id: AssetInstanceId("instance-sample-003".into()),
+                asset_id: VideoAssetId("asset-sample-003".into()),
+                storage_root_id: StorageRootId("root-archive-usb".into()),
+                watch_folder_id: Some(WatchFolderId("watch-archive-manual".into())),
+                path: paths.archive_watch.join("session-003.mxf"),
+                file_size_bytes: 1_800_000_000,
+                kind: AssetInstanceKind::Primary,
+                status: AssetInstanceStatus::Present,
+                discovered_at_epoch_ms: 1_744_300_500_000,
+                created_at_epoch_ms: 1_744_300_500_000,
+            },
+        ),
+    ];
+
+    for (path, asset, instance) in sample_data {
+        ensure_demo_file(&path, &asset.id.0)?;
+        database
+            .upsert_asset(&asset)
+            .map_err(|error| format!("failed to upsert asset {}: {error}", asset.id.0))?;
+        database.upsert_instance(&instance).map_err(|error| {
+            format!("failed to upsert asset instance {}: {error}", instance.id.0)
+        })?;
     }
 
     Ok(())
 }
 
-fn seed_inbox_assets(database: &SqliteDatabase) -> Result<(), String> {
-    if !database
-        .list_inbox_assets()
-        .map_err(|error| format!("failed to list inbox assets: {error}"))?
-        .is_empty()
-    {
-        return Ok(());
-    }
-
-    let assets = vec![
-        VideoAsset {
-            id: VideoAssetId("asset-sample-001".into()),
-            area: AssetArea::Inbox,
-            review_status: ReviewStatus::New,
-            retention_class: RetentionClass::Normal,
-            imported_at_epoch_ms: 1_744_292_400_000,
-            last_reviewed_at_epoch_ms: None,
-            metadata_status: MetadataStatus::Ready,
-            thumbnail_status: ThumbnailStatus::Ready,
-            metadata: Some(VideoMetadata {
-                duration_ms: Some(152_000),
-                width: Some(1920),
-                height: Some(1080),
-                video_codec: Some("h264".into()),
-                audio_codec: Some("aac".into()),
-                container_format: Some("mp4".into()),
-                bitrate: Some(8_500_000),
-                raw_probe_json: None,
-            }),
-            primary_thumbnail_id: Some("thumb-sample-001".into()),
-            tags: vec!["camera".into(), "family".into()],
-            rating: None,
-            comment: None,
-        },
-        VideoAsset {
-            id: VideoAssetId("asset-sample-002".into()),
-            area: AssetArea::Inbox,
-            review_status: ReviewStatus::Deferred,
-            retention_class: RetentionClass::Favorite,
-            imported_at_epoch_ms: 1_744_295_100_000,
-            last_reviewed_at_epoch_ms: Some(1_744_295_900_000),
-            metadata_status: MetadataStatus::Ready,
-            thumbnail_status: ThumbnailStatus::Ready,
-            metadata: Some(VideoMetadata {
-                duration_ms: Some(84_000),
-                width: Some(3840),
-                height: Some(2160),
-                video_codec: Some("hevc".into()),
-                audio_codec: Some("aac".into()),
-                container_format: Some("mov".into()),
-                bitrate: Some(22_000_000),
-                raw_probe_json: None,
-            }),
-            primary_thumbnail_id: Some("thumb-sample-002".into()),
-            tags: vec!["favorite".into(), "trip".into()],
-            rating: Some(5),
-            comment: Some("keep mirror copy".into()),
-        },
-        VideoAsset {
-            id: VideoAssetId("asset-sample-003".into()),
-            area: AssetArea::Inbox,
-            review_status: ReviewStatus::Triaged,
-            retention_class: RetentionClass::Normal,
-            imported_at_epoch_ms: 1_744_300_500_000,
-            last_reviewed_at_epoch_ms: Some(1_744_301_000_000),
-            metadata_status: MetadataStatus::Ready,
-            thumbnail_status: ThumbnailStatus::Queued,
-            metadata: Some(VideoMetadata {
-                duration_ms: Some(241_000),
-                width: Some(1280),
-                height: Some(720),
-                video_codec: Some("h264".into()),
-                audio_codec: Some("pcm_s16le".into()),
-                container_format: Some("mxf".into()),
-                bitrate: Some(50_000_000),
-                raw_probe_json: None,
-            }),
-            primary_thumbnail_id: None,
-            tags: vec!["capture".into()],
-            rating: None,
-            comment: Some("needs scene thumbnails".into()),
-        },
-    ];
-
-    let instances = vec![
-        AssetInstance {
-            id: AssetInstanceId("instance-sample-001".into()),
-            asset_id: VideoAssetId("asset-sample-001".into()),
-            storage_root_id: StorageRootId("root-nas-inbox".into()),
-            watch_folder_id: Some(WatchFolderId("watch-nas-incoming".into())),
-            path: PathBuf::from(r"\\nas\videos\incoming\family\clip-001.mp4"),
-            file_size_bytes: 154_000_000,
-            kind: AssetInstanceKind::Primary,
-            status: AssetInstanceStatus::Present,
-            discovered_at_epoch_ms: 1_744_292_400_000,
-            created_at_epoch_ms: 1_744_292_400_000,
-        },
-        AssetInstance {
-            id: AssetInstanceId("instance-sample-002".into()),
-            asset_id: VideoAssetId("asset-sample-002".into()),
-            storage_root_id: StorageRootId("root-capture-ssd".into()),
-            watch_folder_id: Some(WatchFolderId("watch-capture-drop".into())),
-            path: PathBuf::from(r"D:\capture\drop\trip\favorite-cut.mov"),
-            file_size_bytes: 460_000_000,
-            kind: AssetInstanceKind::Primary,
-            status: AssetInstanceStatus::Present,
-            discovered_at_epoch_ms: 1_744_295_100_000,
-            created_at_epoch_ms: 1_744_295_100_000,
-        },
-        AssetInstance {
-            id: AssetInstanceId("instance-sample-003".into()),
-            asset_id: VideoAssetId("asset-sample-003".into()),
-            storage_root_id: StorageRootId("root-archive-usb".into()),
-            watch_folder_id: Some(WatchFolderId("watch-archive-manual".into())),
-            path: PathBuf::from(r"F:\camera-dump\import\session-003.mxf"),
-            file_size_bytes: 1_800_000_000,
-            kind: AssetInstanceKind::Primary,
-            status: AssetInstanceStatus::Present,
-            discovered_at_epoch_ms: 1_744_300_500_000,
-            created_at_epoch_ms: 1_744_300_500_000,
-        },
-    ];
-
-    for asset in &assets {
-        database
-            .upsert_asset(asset)
-            .map_err(|error| format!("failed to seed asset {}: {error}", asset.id.0))?;
-    }
-
-    for instance in &instances {
-        database
-            .upsert_instance(instance)
-            .map_err(|error| format!("failed to seed asset instance {}: {error}", instance.id.0))?;
-    }
-
-    Ok(())
-}
-
-fn scan_mode_label(scan_mode: ScanMode) -> &'static str {
-    match scan_mode {
-        ScanMode::Watch => "ファイル監視",
-        ScanMode::Scheduled => "定期スキャン",
-        ScanMode::Manual => "手動",
-    }
-}
-
-fn storage_status_label(availability: StorageAvailability) -> &'static str {
-    match availability {
-        StorageAvailability::Online => "Online",
-        StorageAvailability::Offline => "Offline",
-        StorageAvailability::Unknown => "要確認",
-    }
-}
-
-fn storage_role_note(role: StorageRole) -> &'static str {
-    match role {
-        StorageRole::InboxSource => "未整理ソース",
-        StorageRole::Library => "整理先ライブラリ",
-        StorageRole::FavoritesBackup => "お気に入り退避先",
-        StorageRole::Archive => "長期保管",
-    }
-}
-
-fn storage_policy_label(role: StorageRole) -> &'static str {
-    match role {
-        StorageRole::InboxSource => "受け入れ専用",
-        StorageRole::Library => "移動",
-        StorageRole::FavoritesBackup => "コピー",
-        StorageRole::Archive => "保管",
-    }
-}
-
-fn preset_action_label(action: OrganizationActionKind, favorite_copy_enabled: bool) -> String {
-    match (action, favorite_copy_enabled) {
-        (OrganizationActionKind::Move, true) => "Move + Copy".into(),
-        (OrganizationActionKind::Move, false) => "Move".into(),
-        (OrganizationActionKind::Copy, true) => "Copy + Mirror".into(),
-        (OrganizationActionKind::Copy, false) => "Copy".into(),
-    }
-}
-
-fn asset_area_label(area: AssetArea) -> &'static str {
-    match area {
-        AssetArea::Inbox => "Inbox",
-        AssetArea::Organized => "Organized",
-    }
-}
-
-fn review_status_label(status: ReviewStatus) -> &'static str {
-    match status {
-        ReviewStatus::New => "未確認",
-        ReviewStatus::Triaged => "振り分け済み",
-        ReviewStatus::Deferred => "保留",
-        ReviewStatus::Organized => "整理済み",
-    }
-}
-
-fn storage_type_label(storage_type: StorageType) -> &'static str {
-    match storage_type {
-        StorageType::Local => "Local",
-        StorageType::External => "External",
-        StorageType::Network => "Network",
-    }
+fn ensure_ready(app: &tauri::AppHandle) -> Result<AppContext, String> {
+    let context = app_context(app)?;
+    seed_demo_state(&context.database, &context.app_data_dir)?;
+    Ok(context)
 }
 
 fn storage_root_name<'a>(storage_roots: &'a [StorageRoot], id: &StorageRootId) -> &'a str {
@@ -501,25 +762,32 @@ fn storage_root_name<'a>(storage_roots: &'a [StorageRoot], id: &StorageRootId) -
         .unwrap_or("Unknown")
 }
 
-#[tauri::command]
-fn bootstrap_storage_state(app: tauri::AppHandle) -> Result<BootstrapState, String> {
-    let (database, database_path) = app_database(&app)?;
-    seed_dashboard_defaults(&database)?;
-    seed_inbox_assets(&database)?;
+fn collect_job_summary(database: &SqliteDatabase) -> Result<DashboardJobSummary, String> {
+    let jobs = database
+        .list_all_jobs()
+        .map_err(|error| format!("failed to load jobs: {error}"))?;
 
-    Ok(BootstrapState {
-        database_path: database_path.display().to_string(),
-        inbox_model: "Logical inbox backed by many watch folders".into(),
-        status: "SQLite ready".into(),
-    })
+    let mut summary = DashboardJobSummary {
+        queued: 0,
+        running: 0,
+        failed: 0,
+        succeeded: 0,
+    };
+
+    for job in jobs {
+        match job.status {
+            OrganizationJobStatus::Queued => summary.queued += 1,
+            OrganizationJobStatus::Running => summary.running += 1,
+            OrganizationJobStatus::Failed => summary.failed += 1,
+            OrganizationJobStatus::Succeeded => summary.succeeded += 1,
+            OrganizationJobStatus::Cancelled => {}
+        }
+    }
+
+    Ok(summary)
 }
 
-#[tauri::command]
-fn dashboard_data(app: tauri::AppHandle) -> Result<DashboardData, String> {
-    let (database, _database_path) = app_database(&app)?;
-    seed_dashboard_defaults(&database)?;
-    seed_inbox_assets(&database)?;
-
+fn load_dashboard_data(database: &SqliteDatabase) -> Result<DashboardData, String> {
     let storage_roots = database
         .list_storage_roots()
         .map_err(|error| format!("failed to load storage roots: {error}"))?;
@@ -530,70 +798,57 @@ fn dashboard_data(app: tauri::AppHandle) -> Result<DashboardData, String> {
         .list_presets()
         .map_err(|error| format!("failed to load presets: {error}"))?;
 
-    let watch_sources = watch_folders
-        .into_iter()
-        .map(|watch_folder| {
-            let root = storage_roots
-                .iter()
-                .find(|root| root.id == watch_folder.storage_root_id);
-
-            DashboardWatchSource {
-                name: root
-                    .map(|storage_root| storage_root.name.clone())
-                    .unwrap_or_else(|| watch_folder.id.0.clone()),
-                path: watch_folder.path.display().to_string(),
-                mode: scan_mode_label(watch_folder.scan_mode).into(),
-                status: root
-                    .map(|storage_root| storage_status_label(storage_root.availability).into())
-                    .unwrap_or_else(|| "未登録".into()),
-                assets: if watch_folder.enabled {
-                    "初回スキャン待ち".into()
-                } else {
-                    "無効".into()
-                },
-            }
-        })
-        .collect();
-
-    let storage_targets = storage_roots
-        .into_iter()
-        .filter(|storage_root| {
-            matches!(
-                storage_root.role,
-                StorageRole::Library | StorageRole::FavoritesBackup | StorageRole::Archive
-            )
-        })
-        .map(|storage_root| DashboardStorageTarget {
-            name: storage_root.name,
-            note: storage_role_note(storage_root.role).into(),
-            path: storage_root.root_path.display().to_string(),
-            policy: storage_policy_label(storage_root.role).into(),
-        })
-        .collect();
-
-    let presets = presets
-        .into_iter()
-        .map(|preset| DashboardPreset {
-            name: preset.name,
-            action: preset_action_label(preset.action, preset.favorite_copy_enabled),
-            result: if preset.favorite_copy_enabled {
-                format!(
-                    "{} -> {} + favorite copy",
-                    preset.target_storage_root_id.0, preset.target_path_template
-                )
-            } else {
-                format!(
-                    "{} -> {}",
-                    preset.target_storage_root_id.0, preset.target_path_template
-                )
-            },
-        })
-        .collect();
-
     Ok(DashboardData {
-        watch_sources,
-        storage_targets,
-        presets,
+        watch_sources: watch_folders
+            .into_iter()
+            .map(|watch_folder| {
+                let root = storage_roots
+                    .iter()
+                    .find(|root| root.id == watch_folder.storage_root_id);
+                DashboardWatchSource {
+                    name: root
+                        .map(|storage_root| storage_root.name.clone())
+                        .unwrap_or_else(|| watch_folder.id.0.clone()),
+                    path: watch_folder.path.display().to_string(),
+                    mode: scan_mode_label(watch_folder.scan_mode).into(),
+                    status: root
+                        .map(|storage_root| {
+                            storage_status_label(storage_root.availability).to_string()
+                        })
+                        .unwrap_or_else(|| "未登録".into()),
+                    assets: if watch_folder.enabled {
+                        "初回スキャン待ち".into()
+                    } else {
+                        "無効".into()
+                    },
+                }
+            })
+            .collect(),
+        storage_targets: storage_roots
+            .iter()
+            .filter(|root| {
+                matches!(
+                    root.role,
+                    StorageRole::Library | StorageRole::FavoritesBackup | StorageRole::Archive
+                )
+            })
+            .map(|root| DashboardStorageTarget {
+                id: root.id.0.clone(),
+                name: root.name.clone(),
+                note: storage_role_label(root.role).into(),
+                path: root.root_path.display().to_string(),
+                policy: storage_policy_label(root.role).into(),
+            })
+            .collect(),
+        presets: presets
+            .iter()
+            .map(|preset| DashboardPreset {
+                id: preset.id.0.clone(),
+                name: preset.name.clone(),
+                action: preset_action_label(preset.action, preset.favorite_copy_enabled),
+                result: preset.target_path_template.clone(),
+            })
+            .collect(),
         scene_frames: vec![
             "00:24".into(),
             "00:48".into(),
@@ -602,15 +857,13 @@ fn dashboard_data(app: tauri::AppHandle) -> Result<DashboardData, String> {
             "02:00".into(),
             "02:24".into(),
         ],
+        job_summary: collect_job_summary(database)?,
     })
 }
 
-#[tauri::command]
-fn storage_configuration(app: tauri::AppHandle) -> Result<StorageConfigurationData, String> {
-    let (database, _database_path) = app_database(&app)?;
-    seed_dashboard_defaults(&database)?;
-    seed_inbox_assets(&database)?;
-
+fn load_storage_configuration(
+    database: &SqliteDatabase,
+) -> Result<StorageConfigurationData, String> {
     let storage_roots = database
         .list_storage_roots()
         .map_err(|error| format!("failed to load storage roots: {error}"))?;
@@ -621,123 +874,539 @@ fn storage_configuration(app: tauri::AppHandle) -> Result<StorageConfigurationDa
         .list_presets()
         .map_err(|error| format!("failed to load presets: {error}"))?;
 
-    let storage_root_rows = storage_roots
-        .iter()
-        .map(|root| StorageRootRow {
-            name: root.name.clone(),
-            role: storage_role_note(root.role).into(),
-            storage_type: storage_type_label(root.storage_type).into(),
-            availability: storage_status_label(root.availability).into(),
-            writable: root.writable,
-            path: root.root_path.display().to_string(),
-        })
-        .collect();
-
-    let watch_folder_rows = watch_folders
-        .iter()
-        .map(|watch_folder| WatchFolderRow {
-            name: watch_folder.id.0.clone(),
-            storage_root_name: storage_root_name(&storage_roots, &watch_folder.storage_root_id)
-                .into(),
-            area: asset_area_label(watch_folder.area).into(),
-            scan_mode: scan_mode_label(watch_folder.scan_mode).into(),
-            enabled: watch_folder.enabled,
-            path: watch_folder.path.display().to_string(),
-        })
-        .collect();
-
-    let preset_rows = presets
-        .iter()
-        .map(|preset| PresetRow {
-            name: preset.name.clone(),
-            action: preset_action_label(preset.action, preset.favorite_copy_enabled),
-            target: storage_root_name(&storage_roots, &preset.target_storage_root_id).into(),
-            favorite_target: preset
-                .favorite_target_storage_root_id
-                .as_ref()
-                .map(|id| storage_root_name(&storage_roots, id).to_string()),
-            path_template: preset.target_path_template.clone(),
-            tags: preset.default_tags.clone(),
-        })
-        .collect();
-
     Ok(StorageConfigurationData {
-        storage_roots: storage_root_rows,
-        watch_folders: watch_folder_rows,
-        presets: preset_rows,
+        storage_roots: storage_roots
+            .iter()
+            .map(|root| StorageRootRow {
+                id: root.id.0.clone(),
+                name: root.name.clone(),
+                role: storage_role_label(root.role).into(),
+                storage_type: storage_type_label(root.storage_type).into(),
+                availability: storage_status_label(root.availability).into(),
+                writable: root.writable,
+                path: root.root_path.display().to_string(),
+            })
+            .collect(),
+        watch_folders: watch_folders
+            .iter()
+            .map(|folder| WatchFolderRow {
+                id: folder.id.0.clone(),
+                storage_root_id: folder.storage_root_id.0.clone(),
+                storage_root_name: storage_root_name(&storage_roots, &folder.storage_root_id)
+                    .into(),
+                area: asset_area_label(folder.area).into(),
+                scan_mode: scan_mode_label(folder.scan_mode).into(),
+                enabled: folder.enabled,
+                path: folder.path.display().to_string(),
+            })
+            .collect(),
+        presets: presets
+            .iter()
+            .map(|preset| PresetRow {
+                id: preset.id.0.clone(),
+                name: preset.name.clone(),
+                action: preset_action_label(preset.action, preset.favorite_copy_enabled),
+                target_storage_root_id: preset.target_storage_root_id.0.clone(),
+                target: storage_root_name(&storage_roots, &preset.target_storage_root_id).into(),
+                favorite_target_storage_root_id: preset
+                    .favorite_target_storage_root_id
+                    .as_ref()
+                    .map(|value| value.0.clone()),
+                favorite_target: preset
+                    .favorite_target_storage_root_id
+                    .as_ref()
+                    .map(|value| storage_root_name(&storage_roots, value).to_string()),
+                path_template: preset.target_path_template.clone(),
+                tags: preset.default_tags.clone(),
+                favorite_copy_enabled: preset.favorite_copy_enabled,
+            })
+            .collect(),
     })
 }
 
-fn format_duration(duration_ms: Option<u64>) -> String {
-    let total_seconds = duration_ms.unwrap_or(0) / 1000;
-    let minutes = total_seconds / 60;
-    let seconds = total_seconds % 60;
-    format!("{minutes:02}:{seconds:02}")
+fn build_inbox_row(
+    database: &SqliteDatabase,
+    storage_roots: &[StorageRoot],
+    asset: VideoAsset,
+) -> Result<InboxAssetRow, String> {
+    let instances = database
+        .list_instances_for_asset(&asset.id)
+        .map_err(|error| format!("failed to load asset instances: {error}"))?;
+    let instance = instances
+        .iter()
+        .find(|instance| instance.kind == AssetInstanceKind::Primary)
+        .or_else(|| instances.first());
+
+    let (source_name, path, title) = if let Some(instance) = instance {
+        (
+            storage_root_name(storage_roots, &instance.storage_root_id).to_string(),
+            instance.path.display().to_string(),
+            instance_title(&instance.path, &asset.id.0),
+        )
+    } else {
+        ("Unknown".into(), String::new(), asset.id.0.clone())
+    };
+
+    Ok(InboxAssetRow {
+        id: asset.id.0,
+        title,
+        source_name,
+        path,
+        duration: format_duration(asset.metadata.as_ref().and_then(|meta| meta.duration_ms)),
+        resolution: format_resolution(&asset.metadata),
+        review_status: review_status_label(asset.review_status).into(),
+        tags: asset.tags.clone(),
+        retention_class: retention_label(asset.retention_class).into(),
+        scene_label: if asset.thumbnail_status == ThumbnailStatus::Ready {
+            "6 scene frames".into()
+        } else {
+            "scene planning pending".into()
+        },
+        summary: asset.comment.unwrap_or_else(|| "No notes".into()),
+    })
 }
 
-fn format_resolution(metadata: &Option<VideoMetadata>) -> String {
-    metadata
-        .as_ref()
-        .and_then(|metadata| metadata.width.zip(metadata.height))
-        .map(|(width, height)| format!("{width}×{height}"))
-        .unwrap_or_else(|| "未解析".into())
-}
-
-#[tauri::command]
-fn inbox_overview(app: tauri::AppHandle) -> Result<InboxOverviewData, String> {
-    let (database, _database_path) = app_database(&app)?;
-    seed_dashboard_defaults(&database)?;
-    seed_inbox_assets(&database)?;
-
+fn load_inbox_overview(database: &SqliteDatabase) -> Result<InboxOverviewData, String> {
     let storage_roots = database
         .list_storage_roots()
         .map_err(|error| format!("failed to load storage roots: {error}"))?;
     let assets = database
         .list_inbox_assets()
         .map_err(|error| format!("failed to load inbox assets: {error}"))?;
+    let presets = database
+        .list_presets()
+        .map_err(|error| format!("failed to load presets: {error}"))?;
 
-    let asset_rows = assets
-        .into_iter()
-        .map(|asset| {
-            let instance = database
-                .list_instances_for_asset(&asset.id)
-                .map_err(|error| format!("failed to load asset instances: {error}"))?
-                .into_iter()
-                .next();
-
-            let (source_name, path) = if let Some(instance) = instance {
-                (
-                    storage_root_name(&storage_roots, &instance.storage_root_id).to_string(),
-                    instance.path.display().to_string(),
-                )
-            } else {
-                ("Unknown".into(), String::new())
-            };
-
-            Ok::<InboxAssetRow, String>(InboxAssetRow {
-                id: asset.id.0.clone(),
-                title: instance_title(&path, &asset.id.0),
-                source_name,
-                path,
-                duration: format_duration(
-                    asset.metadata.as_ref().and_then(|meta| meta.duration_ms),
-                ),
-                resolution: format_resolution(&asset.metadata),
-                review_status: review_status_label(asset.review_status).into(),
-                tags: asset.tags.clone(),
+    Ok(InboxOverviewData {
+        assets: assets
+            .into_iter()
+            .map(|asset| build_inbox_row(database, &storage_roots, asset))
+            .collect::<Result<Vec<_>, _>>()?,
+        presets: presets
+            .into_iter()
+            .map(|preset| DashboardPreset {
+                id: preset.id.0,
+                name: preset.name,
+                action: preset_action_label(preset.action, preset.favorite_copy_enabled),
+                result: preset.target_path_template,
             })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-
-    Ok(InboxOverviewData { assets: asset_rows })
+            .collect(),
+    })
 }
 
-fn instance_title(path: &str, fallback: &str) -> String {
-    PathBuf::from(path)
-        .file_name()
+fn unique_destination_path(destination: &Path) -> PathBuf {
+    if !destination.exists() {
+        return destination.to_path_buf();
+    }
+
+    let stem = destination
+        .file_stem()
         .and_then(|value| value.to_str())
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| fallback.to_string())
+        .unwrap_or("file");
+    let extension = destination
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(|value| format!(".{value}"))
+        .unwrap_or_default();
+    let parent = destination.parent().unwrap_or_else(|| Path::new("."));
+
+    for index in 1..10_000 {
+        let candidate = parent.join(format!("{stem}-{index:03}{extension}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+
+    destination.to_path_buf()
+}
+
+fn execute_file_operation(
+    action: OrganizationActionKind,
+    source: &Path,
+    destination: &Path,
+) -> Result<PathBuf, String> {
+    if !source.exists() {
+        return Err(format!("source does not exist: {}", source.display()));
+    }
+
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent).map_err(|error| {
+            format!(
+                "failed to create destination directory {}: {error}",
+                parent.display()
+            )
+        })?;
+    }
+
+    let destination = unique_destination_path(destination);
+    match action {
+        OrganizationActionKind::Copy => {
+            fs::copy(source, &destination).map_err(|error| {
+                format!(
+                    "failed to copy {} to {}: {error}",
+                    source.display(),
+                    destination.display()
+                )
+            })?;
+        }
+        OrganizationActionKind::Move => {
+            fs::copy(source, &destination).map_err(|error| {
+                format!(
+                    "failed to move {} to {}: {error}",
+                    source.display(),
+                    destination.display()
+                )
+            })?;
+            fs::remove_file(source).map_err(|error| {
+                format!("failed to remove source {}: {error}", source.display())
+            })?;
+        }
+    }
+
+    Ok(destination)
+}
+
+fn find_asset(database: &SqliteDatabase, asset_id: &str) -> Result<VideoAsset, String> {
+    database
+        .get_asset(&VideoAssetId(asset_id.into()))
+        .map_err(|error| format!("failed to load asset {asset_id}: {error}"))?
+        .ok_or_else(|| format!("asset not found: {asset_id}"))
+}
+
+fn find_preset(database: &SqliteDatabase, preset_id: &str) -> Result<OrganizationPreset, String> {
+    database
+        .list_presets()
+        .map_err(|error| format!("failed to load presets: {error}"))?
+        .into_iter()
+        .find(|preset| preset.id.0 == preset_id)
+        .ok_or_else(|| format!("preset not found: {preset_id}"))
+}
+
+fn find_storage_root(
+    database: &SqliteDatabase,
+    storage_root_id: &str,
+) -> Result<StorageRoot, String> {
+    database
+        .list_storage_roots()
+        .map_err(|error| format!("failed to load storage roots: {error}"))?
+        .into_iter()
+        .find(|root| root.id.0 == storage_root_id)
+        .ok_or_else(|| format!("storage root not found: {storage_root_id}"))
+}
+
+fn queue_jobs_for_asset(
+    database: &SqliteDatabase,
+    asset_id: &str,
+    preset_id: &str,
+) -> Result<usize, String> {
+    let mut asset = find_asset(database, asset_id)?;
+    let preset = find_preset(database, preset_id)?;
+    let instances = database
+        .list_instances_for_asset(&asset.id)
+        .map_err(|error| format!("failed to load asset instances: {error}"))?;
+    let source_instance = instances
+        .iter()
+        .find(|instance| instance.kind == AssetInstanceKind::Primary)
+        .or_else(|| instances.first())
+        .cloned()
+        .ok_or_else(|| format!("no source instance found for asset: {asset_id}"))?;
+
+    let requested_at = now_epoch_ms();
+    let target_root = find_storage_root(database, &preset.target_storage_root_id.0)?;
+    let primary_job = plan_organization(
+        &asset,
+        &source_instance,
+        &preset,
+        target_root.root_path.clone(),
+        requested_at,
+    )
+    .map_err(|error| format!("failed to plan organization job: {error}"))?;
+
+    database
+        .enqueue_job(&primary_job)
+        .map_err(|error| format!("failed to enqueue organization job: {error}"))?;
+    database
+        .record_history_event(
+            &asset.id,
+            "job_queued",
+            Some(&json!({ "jobId": primary_job.id.0, "presetId": preset.id.0 }).to_string()),
+        )
+        .map_err(|error| format!("failed to record asset history: {error}"))?;
+
+    let mut enqueued = 1;
+
+    if preset.favorite_copy_enabled {
+        if let Some(favorite_root_id) = &preset.favorite_target_storage_root_id {
+            let favorite_root = find_storage_root(database, &favorite_root_id.0)?;
+            let relative_path =
+                plan_destination_relative_path(&asset, &source_instance, &preset)
+                    .map_err(|error| format!("failed to build favorite relative path: {error}"))?;
+            let favorite_job = OrganizationJob {
+                id: OrganizationJobId(format!("job-{}-favorite", requested_at)),
+                asset_id: asset.id.clone(),
+                preset_id: Some(preset.id.clone()),
+                status: OrganizationJobStatus::Queued,
+                action: OrganizationActionKind::Copy,
+                source_path: source_instance.path.clone(),
+                destination_path: favorite_root.root_path.join(relative_path),
+                source_storage_root_id: Some(source_instance.storage_root_id.clone()),
+                destination_storage_root_id: Some(favorite_root.id.clone()),
+                requested_at_epoch_ms: requested_at + 1,
+                completed_at_epoch_ms: None,
+                error_message: None,
+            };
+            database
+                .enqueue_job(&favorite_job)
+                .map_err(|error| format!("failed to enqueue favorite copy job: {error}"))?;
+            enqueued += 1;
+            asset.retention_class = RetentionClass::Favorite;
+        }
+    }
+
+    for tag in &preset.default_tags {
+        if !asset.tags.contains(tag) {
+            asset.tags.push(tag.clone());
+        }
+    }
+    asset.review_status = ReviewStatus::Triaged;
+    database
+        .upsert_asset(&asset)
+        .map_err(|error| format!("failed to update asset after queueing: {error}"))?;
+
+    Ok(enqueued)
+}
+
+fn run_pending_jobs_internal(database: &SqliteDatabase) -> Result<JobExecutionResult, String> {
+    let pending_jobs = database
+        .list_pending_jobs()
+        .map_err(|error| format!("failed to load pending jobs: {error}"))?;
+
+    let mut processed = 0;
+    let mut succeeded = 0;
+    let mut failed = 0;
+
+    for mut job in pending_jobs {
+        processed += 1;
+        job.status = OrganizationJobStatus::Running;
+        database
+            .enqueue_job(&job)
+            .map_err(|error| format!("failed to mark job running: {error}"))?;
+
+        let execution = execute_file_operation(job.action, &job.source_path, &job.destination_path);
+        let mut asset = find_asset(database, &job.asset_id.0)?;
+        let instances = database
+            .list_instances_for_asset(&asset.id)
+            .map_err(|error| format!("failed to load asset instances: {error}"))?;
+
+        match execution {
+            Ok(final_destination) => {
+                job.status = OrganizationJobStatus::Succeeded;
+                job.completed_at_epoch_ms = Some(now_epoch_ms());
+                job.destination_path = final_destination.clone();
+                job.error_message = None;
+                database
+                    .enqueue_job(&job)
+                    .map_err(|error| format!("failed to persist succeeded job: {error}"))?;
+
+                if job.action == OrganizationActionKind::Move {
+                    if let Some(mut instance) = instances
+                        .into_iter()
+                        .find(|instance| instance.path == job.source_path)
+                    {
+                        if let Some(destination_storage_root_id) = &job.destination_storage_root_id
+                        {
+                            instance.storage_root_id = destination_storage_root_id.clone();
+                        }
+                        instance.path = final_destination;
+                        instance.watch_folder_id = None;
+                        instance.kind = AssetInstanceKind::Primary;
+                        instance.status = AssetInstanceStatus::Present;
+                        database
+                            .upsert_instance(&instance)
+                            .map_err(|error| format!("failed to update moved instance: {error}"))?;
+                    }
+                    asset.area = AssetArea::Organized;
+                    asset.review_status = ReviewStatus::Organized;
+                } else {
+                    let new_instance = AssetInstance {
+                        id: AssetInstanceId(format!("instance-{}", job.id.0)),
+                        asset_id: asset.id.clone(),
+                        storage_root_id: job.destination_storage_root_id.clone().ok_or_else(
+                            || "copy job missing destination storage root".to_string(),
+                        )?,
+                        watch_folder_id: None,
+                        path: final_destination,
+                        file_size_bytes: instances
+                            .first()
+                            .map(|instance| instance.file_size_bytes)
+                            .unwrap_or(0),
+                        kind: AssetInstanceKind::Backup,
+                        status: AssetInstanceStatus::Present,
+                        discovered_at_epoch_ms: now_epoch_ms(),
+                        created_at_epoch_ms: now_epoch_ms(),
+                    };
+                    database
+                        .upsert_instance(&new_instance)
+                        .map_err(|error| format!("failed to create copied instance: {error}"))?;
+                }
+
+                database
+                    .upsert_asset(&asset)
+                    .map_err(|error| format!("failed to update asset after execution: {error}"))?;
+                database
+                    .record_history_event(
+                        &asset.id,
+                        "job_succeeded",
+                        Some(&json!({ "jobId": job.id.0 }).to_string()),
+                    )
+                    .map_err(|error| format!("failed to record success history: {error}"))?;
+                succeeded += 1;
+            }
+            Err(error_message) => {
+                job.status = OrganizationJobStatus::Failed;
+                job.completed_at_epoch_ms = Some(now_epoch_ms());
+                job.error_message = Some(error_message.clone());
+                database
+                    .enqueue_job(&job)
+                    .map_err(|error| format!("failed to persist failed job: {error}"))?;
+                database
+                    .record_history_event(
+                        &asset.id,
+                        "job_failed",
+                        Some(&json!({ "jobId": job.id.0, "error": error_message }).to_string()),
+                    )
+                    .map_err(|error| format!("failed to record failure history: {error}"))?;
+                failed += 1;
+            }
+        }
+    }
+
+    Ok(JobExecutionResult {
+        processed,
+        succeeded,
+        failed,
+        message: if processed == 0 {
+            "No pending jobs".into()
+        } else {
+            format!("Processed {processed} jobs")
+        },
+    })
+}
+
+#[tauri::command]
+fn bootstrap_storage_state(app: tauri::AppHandle) -> Result<BootstrapState, String> {
+    let context = ensure_ready(&app)?;
+    Ok(BootstrapState {
+        database_path: context.database_path.display().to_string(),
+        inbox_model: "Logical inbox backed by many watch folders".into(),
+        status: "SQLite ready".into(),
+    })
+}
+
+#[tauri::command]
+fn dashboard_data(app: tauri::AppHandle) -> Result<DashboardData, String> {
+    let context = ensure_ready(&app)?;
+    load_dashboard_data(&context.database)
+}
+
+#[tauri::command]
+fn storage_configuration(app: tauri::AppHandle) -> Result<StorageConfigurationData, String> {
+    let context = ensure_ready(&app)?;
+    load_storage_configuration(&context.database)
+}
+
+#[tauri::command]
+fn inbox_overview(app: tauri::AppHandle) -> Result<InboxOverviewData, String> {
+    let context = ensure_ready(&app)?;
+    load_inbox_overview(&context.database)
+}
+
+#[tauri::command]
+fn add_storage_root(
+    app: tauri::AppHandle,
+    input: CreateStorageRootInput,
+) -> Result<OperationResult, String> {
+    let context = ensure_ready(&app)?;
+    let storage_root = StorageRoot {
+        id: StorageRootId(make_id("root", &input.name)),
+        name: input.name,
+        root_path: PathBuf::from(input.path),
+        storage_type: parse_storage_type(&input.storage_type)?,
+        role: parse_storage_role(&input.role)?,
+        availability: parse_storage_availability(&input.availability)?,
+        writable: input.writable,
+    };
+    context
+        .database
+        .save_storage_root(&storage_root)
+        .map_err(|error| format!("failed to save storage root: {error}"))?;
+    Ok(OperationResult {
+        message: format!("Added storage root {}", storage_root.name),
+    })
+}
+
+#[tauri::command]
+fn add_watch_folder(
+    app: tauri::AppHandle,
+    input: CreateWatchFolderInput,
+) -> Result<OperationResult, String> {
+    let context = ensure_ready(&app)?;
+    let watch_folder = WatchFolder {
+        id: WatchFolderId(make_id("watch", &input.name)),
+        storage_root_id: StorageRootId(input.storage_root_id),
+        path: PathBuf::from(input.path),
+        area: parse_asset_area(&input.area)?,
+        scan_mode: parse_scan_mode(&input.scan_mode)?,
+        enabled: input.enabled,
+    };
+    context
+        .database
+        .save_watch_folder(&watch_folder)
+        .map_err(|error| format!("failed to save watch folder: {error}"))?;
+    Ok(OperationResult {
+        message: format!("Added watch folder {}", watch_folder.id.0),
+    })
+}
+
+#[tauri::command]
+fn add_preset(app: tauri::AppHandle, input: CreatePresetInput) -> Result<OperationResult, String> {
+    let context = ensure_ready(&app)?;
+    let preset = OrganizationPreset {
+        id: OrganizationPresetId(make_id("preset", &input.name)),
+        name: input.name,
+        target_storage_root_id: StorageRootId(input.target_storage_root_id),
+        target_path_template: input.target_path_template,
+        default_tags: input.default_tags,
+        naming_pattern: None,
+        action: parse_action(&input.action)?,
+        favorite_target_storage_root_id: input.favorite_target_storage_root_id.map(StorageRootId),
+        favorite_copy_enabled: input.favorite_copy_enabled,
+    };
+    context
+        .database
+        .save_preset(&preset)
+        .map_err(|error| format!("failed to save preset: {error}"))?;
+    Ok(OperationResult {
+        message: format!("Added preset {}", preset.name),
+    })
+}
+
+#[tauri::command]
+fn queue_organization_for_asset(
+    app: tauri::AppHandle,
+    input: QueueOrganizationInput,
+) -> Result<OperationResult, String> {
+    let context = ensure_ready(&app)?;
+    let queued = queue_jobs_for_asset(&context.database, &input.asset_id, &input.preset_id)?;
+    Ok(OperationResult {
+        message: format!("Queued {queued} job(s)"),
+    })
+}
+
+#[tauri::command]
+fn run_pending_jobs(app: tauri::AppHandle) -> Result<JobExecutionResult, String> {
+    let context = ensure_ready(&app)?;
+    run_pending_jobs_internal(&context.database)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -748,7 +1417,12 @@ pub fn run() {
             bootstrap_storage_state,
             dashboard_data,
             storage_configuration,
-            inbox_overview
+            inbox_overview,
+            add_storage_root,
+            add_watch_folder,
+            add_preset,
+            queue_organization_for_asset,
+            run_pending_jobs
         ])
         .setup(|app| {
             if cfg!(debug_assertions) {

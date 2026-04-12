@@ -219,6 +219,7 @@ pub trait PresetRepository {
 pub trait JobRepository {
     fn enqueue_job(&self, job: &OrganizationJob) -> anyhow::Result<()>;
     fn list_pending_jobs(&self) -> anyhow::Result<Vec<OrganizationJob>>;
+    fn list_all_jobs(&self) -> anyhow::Result<Vec<OrganizationJob>>;
 }
 
 fn row_to_instance(row: &Row<'_>) -> rusqlite::Result<AssetInstance> {
@@ -639,6 +640,38 @@ impl JobRepository for SqliteDatabase {
 
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .context("failed to map pending jobs")
+    }
+
+    fn list_all_jobs(&self) -> anyhow::Result<Vec<OrganizationJob>> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT * FROM organization_jobs ORDER BY requested_at_epoch_ms DESC")
+            .context("failed to prepare job query")?;
+
+        let rows = statement
+            .query_map([], row_to_job)
+            .context("failed to query jobs")?;
+
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .context("failed to map jobs")
+    }
+}
+
+impl SqliteDatabase {
+    pub fn record_history_event(
+        &self,
+        asset_id: &VideoAssetId,
+        event_type: &str,
+        payload_json: Option<&str>,
+    ) -> anyhow::Result<()> {
+        self.connection
+            .execute(
+                "INSERT INTO asset_history(asset_id, event_type, payload_json, created_at_epoch_ms) VALUES (?1, ?2, ?3, ?4)",
+                params![asset_id.0, event_type, payload_json, now_epoch_ms()?],
+            )
+            .context("failed to record asset history event")?;
+
+        Ok(())
     }
 }
 

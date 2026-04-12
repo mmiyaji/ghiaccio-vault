@@ -201,8 +201,38 @@
   gap: 20px;
 }
 
+.workbench {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(320px, 0.65fr);
+  gap: 20px;
+}
+
 .panel.wide {
   grid-column: 1 / -1;
+}
+
+.form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin-top: 18px;
+}
+
+.form-grid input,
+.form-grid select {
+  min-height: 44px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: #ffffff;
+}
+
+.toggle {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  min-height: 44px;
+  color: var(--text);
 }
 
 .table-wrap {
@@ -332,6 +362,79 @@
   outline-offset: 2px;
 }
 
+.thumb-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  margin-top: 18px;
+}
+
+.asset-tile {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: #ffffff;
+  text-align: left;
+  cursor: pointer;
+}
+
+.asset-tile.selected {
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+.asset-thumb {
+  position: relative;
+  aspect-ratio: 16 / 9;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: linear-gradient(180deg, #dde6ef 0%, #c9d7e5 100%);
+}
+
+.asset-thumb span {
+  position: absolute;
+  right: 10px;
+  bottom: 10px;
+  font-family: var(--mono);
+  font-size: 0.75rem;
+  color: #2c3e50;
+}
+
+.detail-panel {
+  align-self: start;
+}
+
+.detail-list {
+  display: grid;
+  gap: 12px;
+  margin-top: 18px;
+}
+
+.detail-list div {
+  display: grid;
+  gap: 4px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border);
+}
+
+.detail-list span {
+  color: var(--muted-strong);
+  font-size: 0.875rem;
+}
+
+.detail-list strong,
+.detail-list code {
+  overflow-wrap: anywhere;
+}
+
+.preset-actions {
+  display: grid;
+  gap: 10px;
+  margin-top: 18px;
+}
+
 .step-navigation {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -375,8 +478,14 @@
   }
 
   .grid,
+  .workbench,
   .summary-grid,
   .step-navigation {
+    grid-template-columns: 1fr;
+  }
+
+  .form-grid,
+  .thumb-grid {
     grid-template-columns: 1fr;
   }
 

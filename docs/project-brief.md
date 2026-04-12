@@ -241,6 +241,10 @@ Already completed:
 - first-run seed data bootstraps example inbox sources, storage targets, and organization presets
 - sidebar navigation now exposes read-only storage and preset views backed by the same SQLite seed data
 - inbox view now shows seeded sample assets and their source storage from SQLite
+- storage settings and preset screens now have write commands for adding roots, watch folders, and presets
+- inbox view is now a thumbnail-style workbench with selection, metadata detail, preset enqueue, and job execution
+- desktop shell now seeds demo files under app data so queued move/copy jobs can be executed locally
+- organization jobs now support queueing, execution, copy-for-favorite behavior, and asset history recording
 
 Current files of interest:
 
@@ -322,12 +326,11 @@ Recommended implementation order:
    - `thumbnails`
    - `organization_presets`
    - `organization_jobs`
-3. Replace example-seeded dashboard data with editable settings screens for storage roots and watch folders.
-4. Expand `crates/media` with scene thumbnail extraction and thumbnail sizing metadata.
-5. Replace the current inbox table with a thumbnail grid and metadata side panel.
-6. Add preset-based move/copy actions from inbox to organized storage.
-7. Add favorite-copy handling and retry behavior for offline storage.
-8. Add background job execution and failure recovery rules.
+3. Replace the demo thumbnail placeholders with real generated thumbnails from `crates/media`.
+4. Persist and display scene thumbnails from the `thumbnails` table rather than synthetic labels.
+5. Add edit/delete flows for storage roots, watch folders, and presets.
+6. Improve job execution with retry controls, conflict review, and offline-storage recovery.
+7. Expand asset history into a visible audit log in the UI.
 
 ## Design Principles For Future Sessions
 

@@ -1228,6 +1228,7 @@ version = "0.1.0"
 dependencies = [
  "ghiaccio-core",
  "ghiaccio-db",
+ "ghiaccio-organizer",
  "log",
  "serde",
  "serde_json",
@@ -1251,6 +1252,7 @@ name = "ghiaccio-organizer"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "ghiaccio-core",
 ]
 
