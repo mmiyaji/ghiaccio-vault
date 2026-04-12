@@ -175,6 +175,21 @@ function App() {
     await refreshAll()
   }
 
+  async function regenerateSelectedMedia() {
+    if (!selectedAsset) return
+    const result = await invokeCommand<OperationResult>('regenerate_asset_media', {
+      input: { assetId: selectedAsset.id },
+    })
+    setMessage(result.message)
+    await refreshAll()
+  }
+
+  async function regenerateMissingMedia() {
+    const result = await invokeCommand<OperationResult>('regenerate_missing_media')
+    setMessage(result.message)
+    await refreshAll()
+  }
+
   async function runJobs() {
     setIsRunningJobs(true)
     setMessage('ジョブを実行しています...')
@@ -300,6 +315,8 @@ function App() {
             onSortKeyChange={setInboxSortKey}
             onThumbnailSizeChange={setThumbnailSize}
             onQueuePreset={queuePreset}
+            onRegenerateSelected={regenerateSelectedMedia}
+            onRegenerateMissing={regenerateMissingMedia}
           />
         ) : null}
       </div>

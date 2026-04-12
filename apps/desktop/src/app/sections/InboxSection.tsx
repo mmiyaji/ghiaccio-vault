@@ -20,6 +20,8 @@ type Props = {
   onSortKeyChange: (key: InboxSortKey) => void
   onThumbnailSizeChange: (size: number) => void
   onQueuePreset: (presetId: string) => void | Promise<void>
+  onRegenerateSelected: () => void | Promise<void>
+  onRegenerateMissing: () => void | Promise<void>
 }
 
 export function InboxSection({
@@ -35,6 +37,8 @@ export function InboxSection({
   onSortKeyChange,
   onThumbnailSizeChange,
   onQueuePreset,
+  onRegenerateSelected,
+  onRegenerateMissing,
 }: Props) {
   const gridStyle = { '--thumb-min-width': `${thumbnailSize}px` } as CSSProperties
 
@@ -70,6 +74,15 @@ export function InboxSection({
             <input type="range" aria-label="inbox-thumbnail-size" min={140} max={320} step={20} value={thumbnailSize} onChange={(e) => onThumbnailSizeChange(Number(e.target.value))} />
             <span className="toolbar-value">{thumbnailSize}px</span>
           </label>
+
+          <div className="toolbar-group">
+            <button type="button" className="button secondary" onClick={() => void onRegenerateMissing()}>
+              未生成分を再取得
+            </button>
+            <button type="button" className="button secondary" onClick={() => void onRegenerateSelected()} disabled={!selectedAsset}>
+              選択中を再取得
+            </button>
+          </div>
         </div>
 
         <div className={inboxViewMode === 'grid' ? 'thumb-grid' : 'asset-list'} style={gridStyle}>

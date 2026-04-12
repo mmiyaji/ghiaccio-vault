@@ -67,6 +67,18 @@ test('queue and run organization jobs from inbox workbench', async ({ page }) =>
   await expect(page.getByText(/Processed 1 jobs/)).toBeVisible()
 })
 
+test('inbox can trigger media regeneration actions', async ({ page }) => {
+  await page.goto('/')
+
+  await page.getByRole('button', { name: '未整理一覧' }).click()
+  await page.getByRole('button', { name: '未生成分を再取得' }).click()
+  await expect(page.getByText(/Regenerated media info/)).toBeVisible()
+
+  await page.getByLabel('asset-asset-sample-001').click()
+  await page.getByRole('button', { name: '選択中を再取得' }).click()
+  await expect(page.getByText(/asset-sample-001/)).toBeVisible()
+})
+
 test('inbox view controls switch layout and slider size', async ({ page }) => {
   await page.goto('/')
 

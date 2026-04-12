@@ -424,6 +424,14 @@ function cancelMediaToolsDownload() {
   return { message: 'Canceling FFmpeg download' }
 }
 
+function regenerateAssetMedia(input: { assetId: string }) {
+  return { message: `Regenerated media info for ${input.assetId}` }
+}
+
+function regenerateMissingMedia() {
+  return { message: 'Regenerated media info for 1 asset(s)' }
+}
+
 async function invokeMock<T>(command: string, args?: Record<string, unknown>): Promise<T> {
   switch (command) {
     case 'app_summary':
@@ -454,6 +462,10 @@ async function invokeMock<T>(command: string, args?: Record<string, unknown>): P
       return downloadMediaTools() as T
     case 'cancel_media_tools_download':
       return cancelMediaToolsDownload() as T
+    case 'regenerate_asset_media':
+      return regenerateAssetMedia((args?.input ?? {}) as never) as T
+    case 'regenerate_missing_media':
+      return regenerateMissingMedia() as T
     case 'scan_all_watch_folders':
       return scanAllWatchFolders() as T
     case 'queue_organization_for_asset':

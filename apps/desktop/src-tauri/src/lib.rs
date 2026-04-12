@@ -213,6 +213,12 @@ struct QueueOrganizationInput {
     preset_id: String,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RegenerateAssetInput {
+    asset_id: String,
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
 #[serde(rename_all = "camelCase")]
 struct MediaToolsConfig {
@@ -1224,6 +1230,107 @@ fn scan_all_watch_folders_internal(
     })
 }
 
+fn primary_instance_for_asset(
+    database: &SqliteDatabase,
+    asset_id: &VideoAssetId,
+) -> Result<AssetInstance, String> {
+    let instances = database
+        .list_instances_for_asset(asset_id)
+        .map_err(|error| format!("failed to load asset instances: {error}"))?;
+
+    instances
+        .into_iter()
+        .find(|instance| {
+            instance.kind == AssetInstanceKind::Primary && instance.status == AssetInstanceStatus::Present
+        })
+        .or_else(|| {
+            database
+                .list_instances_for_asset(asset_id)
+                .ok()
+                .and_then(|instances| instances.into_iter().find(|instance| instance.status == AssetInstanceStatus::Present))
+        })
+        .ok_or_else(|| format!("no present file instance found for asset {}", asset_id.0))
+}
+
+fn regenerate_asset_media_internal(
+    database: &SqliteDatabase,
+    app_data_dir: &Path,
+    asset_id: &str,
+) -> Result<OperationResult, String> {
+    let inspector = media_inspector_from_settings(database)?;
+    let mut asset = find_asset(database, asset_id)?;
+    let primary_instance = primary_instance_for_asset(database, &asset.id)?;
+
+    let probe_result = inspector.probe(&ProbeRequest {
+        input_path: primary_instance.path.clone(),
+    });
+    let (metadata_status, metadata) = match probe_result {
+        Ok(metadata) => (MetadataStatus::Ready, Some(metadata)),
+        Err(_) => (MetadataStatus::Failed, None),
+    };
+    let (primary_thumbnail_id, thumbnail_status) =
+        generate_primary_thumbnail(&inspector, app_data_dir, &asset.id, &primary_instance.path, &metadata);
+
+    asset.metadata_status = metadata_status;
+    asset.thumbnail_status = thumbnail_status;
+    asset.metadata = metadata;
+    asset.primary_thumbnail_id = primary_thumbnail_id;
+    asset.last_reviewed_at_epoch_ms = Some(now_epoch_ms());
+
+    database
+        .upsert_asset(&asset)
+        .map_err(|error| format!("failed to update asset media state: {error}"))?;
+    database
+        .record_history_event(
+            &asset.id,
+            "asset_media_regenerated",
+            Some(
+                &json!({
+                    "path": primary_instance.path.display().to_string(),
+                    "metadataStatus": format!("{:?}", asset.metadata_status),
+                    "thumbnailStatus": format!("{:?}", asset.thumbnail_status)
+                })
+                .to_string(),
+            ),
+        )
+        .map_err(|error| format!("failed to record media regeneration history: {error}"))?;
+
+    Ok(OperationResult {
+        message: format!("Regenerated media info for {}", asset.id.0),
+    })
+}
+
+fn regenerate_missing_media_internal(
+    database: &SqliteDatabase,
+    app_data_dir: &Path,
+) -> Result<OperationResult, String> {
+    let assets = database
+        .list_inbox_assets()
+        .map_err(|error| format!("failed to load inbox assets: {error}"))?;
+
+    let target_asset_ids = assets
+        .into_iter()
+        .filter(|asset| {
+            asset.thumbnail_status != ThumbnailStatus::Ready || asset.metadata_status != MetadataStatus::Ready
+        })
+        .map(|asset| asset.id.0)
+        .collect::<Vec<_>>();
+
+    let mut processed = 0usize;
+    for asset_id in target_asset_ids {
+        regenerate_asset_media_internal(database, app_data_dir, &asset_id)?;
+        processed += 1;
+    }
+
+    Ok(OperationResult {
+        message: if processed == 0 {
+            "No assets needed media regeneration".into()
+        } else {
+            format!("Regenerated media info for {processed} asset(s)")
+        },
+    })
+}
+
 fn storage_root_name<'a>(storage_roots: &'a [StorageRoot], id: &StorageRootId) -> &'a str {
     storage_roots
         .iter()
@@ -1941,6 +2048,39 @@ fn cancel_media_tools_download(state: tauri::State<'_, DownloadState>) -> Result
 }
 
 #[tauri::command]
+async fn regenerate_asset_media(
+    app: tauri::AppHandle,
+    input: RegenerateAssetInput,
+) -> Result<OperationResult, String> {
+    let app_data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| format!("failed to resolve app data dir: {error}"))?;
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let context = ensure_ready_from_dir(app_data_dir)?;
+        regenerate_asset_media_internal(&context.database, &context.app_data_dir, &input.asset_id)
+    })
+    .await
+    .map_err(|error| format!("media regeneration task failed: {error}"))?
+}
+
+#[tauri::command]
+async fn regenerate_missing_media(app: tauri::AppHandle) -> Result<OperationResult, String> {
+    let app_data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| format!("failed to resolve app data dir: {error}"))?;
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let context = ensure_ready_from_dir(app_data_dir)?;
+        regenerate_missing_media_internal(&context.database, &context.app_data_dir)
+    })
+    .await
+    .map_err(|error| format!("bulk media regeneration task failed: {error}"))?
+}
+
+#[tauri::command]
 async fn scan_all_watch_folders(app: tauri::AppHandle) -> Result<OperationResult, String> {
     let app_data_dir = app
         .path()
@@ -1998,6 +2138,8 @@ pub fn run() {
             save_media_tools_configuration,
             download_media_tools,
             cancel_media_tools_download,
+            regenerate_asset_media,
+            regenerate_missing_media,
             scan_all_watch_folders,
             queue_organization_for_asset,
             run_pending_jobs
