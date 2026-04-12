@@ -183,6 +183,7 @@ Already completed:
 - domain model revised to support multiple inbox sources, NAS paths, and multi-instance assets
 - initial SQLite schema added in `crates/db/migrations/0001_initial.sql`
 - SQLite bootstrap API added via `SqliteDatabase::open`
+- initial `ffprobe` execution and metadata parsing added in `crates/media`
 
 Current files of interest:
 
@@ -241,6 +242,7 @@ Current verified state:
 - `pnpm.cmd --dir apps/desktop build` succeeded
 - `pnpm.cmd --dir apps/desktop tauri build --debug` succeeded
 - SQLite schema bootstrap in `crates/db` compiles successfully
+- `cargo test -p ghiaccio-media` succeeded
 
 Verified desktop outputs:
 
@@ -263,7 +265,7 @@ Recommended implementation order:
    - `thumbnails`
    - `organization_presets`
    - `organization_jobs`
-3. Implement ffprobe and ffmpeg execution behind `crates/media`.
+3. Expand `crates/media` with scene thumbnail extraction and thumbnail sizing metadata.
 4. Build the first inbox grid and metadata side panel.
 5. Add preset-based move/copy actions from inbox to organized storage.
 6. Add favorite-copy handling and retry behavior for offline storage.
