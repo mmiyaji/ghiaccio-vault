@@ -102,3 +102,19 @@ test('inbox loads more assets on demand', async ({ page }) => {
   await page.getByRole('button', { name: 'さらに読み込む' }).click()
   await expect(page.locator('.asset-tile')).toHaveCount(120)
 })
+
+test('selected asset can switch primary thumbnail and add a custom thumbnail', async ({ page }) => {
+  await page.goto('/')
+
+  await page.getByRole('button', { name: '未整理一覧' }).click()
+  await page.getByLabel('asset-asset-sample-001').click()
+  await expect(page.locator('.scene-thumb-card')).toHaveCount(5)
+
+  await page.locator('.scene-thumb-card').nth(1).click()
+  await expect(page.locator('.scene-thumb-card.selected')).toHaveCount(1)
+
+  await page.getByRole('spinbutton').fill('135')
+  await page.getByRole('button', { name: 'この時間で追加' }).click()
+  await expect(page.getByText('Generated thumbnail at 135s')).toBeVisible()
+  await expect(page.locator('.scene-thumb-card')).toHaveCount(6)
+})

@@ -84,6 +84,19 @@ export type InboxAssetRow = {
   summary: string
 }
 
+export type SceneThumbnailRow = {
+  id: string
+  path: string
+  timeMs: number | null
+  isPrimary: boolean
+  source: string
+}
+
+export type AssetDetailData = {
+  assetId: string
+  sceneThumbnails: SceneThumbnailRow[]
+}
+
 export type InboxPageData = {
   assets: InboxAssetRow[]
   presets: DashboardPreset[]

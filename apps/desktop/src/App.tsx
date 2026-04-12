@@ -5,6 +5,7 @@ import { InboxSection } from './app/sections/InboxSection'
 import { PresetsSection } from './app/sections/PresetsSection'
 import { StorageSection } from './app/sections/StorageSection'
 import {
+  type AssetDetailData,
   initialMediaToolsForm,
   initialPresetForm,
   initialStorageRootForm,
@@ -36,6 +37,7 @@ function App() {
   const [inboxTotal, setInboxTotal] = useState(0)
   const [inboxHasMore, setInboxHasMore] = useState(false)
   const [isLoadingInbox, setIsLoadingInbox] = useState(false)
+  const [selectedAssetDetail, setSelectedAssetDetail] = useState<AssetDetailData | null>(null)
   const [mediaTools, setMediaTools] = useState<MediaToolsConfig>(initialMediaToolsForm)
   const [section, setSection] = useState<Section>('dashboard')
   const [selectedAssetId, setSelectedAssetId] = useState<string | null>(null)
@@ -147,6 +149,22 @@ function App() {
     }
   }, [inboxAssets, selectedAssetId])
 
+  useEffect(() => {
+    async function loadSelectedAssetDetail() {
+      if (!selectedAssetId) {
+        setSelectedAssetDetail(null)
+        return
+      }
+
+      const detail = await invokeCommand<AssetDetailData>('asset_detail', {
+        input: { assetId: selectedAssetId },
+      }).catch(() => null)
+      setSelectedAssetDetail(detail)
+    }
+
+    void loadSelectedAssetDetail()
+  }, [selectedAssetId, inboxAssets])
+
   async function submitStorageRoot() {
     const result = await invokeCommand<OperationResult>('add_storage_root', {
       input: storageRootForm,
@@ -237,6 +255,10 @@ function App() {
       })
       setMessage(result.message)
       await refreshInboxPage(true)
+      const detail = await invokeCommand<AssetDetailData>('asset_detail', {
+        input: { assetId: selectedAsset.id },
+      }).catch(() => null)
+      setSelectedAssetDetail(detail)
     } finally {
       setIsRegeneratingMedia(false)
       setRegenerationMessage(null)
@@ -251,6 +273,12 @@ function App() {
       const result = await invokeCommand<OperationResult>('regenerate_missing_media')
       setMessage(result.message)
       await refreshInboxPage(true)
+      if (selectedAsset) {
+        const detail = await invokeCommand<AssetDetailData>('asset_detail', {
+          input: { assetId: selectedAsset.id },
+        }).catch(() => null)
+        setSelectedAssetDetail(detail)
+      }
     } finally {
       setIsRegeneratingMedia(false)
       setRegenerationMessage(null)
@@ -281,6 +309,31 @@ function App() {
     } finally {
       setIsScanning(false)
     }
+  }
+
+  async function selectPrimaryThumbnail(thumbnailId: string) {
+    if (!selectedAsset) return
+    const result = await invokeCommand<OperationResult>('select_primary_thumbnail', {
+      input: { assetId: selectedAsset.id, thumbnailId },
+    })
+    setMessage(result.message)
+    await refreshInboxPage(true)
+    const detail = await invokeCommand<AssetDetailData>('asset_detail', {
+      input: { assetId: selectedAsset.id },
+    }).catch(() => null)
+    setSelectedAssetDetail(detail)
+  }
+
+  async function generateThumbnailAt(timeSeconds: number) {
+    if (!selectedAsset) return
+    const result = await invokeCommand<OperationResult>('generate_thumbnail_at', {
+      input: { assetId: selectedAsset.id, timeSeconds },
+    })
+    setMessage(result.message)
+    const detail = await invokeCommand<AssetDetailData>('asset_detail', {
+      input: { assetId: selectedAsset.id },
+    }).catch(() => null)
+    setSelectedAssetDetail(detail)
   }
 
   return (
@@ -424,6 +477,7 @@ function App() {
           <InboxSection
             assets={inboxAssets}
             presets={inboxPresets}
+            assetDetail={selectedAssetDetail}
             totalAssets={inboxTotal}
             hasMore={inboxHasMore}
             isLoadingMore={isLoadingInbox}
@@ -439,6 +493,8 @@ function App() {
             onQueuePreset={queuePreset}
             onRegenerateSelected={regenerateSelectedMedia}
             onRegenerateMissing={regenerateMissingMedia}
+            onSelectPrimaryThumbnail={selectPrimaryThumbnail}
+            onGenerateThumbnailAt={generateThumbnailAt}
             onLoadMore={() => void refreshInboxPage(false)}
             isRegenerating={isRegeneratingMedia}
             regenerationMessage={regenerationMessage}

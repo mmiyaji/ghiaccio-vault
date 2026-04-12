@@ -52,6 +52,15 @@ type MockAsset = {
   area: 'Inbox' | 'Organized'
 }
 
+type MockSceneThumbnail = {
+  id: string
+  assetId: string
+  path: string
+  timeMs: number | null
+  isPrimary: boolean
+  source: 'Auto' | 'UserSelected'
+}
+
 type MockJob = {
   id: string
   assetId: string
@@ -65,6 +74,7 @@ type MockState = {
   watchFolders: MockWatchFolder[]
   presets: MockPreset[]
   assets: MockAsset[]
+  sceneThumbnails: MockSceneThumbnail[]
   jobs: MockJob[]
   mediaTools: {
     ffmpegPath: string
@@ -196,11 +206,30 @@ function createInitialState(): MockState {
     }
   })
 
+  const sceneThumbnails = assets.flatMap((asset) =>
+    Array.from({ length: 5 }, (_, index) => ({
+      id: `${asset.id}:scene:${index + 1}`,
+      assetId: asset.id,
+      path: placeholderThumbnail(`${asset.title}-s${index + 1}`),
+      timeMs: (index + 1) * 30_000,
+      isPrimary: index === 2,
+      source: 'Auto' as const,
+    })),
+  )
+
+  for (const asset of assets) {
+    const primary = sceneThumbnails.find(
+      (thumbnail) => thumbnail.assetId === asset.id && thumbnail.isPrimary,
+    )
+    asset.thumbnailPath = primary?.path ?? asset.thumbnailPath
+  }
+
   return {
     storageRoots,
     watchFolders,
     presets,
     assets,
+    sceneThumbnails,
     jobs: [],
     mediaTools: {
       ffmpegPath: '',
@@ -456,7 +485,11 @@ function cancelMediaToolsDownload() {
 function regenerateAssetMedia(input: { assetId: string }) {
   const asset = mockState.assets.find((item) => item.id === input.assetId)
   if (asset) {
-    asset.thumbnailPath = placeholderThumbnail('regenerated', 'success')
+    const thumbnails = mockState.sceneThumbnails.filter((thumbnail) => thumbnail.assetId === input.assetId)
+    thumbnails.forEach((thumbnail, index) => {
+      thumbnail.path = placeholderThumbnail(`regenerated-${index + 1}`, 'success')
+    })
+    asset.thumbnailPath = thumbnails.find((thumbnail) => thumbnail.isPrimary)?.path ?? placeholderThumbnail('regenerated', 'success')
   }
   return { message: `Regenerated media info for ${input.assetId}` }
 }
@@ -468,6 +501,43 @@ function regenerateMissingMedia() {
     }
   }
   return { message: 'Regenerated media info for 1 asset(s)' }
+}
+
+function assetDetail(input: { assetId: string }) {
+  return {
+    assetId: input.assetId,
+    sceneThumbnails: mockState.sceneThumbnails.filter((thumbnail) => thumbnail.assetId === input.assetId),
+  }
+}
+
+function selectPrimaryThumbnail(input: { assetId: string; thumbnailId: string }) {
+  const thumbnails = mockState.sceneThumbnails.filter((thumbnail) => thumbnail.assetId === input.assetId)
+  let nextPrimary: MockSceneThumbnail | undefined
+  for (const thumbnail of thumbnails) {
+    thumbnail.isPrimary = thumbnail.id === input.thumbnailId
+    if (thumbnail.isPrimary) {
+      thumbnail.source = 'UserSelected'
+      nextPrimary = thumbnail
+    }
+  }
+  const asset = mockState.assets.find((item) => item.id === input.assetId)
+  if (asset && nextPrimary) {
+    asset.thumbnailPath = nextPrimary.path
+  }
+  return { message: 'Updated primary thumbnail' }
+}
+
+function generateThumbnailAt(input: { assetId: string; timeSeconds: number }) {
+  const thumbnail = {
+    id: `${input.assetId}:custom:${input.timeSeconds * 1000}`,
+    assetId: input.assetId,
+    path: placeholderThumbnail(`custom-${input.timeSeconds}s`, 'success'),
+    timeMs: input.timeSeconds * 1000,
+    isPrimary: false,
+    source: 'UserSelected' as const,
+  }
+  mockState.sceneThumbnails.push(thumbnail)
+  return { message: `Generated thumbnail at ${input.timeSeconds}s` }
 }
 
 async function invokeMock<T>(command: string, args?: Record<string, unknown>): Promise<T> {
@@ -494,6 +564,8 @@ async function invokeMock<T>(command: string, args?: Record<string, unknown>): P
       ) as T
     case 'media_tools_configuration':
       return mediaToolsPayload() as T
+    case 'asset_detail':
+      return assetDetail((args?.input ?? {}) as never) as T
     case 'add_storage_root':
       return addStorageRoot((args?.input ?? {}) as never) as T
     case 'add_watch_folder':
@@ -510,6 +582,10 @@ async function invokeMock<T>(command: string, args?: Record<string, unknown>): P
       return regenerateAssetMedia((args?.input ?? {}) as never) as T
     case 'regenerate_missing_media':
       return regenerateMissingMedia() as T
+    case 'select_primary_thumbnail':
+      return selectPrimaryThumbnail((args?.input ?? {}) as never) as T
+    case 'generate_thumbnail_at':
+      return generateThumbnailAt((args?.input ?? {}) as never) as T
     case 'scan_all_watch_folders':
       return scanAllWatchFolders() as T
     case 'queue_organization_for_asset':

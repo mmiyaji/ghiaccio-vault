@@ -5,7 +5,7 @@ use anyhow::Context;
 use ghiaccio_core::domain::{
     AssetArea, AssetInstance, AssetInstanceId, OrganizationJob, OrganizationJobId,
     OrganizationJobStatus, OrganizationPreset, OrganizationPresetId, StorageRoot, StorageRootId,
-    VideoAsset, VideoAssetId, VideoMetadata, WatchFolder, WatchFolderId,
+    ThumbnailArtifact, VideoAsset, VideoAssetId, VideoMetadata, WatchFolder, WatchFolderId,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::de::DeserializeOwned;
@@ -207,6 +207,20 @@ pub trait AssetRepository {
     fn list_inbox_assets(&self) -> anyhow::Result<Vec<VideoAsset>>;
 }
 
+pub trait ThumbnailRepository {
+    fn replace_thumbnails(
+        &self,
+        asset_id: &VideoAssetId,
+        thumbnails: &[ThumbnailArtifact],
+    ) -> anyhow::Result<()>;
+    fn upsert_thumbnail(&self, asset_id: &VideoAssetId, thumbnail: &ThumbnailArtifact)
+        -> anyhow::Result<()>;
+    fn list_thumbnails_for_asset(
+        &self,
+        asset_id: &VideoAssetId,
+    ) -> anyhow::Result<Vec<ThumbnailArtifact>>;
+}
+
 pub trait AssetInstanceRepository {
     fn upsert_instance(&self, instance: &AssetInstance) -> anyhow::Result<()>;
     fn list_all_instances(&self) -> anyhow::Result<Vec<AssetInstance>>;
@@ -253,6 +267,20 @@ fn row_to_instance(row: &Row<'_>) -> rusqlite::Result<AssetInstance> {
         status: text_to_enum(row.get("status")?).map_err(to_sql_err)?,
         discovered_at_epoch_ms: row.get("discovered_at_epoch_ms")?,
         created_at_epoch_ms: row.get("created_at_epoch_ms")?,
+    })
+}
+
+fn row_to_thumbnail(row: &Row<'_>) -> rusqlite::Result<ThumbnailArtifact> {
+    Ok(ThumbnailArtifact {
+        id: row.get("id")?,
+        path: PathBuf::from(row.get::<_, String>("path")?),
+        kind: text_to_enum(row.get("kind")?).map_err(to_sql_err)?,
+        time_ms: row.get("time_ms")?,
+        source: text_to_enum(row.get("source")?).map_err(to_sql_err)?,
+        width: row.get("width")?,
+        height: row.get("height")?,
+        score: row.get("score")?,
+        generated_at_epoch_ms: row.get("generated_at_epoch_ms")?,
     })
 }
 
@@ -478,6 +506,111 @@ impl AssetRepository for SqliteDatabase {
 
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .context("failed to map inbox assets")
+    }
+}
+
+impl ThumbnailRepository for SqliteDatabase {
+    fn replace_thumbnails(
+        &self,
+        asset_id: &VideoAssetId,
+        thumbnails: &[ThumbnailArtifact],
+    ) -> anyhow::Result<()> {
+        let now = now_epoch_ms()?;
+        let tx = self
+            .connection
+            .unchecked_transaction()
+            .context("failed to open thumbnail transaction")?;
+
+        tx.execute(
+            "DELETE FROM thumbnails WHERE asset_id = ?1",
+            [asset_id.0.clone()],
+        )
+        .context("failed to clear thumbnails")?;
+
+        for thumbnail in thumbnails {
+            tx.execute(
+                "INSERT INTO thumbnails (
+                    id, asset_id, path, kind, time_ms, source, width, height, score,
+                    generated_at_epoch_ms, created_at_epoch_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    thumbnail.id,
+                    asset_id.0,
+                    thumbnail.path.to_string_lossy().to_string(),
+                    enum_to_text(&thumbnail.kind)?,
+                    thumbnail.time_ms,
+                    enum_to_text(&thumbnail.source)?,
+                    thumbnail.width,
+                    thumbnail.height,
+                    thumbnail.score,
+                    thumbnail.generated_at_epoch_ms,
+                    now,
+                ],
+            )
+            .with_context(|| format!("failed to save thumbnail {}", thumbnail.id))?;
+        }
+
+        tx.commit().context("failed to commit thumbnail transaction")?;
+        Ok(())
+    }
+
+    fn upsert_thumbnail(
+        &self,
+        asset_id: &VideoAssetId,
+        thumbnail: &ThumbnailArtifact,
+    ) -> anyhow::Result<()> {
+        let now = now_epoch_ms()?;
+        self.connection
+            .execute(
+                "INSERT INTO thumbnails (
+                    id, asset_id, path, kind, time_ms, source, width, height, score,
+                    generated_at_epoch_ms, created_at_epoch_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                 ON CONFLICT(id) DO UPDATE SET
+                    path = excluded.path,
+                    kind = excluded.kind,
+                    time_ms = excluded.time_ms,
+                    source = excluded.source,
+                    width = excluded.width,
+                    height = excluded.height,
+                    score = excluded.score,
+                    generated_at_epoch_ms = excluded.generated_at_epoch_ms",
+                params![
+                    thumbnail.id,
+                    asset_id.0,
+                    thumbnail.path.to_string_lossy().to_string(),
+                    enum_to_text(&thumbnail.kind)?,
+                    thumbnail.time_ms,
+                    enum_to_text(&thumbnail.source)?,
+                    thumbnail.width,
+                    thumbnail.height,
+                    thumbnail.score,
+                    thumbnail.generated_at_epoch_ms,
+                    now,
+                ],
+            )
+            .context("failed to upsert thumbnail")?;
+        Ok(())
+    }
+
+    fn list_thumbnails_for_asset(
+        &self,
+        asset_id: &VideoAssetId,
+    ) -> anyhow::Result<Vec<ThumbnailArtifact>> {
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT * FROM thumbnails WHERE asset_id = ?1
+                 ORDER BY CASE kind WHEN 'Primary' THEN 0 ELSE 1 END, time_ms ASC, created_at_epoch_ms ASC",
+            )
+            .context("failed to prepare thumbnail query")?;
+
+        let rows = statement
+            .query_map([asset_id.0.clone()], row_to_thumbnail)
+            .context("failed to query thumbnails")?;
+
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .context("failed to map thumbnails")
     }
 }
 

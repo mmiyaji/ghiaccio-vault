@@ -10,11 +10,12 @@ use ghiaccio_core::domain::{
     MetadataStatus, OrganizationActionKind, OrganizationJob, OrganizationJobId,
     OrganizationJobStatus, OrganizationPreset, OrganizationPresetId, RetentionClass, ReviewStatus,
     ScanMode, StorageAvailability, StorageRole, StorageRoot, StorageRootId, StorageType,
-    ThumbnailStatus, VideoAsset, VideoAssetId, VideoMetadata, WatchFolder, WatchFolderId,
+    ThumbnailArtifact, ThumbnailKind, ThumbnailSource, ThumbnailStatus, VideoAsset, VideoAssetId,
+    VideoMetadata, WatchFolder, WatchFolderId,
 };
 use ghiaccio_db::{
     AssetInstanceRepository, AssetRepository, DatabaseLocation, JobRepository, PresetRepository,
-    SettingsRepository, SqliteDatabase, StorageRepository,
+    SettingsRepository, SqliteDatabase, StorageRepository, ThumbnailRepository,
 };
 use ghiaccio_media::{FfmpegInspector, FfmpegPaths, MediaInspector, ProbeRequest, ThumbnailRequest};
 use ghiaccio_organizer::{plan_destination_relative_path, plan_organization};
@@ -153,6 +154,23 @@ struct InboxAssetRow {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+struct SceneThumbnailRow {
+    id: String,
+    path: String,
+    time_ms: Option<u64>,
+    is_primary: bool,
+    source: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AssetDetailData {
+    asset_id: String,
+    scene_thumbnails: Vec<SceneThumbnailRow>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct InboxOverviewData {
     assets: Vec<InboxAssetRow>,
     presets: Vec<DashboardPreset>,
@@ -229,6 +247,26 @@ struct QueueOrganizationInput {
 #[serde(rename_all = "camelCase")]
 struct RegenerateAssetInput {
     asset_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AssetDetailInput {
+    asset_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SelectPrimaryThumbnailInput {
+    asset_id: String,
+    thumbnail_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GenerateThumbnailAtInput {
+    asset_id: String,
+    time_seconds: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
@@ -1092,44 +1130,78 @@ fn collect_video_files(root: &Path, files: &mut Vec<PathBuf>) -> Result<(), Stri
     Ok(())
 }
 
-fn generate_primary_thumbnail(
+fn scene_thumbnail_positions(duration_ms: Option<u64>, count: usize) -> Vec<u64> {
+    let duration_ms = duration_ms.unwrap_or(0);
+    if duration_ms > 0 {
+        let plan = FfmpegInspector::plan_scene_thumbnails(duration_ms, count);
+        if !plan.positions_ms.is_empty() {
+            return plan.positions_ms;
+        }
+    }
+
+    (0..count)
+        .map(|index| 1_000 + (index as u64 * 2_000))
+        .collect()
+}
+
+fn generate_thumbnail_set(
     inspector: &FfmpegInspector,
     app_data_dir: &Path,
     asset_id: &VideoAssetId,
     video_path: &Path,
     metadata: &Option<VideoMetadata>,
-) -> (Option<String>, ThumbnailStatus) {
+) -> (Vec<ThumbnailArtifact>, Option<String>, ThumbnailStatus) {
     let thumbnail_dir = app_data_dir.join("thumbnails").join(&asset_id.0);
-    let thumbnail_path = thumbnail_dir.join("primary.jpg");
-
-    if let Err(error) = fs::create_dir_all(&thumbnail_dir) {
-        let _ = error;
-        return (None, ThumbnailStatus::Failed);
+    if let Err(_error) = fs::create_dir_all(&thumbnail_dir) {
+        return (Vec::new(), None, ThumbnailStatus::Failed);
     }
 
-    let duration_ms = metadata
-        .as_ref()
-        .and_then(|value| value.duration_ms)
-        .unwrap_or(0);
-    let position_ms = if duration_ms > 0 {
-        Some((duration_ms / 10).max(1000))
+    let positions_ms = scene_thumbnail_positions(metadata.as_ref().and_then(|value| value.duration_ms), 5);
+    let primary_index = positions_ms.len() / 2;
+    let mut thumbnails = Vec::new();
+
+    for (index, position_ms) in positions_ms.into_iter().enumerate() {
+        let output_path = thumbnail_dir.join(format!("scene-{:02}.jpg", index + 1));
+        let request = ThumbnailRequest {
+            input_path: video_path.to_path_buf(),
+            output_path: output_path.clone(),
+            position_ms: Some(position_ms),
+        };
+
+        if let Ok(mut artifact) = inspector.create_thumbnail(&request) {
+            artifact.id = format!("{}:scene:{:02}", asset_id.0, index + 1);
+            artifact.kind = if index == primary_index {
+                ThumbnailKind::Primary
+            } else {
+                ThumbnailKind::Scene
+            };
+            artifact.source = ThumbnailSource::Auto;
+            artifact.generated_at_epoch_ms = now_epoch_ms();
+            thumbnails.push(artifact);
+        }
+    }
+
+    let primary_thumbnail_id = thumbnails
+        .iter()
+        .find(|thumbnail| thumbnail.kind == ThumbnailKind::Primary)
+        .map(|thumbnail| thumbnail.path.to_string_lossy().to_string());
+    let status = if primary_thumbnail_id.is_some() {
+        ThumbnailStatus::Ready
     } else {
-        Some(1000)
+        ThumbnailStatus::Failed
     };
 
-    let request = ThumbnailRequest {
-        input_path: video_path.to_path_buf(),
-        output_path: thumbnail_path.clone(),
-        position_ms,
-    };
+    (thumbnails, primary_thumbnail_id, status)
+}
 
-    match inspector.create_thumbnail(&request) {
-        Ok(_) => (
-            Some(thumbnail_path.to_string_lossy().to_string()),
-            ThumbnailStatus::Ready,
-        ),
-        Err(_) => (None, ThumbnailStatus::Failed),
-    }
+fn save_generated_thumbnails(
+    database: &SqliteDatabase,
+    asset_id: &VideoAssetId,
+    thumbnails: &[ThumbnailArtifact],
+) -> Result<(), String> {
+    database
+        .replace_thumbnails(asset_id, thumbnails)
+        .map_err(|error| format!("failed to save thumbnails: {error}"))
 }
 
 fn ingest_video_file(
@@ -1176,8 +1248,8 @@ fn ingest_video_file(
         Err(_) => (MetadataStatus::Failed, None),
     };
 
-    let (primary_thumbnail_id, thumbnail_status) =
-        generate_primary_thumbnail(inspector, app_data_dir, &asset_id, file_path, &metadata);
+    let (thumbnails, primary_thumbnail_id, thumbnail_status) =
+        generate_thumbnail_set(inspector, app_data_dir, &asset_id, file_path, &metadata);
 
     let asset = VideoAsset {
         id: asset_id.clone(),
@@ -1210,6 +1282,7 @@ fn ingest_video_file(
     database
         .upsert_asset(&asset)
         .map_err(|error| format!("failed to save imported asset: {error}"))?;
+    save_generated_thumbnails(database, &asset_id, &thumbnails)?;
     database
         .upsert_instance(&instance)
         .map_err(|error| format!("failed to save imported asset instance: {error}"))?;
@@ -1301,8 +1374,8 @@ fn regenerate_asset_media_internal(
         Ok(metadata) => (MetadataStatus::Ready, Some(metadata)),
         Err(_) => (MetadataStatus::Failed, None),
     };
-    let (primary_thumbnail_id, thumbnail_status) =
-        generate_primary_thumbnail(&inspector, app_data_dir, &asset.id, &primary_instance.path, &metadata);
+    let (thumbnails, primary_thumbnail_id, thumbnail_status) =
+        generate_thumbnail_set(&inspector, app_data_dir, &asset.id, &primary_instance.path, &metadata);
 
     asset.metadata_status = metadata_status;
     asset.thumbnail_status = thumbnail_status;
@@ -1313,6 +1386,7 @@ fn regenerate_asset_media_internal(
     database
         .upsert_asset(&asset)
         .map_err(|error| format!("failed to update asset media state: {error}"))?;
+    save_generated_thumbnails(database, &asset.id, &thumbnails)?;
     database
         .record_history_event(
             &asset.id,
@@ -1361,6 +1435,90 @@ fn regenerate_missing_media_internal(
         } else {
             format!("Regenerated media info for {processed} asset(s)")
         },
+    })
+}
+
+fn select_primary_thumbnail_internal(
+    database: &SqliteDatabase,
+    asset_id: &str,
+    thumbnail_id: &str,
+) -> Result<OperationResult, String> {
+    let mut asset = find_asset(database, asset_id)?;
+    let mut thumbnails = database
+        .list_thumbnails_for_asset(&asset.id)
+        .map_err(|error| format!("failed to load thumbnails: {error}"))?;
+
+    let mut selected_path = None;
+    for thumbnail in &mut thumbnails {
+        if thumbnail.id == thumbnail_id {
+            thumbnail.kind = ThumbnailKind::Primary;
+            thumbnail.source = ThumbnailSource::UserSelected;
+            selected_path = Some(thumbnail.path.to_string_lossy().to_string());
+        } else {
+            thumbnail.kind = ThumbnailKind::Scene;
+        }
+    }
+
+    let Some(selected_path) = selected_path else {
+        return Err(format!("thumbnail not found: {thumbnail_id}"));
+    };
+
+    database
+        .replace_thumbnails(&asset.id, &thumbnails)
+        .map_err(|error| format!("failed to update thumbnails: {error}"))?;
+    asset.primary_thumbnail_id = Some(selected_path);
+    asset.thumbnail_status = ThumbnailStatus::Ready;
+    database
+        .upsert_asset(&asset)
+        .map_err(|error| format!("failed to update asset primary thumbnail: {error}"))?;
+
+    Ok(OperationResult {
+        message: "Updated primary thumbnail".into(),
+    })
+}
+
+fn generate_thumbnail_at_internal(
+    database: &SqliteDatabase,
+    app_data_dir: &Path,
+    asset_id: &str,
+    time_seconds: u64,
+) -> Result<OperationResult, String> {
+    let inspector = media_inspector_from_settings(database)?;
+    let asset = find_asset(database, asset_id)?;
+    let primary_instance = primary_instance_for_asset(database, &asset.id)?;
+    let thumbnail_dir = app_data_dir.join("thumbnails").join(&asset.id.0);
+    fs::create_dir_all(&thumbnail_dir)
+        .map_err(|error| format!("failed to create thumbnail dir: {error}"))?;
+
+    let position_ms = time_seconds.saturating_mul(1000);
+    let output_path = thumbnail_dir.join(format!("custom-{}.jpg", position_ms));
+    let request = ThumbnailRequest {
+        input_path: primary_instance.path.clone(),
+        output_path: output_path.clone(),
+        position_ms: Some(position_ms),
+    };
+
+    let mut artifact = inspector
+        .create_thumbnail(&request)
+        .map_err(|error| format!("failed to generate thumbnail: {error}"))?;
+    artifact.id = format!("{}:custom:{}", asset.id.0, position_ms);
+    artifact.kind = ThumbnailKind::Scene;
+    artifact.source = ThumbnailSource::UserSelected;
+    artifact.generated_at_epoch_ms = now_epoch_ms();
+
+    database
+        .upsert_thumbnail(&asset.id, &artifact)
+        .map_err(|error| format!("failed to save generated thumbnail: {error}"))?;
+    database
+        .record_history_event(
+            &asset.id,
+            "asset_thumbnail_generated_at",
+            Some(&json!({ "timeSeconds": time_seconds, "thumbnailId": artifact.id }).to_string()),
+        )
+        .map_err(|error| format!("failed to record thumbnail generation history: {error}"))?;
+
+    Ok(OperationResult {
+        message: format!("Generated thumbnail at {time_seconds}s"),
     })
 }
 
@@ -1650,6 +1808,34 @@ fn load_inbox_page(
         offset,
         limit,
         has_more: offset.saturating_add(limit) < total,
+    })
+}
+
+fn thumbnail_source_label(source: ThumbnailSource) -> &'static str {
+    match source {
+        ThumbnailSource::Auto => "Auto",
+        ThumbnailSource::UserSelected => "UserSelected",
+    }
+}
+
+fn load_asset_detail(database: &SqliteDatabase, asset_id: &str) -> Result<AssetDetailData, String> {
+    let asset = find_asset(database, asset_id)?;
+    let thumbnails = database
+        .list_thumbnails_for_asset(&asset.id)
+        .map_err(|error| format!("failed to load asset thumbnails: {error}"))?;
+
+    Ok(AssetDetailData {
+        asset_id: asset.id.0.clone(),
+        scene_thumbnails: thumbnails
+            .into_iter()
+            .map(|thumbnail| SceneThumbnailRow {
+                id: thumbnail.id,
+                path: thumbnail.path.to_string_lossy().to_string(),
+                time_ms: thumbnail.time_ms,
+                is_primary: thumbnail.kind == ThumbnailKind::Primary,
+                source: thumbnail_source_label(thumbnail.source).into(),
+            })
+            .collect(),
     })
 }
 
@@ -1996,6 +2182,15 @@ fn inbox_assets_page(
 }
 
 #[tauri::command]
+fn asset_detail(
+    app: tauri::AppHandle,
+    input: AssetDetailInput,
+) -> Result<AssetDetailData, String> {
+    let context = ensure_ready(&app)?;
+    load_asset_detail(&context.database, &input.asset_id)
+}
+
+#[tauri::command]
 fn add_storage_root(
     app: tauri::AppHandle,
     input: CreateStorageRootInput,
@@ -2172,6 +2367,38 @@ async fn regenerate_missing_media(app: tauri::AppHandle) -> Result<OperationResu
 }
 
 #[tauri::command]
+fn select_primary_thumbnail(
+    app: tauri::AppHandle,
+    input: SelectPrimaryThumbnailInput,
+) -> Result<OperationResult, String> {
+    let context = ensure_ready(&app)?;
+    select_primary_thumbnail_internal(&context.database, &input.asset_id, &input.thumbnail_id)
+}
+
+#[tauri::command]
+async fn generate_thumbnail_at(
+    app: tauri::AppHandle,
+    input: GenerateThumbnailAtInput,
+) -> Result<OperationResult, String> {
+    let app_data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| format!("failed to resolve app data dir: {error}"))?;
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let context = ensure_ready_from_dir(app_data_dir)?;
+        generate_thumbnail_at_internal(
+            &context.database,
+            &context.app_data_dir,
+            &input.asset_id,
+            input.time_seconds,
+        )
+    })
+    .await
+    .map_err(|error| format!("thumbnail generation task failed: {error}"))?
+}
+
+#[tauri::command]
 async fn scan_all_watch_folders(app: tauri::AppHandle) -> Result<OperationResult, String> {
     let app_data_dir = app
         .path()
@@ -2224,6 +2451,7 @@ pub fn run() {
             media_tools_configuration,
             inbox_overview,
             inbox_assets_page,
+            asset_detail,
             add_storage_root,
             add_watch_folder,
             add_preset,
@@ -2232,6 +2460,8 @@ pub fn run() {
             cancel_media_tools_download,
             regenerate_asset_media,
             regenerate_missing_media,
+            select_primary_thumbnail,
+            generate_thumbnail_at,
             scan_all_watch_folders,
             queue_organization_for_asset,
             run_pending_jobs
