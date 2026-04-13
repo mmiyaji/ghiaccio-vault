@@ -2042,6 +2042,7 @@ fn scan_all_watch_folders_internal(
     database: &SqliteDatabase,
     _app_data_dir: &Path,
 ) -> Result<OperationResult, String> {
+    const SCAN_PROGRESS_FLUSH_INTERVAL: u64 = 50;
     let scan_filter_config = read_scan_filter_config(database)?;
     let scan_session_id = ScanSessionId(format!("scan-{}", now_epoch_ms()));
     let mut session = ScanSession {
@@ -2062,6 +2063,22 @@ fn scan_all_watch_folders_internal(
     database
         .upsert_scan_session(&session)
         .map_err(|error| format!("failed to create scan session: {error}"))?;
+    let mut flushed_files_scanned = 0_u64;
+
+    let flush_scan_progress = |database: &SqliteDatabase,
+                               session: &ScanSession,
+                               force: bool,
+                               flushed_files_scanned: &mut u64|
+     -> Result<(), String> {
+        if !force && session.files_scanned.saturating_sub(*flushed_files_scanned) < SCAN_PROGRESS_FLUSH_INTERVAL {
+            return Ok(());
+        }
+        database
+            .upsert_scan_session(session)
+            .map_err(|error| format!("failed to update scan progress: {error}"))?;
+        *flushed_files_scanned = session.files_scanned;
+        Ok(())
+    };
 
     let watch_folders = database
         .list_watch_folders()
@@ -2103,7 +2120,6 @@ fn scan_all_watch_folders_internal(
         }
         let mut files = Vec::new();
         collect_video_files(&watch_folder.path, &mut files, &scan_filter_config)?;
-        session.files_scanned += files.len() as u64;
         for file_path in files {
             seen_paths.insert(file_path.clone());
             match inventory_video_file(
@@ -2129,8 +2145,11 @@ fn scan_all_watch_folders_internal(
                     session.unchanged_assets += 1;
                 }
             }
+            session.files_scanned += 1;
+            flush_scan_progress(database, &session, false, &mut flushed_files_scanned)?;
         }
         session.directories_scanned += 1;
+        flush_scan_progress(database, &session, true, &mut flushed_files_scanned)?;
     }
 
     for instance in existing_instances {
@@ -2144,6 +2163,7 @@ fn scan_all_watch_folders_internal(
             .upsert_instance(&missing_instance)
             .map_err(|error| format!("failed to mark missing instance: {error}"))?;
         session.missing_assets += 1;
+        flush_scan_progress(database, &session, false, &mut flushed_files_scanned)?;
     }
 
     session.status = ScanSessionStatus::Completed;
