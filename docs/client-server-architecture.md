@@ -141,6 +141,12 @@ The architecture should support these modes:
 - open `apps/web`
 - use the same API and job model
 
+Current dev convention:
+
+- API default during migration: `http://127.0.0.1:43121`
+- Web dev UI default during migration: `http://127.0.0.1:1423`
+- set `VITE_API_BASE_URL` explicitly before starting `apps/web`
+
 ### Future LAN read mode
 
 - expose read-only or limited-write API on LAN
@@ -418,3 +424,16 @@ Immediate next implementation target:
 - extract shared service functions from the current Tauri app
 - route scan and media processing through the API server first
 - keep Tauri as a temporary shell until the web client is ready
+
+## Session Handoff Notes
+
+Important operational notes for future sessions:
+
+- the Web UI and API server should be started as separate processes
+- always verify API reachability with `/health` before debugging the UI
+- Windows may keep `ghiaccio-api.exe` locked after exit; when that happens, build to a fresh `--target-dir` such as `target-api-temp3`
+- if the Web UI reports `Failed to parse URL from http://127.0.0.1:43122 /...`, restart it with a clean `VITE_API_BASE_URL` value because a trailing space was included
+- if video preview requests hang or fail, distinguish:
+  - stale UI talking to the wrong API port
+  - API process built from an older temp target
+  - NAS / UNC authentication or lockout problems on the underlying media path

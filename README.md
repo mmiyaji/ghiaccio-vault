@@ -56,6 +56,62 @@ To run the new browser client against the local API server:
 pnpm.cmd web:dev
 ```
 
+### Current client-server dev startup
+
+For the current migration work, treat the API server and Web UI as separate processes.
+
+Recommended startup order:
+
+1. Start the local API server
+2. Start the Web UI with `VITE_API_BASE_URL` pointing at that API
+
+Example:
+
+```powershell
+$env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
+cargo run -p ghiaccio-api -- --port 43121
+```
+
+In a second terminal:
+
+```powershell
+$env:VITE_API_BASE_URL = "http://127.0.0.1:43121"
+pnpm.cmd --dir apps/web dev --host 0.0.0.0 --port 1423 --strictPort
+```
+
+Open:
+
+- API health: `http://127.0.0.1:43121/health`
+- Web UI: `http://127.0.0.1:1423/`
+
+If the browser shows `ERR_CONNECTION_REFUSED`, verify the API first by opening `/health`.
+If the page shows `Failed to parse URL from http://127.0.0.1:43121 /...`, the `VITE_API_BASE_URL` value contains a trailing space and the Web UI should be restarted with a clean value.
+
+### Windows executable lock workaround
+
+On this machine, Windows may keep a previous `ghiaccio-api.exe` locked even after the process appears to have exited.
+
+When that happens:
+
+- do not rely on replacing the same target binary in-place
+- build the API into a fresh temp target directory
+- run that temp build on a fresh port
+
+Example:
+
+```powershell
+$env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
+cargo build -p ghiaccio-api --target-dir target-api-temp3
+Start-Process -FilePath ".\\target-api-temp3\\debug\\ghiaccio-api.exe" -ArgumentList "--port","43123"
+```
+
+Then point the Web UI at that port:
+
+```powershell
+$env:VITE_API_BASE_URL = "http://127.0.0.1:43123"
+pnpm.cmd --dir apps/web dev --host 0.0.0.0 --port 1424 --strictPort
+```
+
 If an older `cargo` is present earlier on `PATH`, the desktop app scripts force `C:\Users\mail\.cargo\bin` to the front so Tauri uses the `rustup`-managed toolchain.
 
 ## Current layout

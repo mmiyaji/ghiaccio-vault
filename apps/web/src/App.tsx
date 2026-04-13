@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from 'react'
-import { MediaCommunitySkin, MediaOutlet, MediaPlayer, MediaPoster } from '@vidstack/react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import flvjs from 'flv.js'
 import {
   api,
   type Preset,
@@ -23,6 +23,20 @@ type LoadState = {
   inbox: InboxAsset[]
   review: InboxAsset[]
   jobs: JobsResponse | null
+}
+
+type SectionLoadState = {
+  storage: boolean
+  inbox: boolean
+  review: boolean
+  jobs: boolean
+}
+
+type SectionLoadingState = {
+  storage: boolean
+  inbox: boolean
+  review: boolean
+  jobs: boolean
 }
 
 const initialState: LoadState = {
@@ -62,6 +76,54 @@ function formatTimecode(value: number | null) {
     .padStart(2, '0')}`
 }
 
+function formatDateTime(value: string | null) {
+  if (!value) return '-'
+  const parsed = new Date(value)
+  if (Number.isNaN(parsed.getTime())) return value
+  return parsed.toLocaleString('ja-JP')
+}
+
+function inferVideoMimeType(path: string) {
+  const extension = path.split('.').pop()?.toLowerCase()
+  switch (extension) {
+    case 'mp4':
+    case 'm4v':
+    case 'mp4v':
+      return 'video/mp4'
+    case 'webm':
+      return 'video/webm'
+    case 'mov':
+    case 'qt':
+      return 'video/quicktime'
+    case 'mkv':
+      return 'video/x-matroska'
+    case 'avi':
+      return 'video/x-msvideo'
+    case 'wmv':
+    case 'asf':
+      return 'video/x-ms-wmv'
+    case 'flv':
+      return 'video/x-flv'
+    case 'mpeg':
+    case 'mpg':
+    case 'mpe':
+    case 'm1v':
+    case 'm2v':
+    case 'mpv':
+    case 'mpv2':
+    case 'ts':
+    case 'mts':
+    case 'm2ts':
+      return 'video/mpeg'
+    default:
+      return 'video/mp4'
+  }
+}
+
+function isFlvPath(path: string) {
+  return path.split('.').pop()?.toLowerCase() === 'flv'
+}
+
 function AssetThumbnail({ asset, compact = false }: { asset: InboxAsset; compact?: boolean }) {
   const src = resolveApiUrl(asset.primaryThumbnailUrl)
   if (!src) {
@@ -86,8 +148,51 @@ function AssetVideoPreview({ asset }: { asset: InboxAsset }) {
   const src = resolveApiUrl(asset.videoUrl)
   const poster = resolveApiUrl(asset.primaryThumbnailUrl)
   const [isActivated, setIsActivated] = useState(false)
+  const videoRef = useRef<HTMLVideoElement | null>(null)
+  const isFlv = isFlvPath(asset.path)
+  const source = src ? { src, type: inferVideoMimeType(asset.path) } : null
 
-  if (!src) {
+  useEffect(() => {
+    setIsActivated(false)
+  }, [asset.id])
+
+  useEffect(() => {
+    if (!isActivated || !isFlv || !source || !videoRef.current) {
+      return
+    }
+
+    if (!flvjs.isSupported()) {
+      return
+    }
+
+    const player = flvjs.createPlayer(
+      {
+        type: 'flv',
+        url: source.src,
+      },
+      {
+        enableWorker: false,
+        lazyLoad: true,
+        lazyLoadMaxDuration: 120,
+      },
+    )
+    player.attachMediaElement(videoRef.current)
+    player.load()
+
+    const playPromise = videoRef.current.play()
+    if (playPromise instanceof Promise) {
+      void playPromise.catch(() => {})
+    }
+
+    return () => {
+      player.pause()
+      player.unload()
+      player.detachMediaElement()
+      player.destroy()
+    }
+  }, [isActivated, isFlv, source])
+
+  if (!source) {
     return (
       <div className="video-fallback">
         <AssetThumbnail asset={asset} />
@@ -121,19 +226,29 @@ function AssetVideoPreview({ asset }: { asset: InboxAsset }) {
     )
   }
 
+  if (isActivated && isFlv && !flvjs.isSupported()) {
+    return (
+      <div className="video-fallback">
+        {poster ? (
+          <img className="video-launcher__poster" src={poster} alt={asset.title} loading="lazy" />
+        ) : (
+          <div className="video-launcher__poster video-launcher__poster--empty">No preview image</div>
+        )}
+        <p className="muted">FLV playback is not supported by this browser environment.</p>
+      </div>
+    )
+  }
+
   return (
-    <MediaPlayer
-      className="asset-video-player"
-      title={asset.title}
-      src={src}
-      poster={poster ?? undefined}
-      autoPlay
+    <video
+      ref={videoRef}
+      className="asset-video"
+      controls
+      preload="metadata"
       playsInline
-    >
-      <MediaOutlet />
-      <MediaPoster className="asset-video-poster" alt={asset.title} />
-      <MediaCommunitySkin />
-    </MediaPlayer>
+      poster={poster ?? undefined}
+      src={isFlv ? undefined : source.src}
+    />
   )
 }
 
@@ -169,6 +284,18 @@ function AssetRow({
 export function App() {
   const [section, setSection] = useState<Section>('overview')
   const [state, setState] = useState<LoadState>(initialState)
+  const [loadedSections, setLoadedSections] = useState<SectionLoadState>({
+    storage: false,
+    inbox: false,
+    review: false,
+    jobs: false,
+  })
+  const [sectionLoading, setSectionLoading] = useState<SectionLoadingState>({
+    storage: false,
+    inbox: false,
+    review: false,
+    jobs: false,
+  })
   const [message, setMessage] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [isRefreshing, setIsRefreshing] = useState(false)
@@ -183,46 +310,163 @@ export function App() {
   const [selectedReviewAssetDetail, setSelectedReviewAssetDetail] = useState<AssetDetailResponse | null>(
     null,
   )
+  const refreshInFlightRef = useRef(false)
 
-  async function refreshAll() {
+  async function refreshCore() {
+    if (refreshInFlightRef.current) {
+      return
+    }
+    refreshInFlightRef.current = true
     setIsRefreshing(true)
     setError(null)
     try {
-      const [health, version, dashboard, storage, inbox, review, jobs] = await Promise.all([
-        api.health(),
-        api.version(),
-        api.dashboard(),
-        api.storage(),
-        api.inbox(),
-        api.reviewQueue(),
-        api.jobs(),
-      ])
-      setState({
+      const [health, version, dashboard] = await Promise.all([api.health(), api.version(), api.dashboard()])
+      setState((current) => ({
+        ...current,
         health,
         version,
         dashboard,
-        storage,
-        inbox: inbox.assets,
-        review: review.assets,
-        jobs,
-      })
+      }))
     } catch (nextError) {
       setError(nextError instanceof Error ? nextError.message : String(nextError))
     } finally {
+      refreshInFlightRef.current = false
       setIsRefreshing(false)
     }
   }
 
+  async function loadStorage() {
+    setSectionLoading((current) => ({ ...current, storage: true }))
+    try {
+      const storage = await api.storage()
+      setState((current) => ({ ...current, storage }))
+      setLoadedSections((current) => ({ ...current, storage: true }))
+    } catch (nextError) {
+      setError(nextError instanceof Error ? nextError.message : String(nextError))
+    } finally {
+      setSectionLoading((current) => ({ ...current, storage: false }))
+    }
+  }
+
+  async function loadInbox() {
+    setSectionLoading((current) => ({ ...current, inbox: true }))
+    try {
+      const inbox = await api.inbox()
+      setState((current) => ({ ...current, inbox: inbox.assets }))
+      setLoadedSections((current) => ({ ...current, inbox: true }))
+    } catch (nextError) {
+      setError(nextError instanceof Error ? nextError.message : String(nextError))
+    } finally {
+      setSectionLoading((current) => ({ ...current, inbox: false }))
+    }
+  }
+
+  async function loadReview() {
+    setSectionLoading((current) => ({ ...current, review: true }))
+    try {
+      const review = await api.reviewQueue()
+      setState((current) => ({ ...current, review: review.assets }))
+      setLoadedSections((current) => ({ ...current, review: true }))
+    } catch (nextError) {
+      setError(nextError instanceof Error ? nextError.message : String(nextError))
+    } finally {
+      setSectionLoading((current) => ({ ...current, review: false }))
+    }
+  }
+
+  async function loadJobs() {
+    setSectionLoading((current) => ({ ...current, jobs: true }))
+    try {
+      const jobs = await api.jobs()
+      setState((current) => ({ ...current, jobs }))
+      setLoadedSections((current) => ({ ...current, jobs: true }))
+    } catch (nextError) {
+      setError(nextError instanceof Error ? nextError.message : String(nextError))
+    } finally {
+      setSectionLoading((current) => ({ ...current, jobs: false }))
+    }
+  }
+
+  async function refreshCurrentSection() {
+    await refreshCore()
+    if (section === 'storage') {
+      await loadStorage()
+      return
+    }
+    if (section === 'inbox') {
+      await loadInbox()
+      return
+    }
+    if (section === 'review') {
+      await Promise.all([loadedSections.storage ? Promise.resolve() : loadStorage(), loadReview()])
+      return
+    }
+    if (section === 'jobs') {
+      await loadJobs()
+    }
+  }
+
+  const filteredInbox = useMemo(() => {
+    const query = search.trim().toLowerCase()
+    if (!query) return state.inbox
+    return state.inbox.filter((asset) =>
+      [asset.title, asset.path, asset.sourceName ?? ''].some((value) =>
+        value.toLowerCase().includes(query),
+      ),
+    )
+  }, [search, state.inbox])
+
+  const selectedInboxAsset =
+    filteredInbox.find((asset) => asset.id === selectedInboxAssetId) ??
+    state.inbox.find((asset) => asset.id === selectedInboxAssetId) ??
+    filteredInbox[0] ??
+    state.inbox[0] ??
+    null
+
+  const selectedReviewAsset =
+    state.review.find((asset) => asset.id === selectedReviewAssetId) ?? state.review[0] ?? null
+  const reviewPresets = state.storage?.presets ?? []
+  const selectedReviewPreset =
+    reviewPresets.find((preset) => preset.id === selectedReviewPresetId) ?? reviewPresets[0] ?? null
+  const scanStatus = state.dashboard?.scanSummary.status ?? 'Idle'
+  const isScanRunning = scanStatus === 'Running'
+  const mediaRunningCount = state.dashboard?.mediaSummary.running ?? 0
+  const isMediaRunning = mediaRunningCount > 0
+  const hasActiveWork = isScanRunning || isMediaRunning
+
   useEffect(() => {
-    void refreshAll()
+    void refreshCore()
   }, [])
 
   useEffect(() => {
     const interval = window.setInterval(() => {
-      void refreshAll()
-    }, 5000)
+      void refreshCurrentSection()
+    }, hasActiveWork ? 3000 : 15000)
     return () => window.clearInterval(interval)
-  }, [])
+  }, [hasActiveWork, section, loadedSections.storage])
+
+  useEffect(() => {
+    if (section === 'storage' && !loadedSections.storage) {
+      void loadStorage()
+      return
+    }
+    if (section === 'inbox' && !loadedSections.inbox) {
+      void loadInbox()
+      return
+    }
+    if (section === 'review') {
+      if (!loadedSections.storage) {
+        void loadStorage()
+      }
+      if (!loadedSections.review) {
+        void loadReview()
+      }
+      return
+    }
+    if (section === 'jobs' && !loadedSections.jobs) {
+      void loadJobs()
+    }
+  }, [section, loadedSections])
 
   useEffect(() => {
     if (!selectedInboxAssetId && state.inbox[0]) {
@@ -283,29 +527,6 @@ export function App() {
     void loadSelectedReviewAssetDetail()
   }, [selectedReviewAssetId])
 
-  const filteredInbox = useMemo(() => {
-    const query = search.trim().toLowerCase()
-    if (!query) return state.inbox
-    return state.inbox.filter((asset) =>
-      [asset.title, asset.path, asset.sourceName ?? ''].some((value) =>
-        value.toLowerCase().includes(query),
-      ),
-    )
-  }, [search, state.inbox])
-
-  const selectedInboxAsset =
-    filteredInbox.find((asset) => asset.id === selectedInboxAssetId) ??
-    state.inbox.find((asset) => asset.id === selectedInboxAssetId) ??
-    filteredInbox[0] ??
-    state.inbox[0] ??
-    null
-
-  const selectedReviewAsset =
-    state.review.find((asset) => asset.id === selectedReviewAssetId) ?? state.review[0] ?? null
-  const reviewPresets = state.storage?.presets ?? []
-  const selectedReviewPreset =
-    reviewPresets.find((preset) => preset.id === selectedReviewPresetId) ?? reviewPresets[0] ?? null
-
   useEffect(() => {
     if (!reviewPresets.length) {
       setSelectedReviewPresetId(null)
@@ -333,7 +554,7 @@ export function App() {
     try {
       const result = await api.startScan()
       setMessage(result.message)
-      await refreshAll()
+      await refreshCurrentSection()
     } catch (nextError) {
       setError(nextError instanceof Error ? nextError.message : String(nextError))
     } finally {
@@ -346,7 +567,7 @@ export function App() {
     try {
       const result = await api.startMediaQueue()
       setMessage(result.message)
-      await refreshAll()
+      await refreshCurrentSection()
     } catch (nextError) {
       setError(nextError instanceof Error ? nextError.message : String(nextError))
     } finally {
@@ -365,7 +586,7 @@ export function App() {
           selectedReviewAssetDetail?.sceneThumbnails.find((thumbnail) => thumbnail.isPrimary)?.id ?? null,
       })
       setMessage(result.message)
-      await refreshAll()
+      await Promise.all([refreshCore(), loadReview(), loadJobs()])
     } catch (nextError) {
       setError(nextError instanceof Error ? nextError.message : String(nextError))
     } finally {
@@ -380,7 +601,7 @@ export function App() {
     try {
       const result = await api.deferReviewAsset(selectedReviewAsset.id)
       setMessage(result.message)
-      await refreshAll()
+      await Promise.all([refreshCore(), loadReview()])
     } catch (nextError) {
       setError(nextError instanceof Error ? nextError.message : String(nextError))
     } finally {
@@ -396,7 +617,7 @@ export function App() {
       const result = await api.selectPrimaryThumbnail(selectedReviewAsset.id, thumbnailId)
       setMessage(result.message)
       await reloadReviewSelection(selectedReviewAsset.id)
-      await refreshAll()
+      await refreshCore()
     } catch (nextError) {
       setError(nextError instanceof Error ? nextError.message : String(nextError))
     } finally {
@@ -412,7 +633,7 @@ export function App() {
       const result = await api.toggleThumbnailPin(selectedReviewAsset.id, thumbnailId)
       setMessage(result.message)
       await reloadReviewSelection(selectedReviewAsset.id)
-      await refreshAll()
+      await refreshCore()
     } catch (nextError) {
       setError(nextError instanceof Error ? nextError.message : String(nextError))
     } finally {
@@ -433,7 +654,12 @@ export function App() {
         </div>
         <div className="sidebar-card">
           <strong>Status</strong>
-          <span>{state.health?.status ?? 'connecting'}</span>
+          <span>{isRefreshing ? 'refreshing' : state.health?.status ?? 'connecting'}</span>
+          {hasActiveWork ? (
+            <span className="sidebar-status-note">
+              {isScanRunning ? 'scan in progress' : `media jobs running: ${mediaRunningCount}`}
+            </span>
+          ) : null}
         </div>
         <nav className="sidebar-nav">
           {[
@@ -454,14 +680,18 @@ export function App() {
           ))}
         </nav>
         <div className="sidebar-actions">
-          <button type="button" onClick={() => void refreshAll()} disabled={isRefreshing}>
+          <button type="button" onClick={() => void refreshCurrentSection()} disabled={isRefreshing}>
             {isRefreshing ? 'Refreshing...' : 'Refresh'}
           </button>
-          <button type="button" onClick={() => void startScan()} disabled={isStartingScan}>
-            {isStartingScan ? 'Starting scan...' : 'Start scan'}
+          <button type="button" onClick={() => void startScan()} disabled={isStartingScan || isScanRunning}>
+            {isStartingScan ? 'Starting scan...' : isScanRunning ? 'Scan running...' : 'Start scan'}
           </button>
-          <button type="button" onClick={() => void startMediaQueue()} disabled={isStartingMedia}>
-            {isStartingMedia ? 'Starting media...' : 'Process media queue'}
+          <button type="button" onClick={() => void startMediaQueue()} disabled={isStartingMedia || isMediaRunning}>
+            {isStartingMedia
+              ? 'Starting media...'
+              : isMediaRunning
+                ? `Media running (${mediaRunningCount})`
+                : 'Process media queue'}
           </button>
         </div>
       </aside>
@@ -484,6 +714,29 @@ export function App() {
 
         {message ? <div className="banner banner--info">{message}</div> : null}
         {error ? <div className="banner banner--error">{error}</div> : null}
+        {isRefreshing ? (
+          <div className="banner banner--subtle">
+            <span className="loading-dot" aria-hidden="true" />
+            Updating current view...
+          </div>
+        ) : null}
+        {hasActiveWork ? (
+          <div className="banner banner--active">
+            <span className="loading-dot" aria-hidden="true" />
+            <div className="banner__content">
+              <strong>{isScanRunning ? 'Scan is running' : 'Media processing is running'}</strong>
+              <span>
+                {isScanRunning
+                  ? `${formatCount(state.dashboard?.scanSummary.filesScanned ?? 0)} files scanned, ${formatCount(
+                      state.dashboard?.scanSummary.discoveredAssets ?? 0,
+                    )} discovered, ${formatCount(state.dashboard?.scanSummary.enqueuedMediaJobs ?? 0)} media jobs queued`
+                  : `${formatCount(mediaRunningCount)} running, ${formatCount(
+                      state.dashboard?.mediaSummary.queued ?? 0,
+                    )} queued, ${formatCount(state.dashboard?.mediaSummary.succeeded ?? 0)} succeeded`}
+              </span>
+            </div>
+          </div>
+        ) : null}
 
         {section === 'overview' ? (
           <>
@@ -519,11 +772,11 @@ export function App() {
                     {state.dashboard?.scanSummary.status ?? 'Idle'}
                   </span>
                 </div>
-                <dl className="stat-list">
-                  <div>
-                    <dt>Files scanned</dt>
-                    <dd>{formatCount(state.dashboard?.scanSummary.filesScanned ?? 0)}</dd>
-                  </div>
+                  <dl className="stat-list">
+                    <div>
+                      <dt>Files scanned</dt>
+                      <dd>{formatCount(state.dashboard?.scanSummary.filesScanned ?? 0)}</dd>
+                    </div>
                   <div>
                     <dt>Discovered</dt>
                     <dd>{formatCount(state.dashboard?.scanSummary.discoveredAssets ?? 0)}</dd>
@@ -532,12 +785,20 @@ export function App() {
                     <dt>Changed</dt>
                     <dd>{formatCount(state.dashboard?.scanSummary.changedAssets ?? 0)}</dd>
                   </div>
-                  <div>
-                    <dt>Queued media jobs</dt>
-                    <dd>{formatCount(state.dashboard?.scanSummary.enqueuedMediaJobs ?? 0)}</dd>
-                  </div>
-                </dl>
-              </article>
+                    <div>
+                      <dt>Queued media jobs</dt>
+                      <dd>{formatCount(state.dashboard?.scanSummary.enqueuedMediaJobs ?? 0)}</dd>
+                    </div>
+                    <div>
+                      <dt>Started</dt>
+                      <dd>{formatDateTime(state.dashboard?.scanSummary.startedAt ?? null)}</dd>
+                    </div>
+                    <div>
+                      <dt>Completed</dt>
+                      <dd>{formatDateTime(state.dashboard?.scanSummary.completedAt ?? null)}</dd>
+                    </div>
+                  </dl>
+                </article>
 
               <article className="panel">
                 <div className="panel-heading">
@@ -608,6 +869,7 @@ export function App() {
                   placeholder="Search title, path, or source"
                 />
               </div>
+              {sectionLoading.inbox ? <p className="section-loading">Loading inbox assets...</p> : null}
               <div className="split-view">
                 <div className="asset-list">
                   {filteredInbox.slice(0, 100).map((asset) => (
@@ -687,6 +949,7 @@ export function App() {
               </div>
               <span className="pill">{formatCount(state.review.length)} items</span>
             </div>
+            {sectionLoading.review ? <p className="section-loading">Loading review queue...</p> : null}
               <div className="split-view">
                 <div className="asset-list">
                 {state.review.slice(0, 100).map((asset) => (
@@ -821,6 +1084,9 @@ export function App() {
 
         {section === 'storage' ? (
           <>
+            {sectionLoading.storage ? (
+              <p className="section-loading">Loading storage configuration...</p>
+            ) : null}
             <section className="summary-grid summary-grid--triple">
               <article className="summary-card">
                 <span className="summary-label">Storage roots</span>
@@ -942,6 +1208,7 @@ export function App() {
 
         {section === 'jobs' ? (
           <>
+            {sectionLoading.jobs ? <p className="section-loading">Loading jobs...</p> : null}
             <section className="summary-grid summary-grid--dual">
               <article className="summary-card">
                 <span className="summary-label">Organization jobs</span>

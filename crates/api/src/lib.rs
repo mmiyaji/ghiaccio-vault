@@ -1,6 +1,6 @@
 use std::env;
+use std::io::SeekFrom;
 use std::net::SocketAddr;
-use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -29,6 +29,8 @@ use ghiaccio_db::{
 use ghiaccio_organizer::{plan_destination_relative_path, plan_organization};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio_util::io::ReaderStream;
 use tower_http::cors::{Any, CorsLayer};
 
 const API_VERSION: &str = "v1";
@@ -374,10 +376,37 @@ fn resolve_desktop_worker_executable() -> anyhow::Result<PathBuf> {
     } else {
         "ghiaccio-desktop"
     };
-    Ok(current_exe
+    let current_dir = current_exe
         .parent()
-        .context("API executable has no parent directory")?
-        .join(file_name))
+        .context("API executable has no parent directory")?;
+
+    let sibling_candidate = current_dir.join(file_name);
+    if sibling_candidate.exists() {
+        return Ok(sibling_candidate);
+    }
+
+    if let Some(workspace_root) = current_dir.parent().and_then(Path::parent) {
+        let profile_dir = current_dir
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or("debug");
+        let target_candidate = workspace_root.join("target").join(profile_dir).join(file_name);
+        if target_candidate.exists() {
+            return Ok(target_candidate);
+        }
+
+        let debug_candidate = workspace_root.join("target").join("debug").join(file_name);
+        if debug_candidate.exists() {
+            return Ok(debug_candidate);
+        }
+
+        let release_candidate = workspace_root.join("target").join("release").join(file_name);
+        if release_candidate.exists() {
+            return Ok(release_candidate);
+        }
+    }
+
+    Ok(sibling_candidate)
 }
 
 fn database_path(app_data_dir: &Path) -> PathBuf {
@@ -759,10 +788,8 @@ async fn asset_video(
         message: format!("media file was not found for asset: {asset_id}"),
     })?;
 
-    let mut file = std::fs::File::open(&media_path)
-        .map_err(|error| ApiError::internal(format!("failed to open media file: {error}")))?;
-    let metadata = file
-        .metadata()
+    let metadata = tokio::fs::metadata(&media_path)
+        .await
         .map_err(|error| ApiError::internal(format!("failed to read media metadata: {error}")))?;
     let file_len = metadata.len();
 
@@ -777,11 +804,13 @@ async fn asset_video(
     if let Some(range_header) = headers.get(header::RANGE).and_then(|value| value.to_str().ok()) {
         if let Some((start, end)) = parse_byte_range(range_header, file_len) {
             let length = end.saturating_sub(start).saturating_add(1);
-            let mut buffer = vec![0_u8; length as usize];
+            let mut file = tokio::fs::File::open(&media_path)
+                .await
+                .map_err(|error| ApiError::internal(format!("failed to open media file: {error}")))?;
             file.seek(SeekFrom::Start(start))
+                .await
                 .map_err(|error| ApiError::internal(format!("failed to seek media file: {error}")))?;
-            file.read_exact(&mut buffer)
-                .map_err(|error| ApiError::internal(format!("failed to read media range: {error}")))?;
+            let stream = ReaderStream::new(file.take(length));
 
             let content_range = format!("bytes {start}-{end}/{file_len}");
             response_headers.insert(
@@ -794,19 +823,25 @@ async fn asset_video(
                 HeaderValue::from_str(&length.to_string())
                     .map_err(|error| ApiError::internal(format!("failed to set content-length: {error}")))?,
             );
-            return Ok((StatusCode::PARTIAL_CONTENT, response_headers, Body::from(buffer)).into_response());
+            return Ok((
+                StatusCode::PARTIAL_CONTENT,
+                response_headers,
+                Body::from_stream(stream),
+            )
+                .into_response());
         }
     }
 
-    let mut buffer = Vec::with_capacity(file_len as usize);
-    file.read_to_end(&mut buffer)
-        .map_err(|error| ApiError::internal(format!("failed to read media file: {error}")))?;
+    let file = tokio::fs::File::open(&media_path)
+        .await
+        .map_err(|error| ApiError::internal(format!("failed to open media file: {error}")))?;
+    let stream = ReaderStream::new(file);
     response_headers.insert(
         header::CONTENT_LENGTH,
         HeaderValue::from_str(&file_len.to_string())
             .map_err(|error| ApiError::internal(format!("failed to set content-length: {error}")))?,
     );
-    Ok((StatusCode::OK, response_headers, Body::from(buffer)).into_response())
+    Ok((StatusCode::OK, response_headers, Body::from_stream(stream)).into_response())
 }
 
 async fn asset_thumbnail(
@@ -1257,8 +1292,7 @@ fn map_inbox_asset(
         id: asset_id.clone(),
         title,
         path,
-        video_url: preferred_instance
-            .map(|_| format!("/api/v1/assets/{asset_id}/video")),
+        video_url: preferred_instance.map(|_| format!("/api/v1/assets/{asset_id}/video")),
         primary_thumbnail_url: asset
             .primary_thumbnail_id
             .as_ref()
@@ -1299,6 +1333,7 @@ fn content_type_for_path(path: &Path) -> &'static str {
         Some("mkv") => "video/x-matroska",
         Some("avi") => "video/x-msvideo",
         Some("wmv" | "asf") => "video/x-ms-wmv",
+        Some("flv") => "video/x-flv",
         Some("mpeg" | "mpg" | "mpe" | "m1v" | "m2v" | "mpv" | "mpv2" | "ts" | "mts" | "m2ts") => "video/mpeg",
         _ => "application/octet-stream",
     }
@@ -1307,8 +1342,8 @@ fn content_type_for_path(path: &Path) -> &'static str {
 fn choose_asset_media_path(instances: &[AssetInstance]) -> Option<PathBuf> {
     instances
         .iter()
-        .find(|instance| matches!(instance.status, AssetInstanceStatus::Present) && instance.path.exists())
-        .or_else(|| instances.iter().find(|instance| instance.path.exists()))
+        .find(|instance| matches!(instance.status, AssetInstanceStatus::Present))
+        .or_else(|| instances.first())
         .map(|instance| instance.path.clone())
 }
 

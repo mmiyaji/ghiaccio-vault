@@ -9,11 +9,9 @@
     "preview": "vite preview"
   },
   "dependencies": {
-    "@vidstack/react": "^0.6.15",
-    "maverick.js": "^0.37.0",
+    "flv.js": "^1.6.2",
     "react": "^19.2.4",
-    "react-dom": "^19.2.4",
-    "vidstack": "^0.6.15"
+    "react-dom": "^19.2.4"
   },
   "devDependencies": {
     "@types/node": "^24.12.2",
