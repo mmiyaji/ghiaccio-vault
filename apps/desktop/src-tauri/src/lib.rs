@@ -420,6 +420,12 @@ struct ScanFilterConfig {
     ignored_name_prefixes: String,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct RuntimeTuningConfig {
+    scan_concurrency: usize,
+    media_concurrency: usize,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SaveMediaToolsInput {
@@ -1332,6 +1338,32 @@ fn read_scan_filter_config(database: &SqliteDatabase) -> Result<ScanFilterConfig
         min_file_size_mb,
         ignored_name_prefixes,
     })
+}
+
+fn read_runtime_tuning_config(database: &SqliteDatabase) -> Result<RuntimeTuningConfig, String> {
+    let scan_concurrency = database
+        .get_setting("runtime.scan_concurrency")
+        .map_err(|error| format!("failed to load runtime.scan_concurrency: {error}"))?
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(1)
+        .clamp(1, 4);
+    let media_concurrency = database
+        .get_setting("runtime.media_concurrency")
+        .map_err(|error| format!("failed to load runtime.media_concurrency: {error}"))?
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(2)
+        .clamp(1, 4);
+
+    Ok(RuntimeTuningConfig {
+        scan_concurrency,
+        media_concurrency,
+    })
+}
+
+fn open_worker_database(app_data_dir: &Path) -> Result<SqliteDatabase, String> {
+    let database_path = app_data_dir.join("ghiaccio-vault.sqlite3");
+    SqliteDatabase::open(&DatabaseLocation::new(database_path))
+        .map_err(|error| format!("failed to open sqlite database: {error}"))
 }
 
 fn media_inspector_from_settings(database: &SqliteDatabase) -> Result<FfmpegInspector, String> {
@@ -2419,6 +2451,7 @@ fn process_media_enrichment_queue_internal(
     database: &SqliteDatabase,
     app_data_dir: &Path,
 ) -> Result<OperationResult, String> {
+    let runtime_tuning = read_runtime_tuning_config(database)?;
     let queued_jobs = database
         .list_pending_media_enrichment_jobs()
         .map_err(|error| format!("failed to load media enrichment queue: {error}"))?;
@@ -2432,37 +2465,93 @@ fn process_media_enrichment_queue_internal(
     let mut processed = 0usize;
     let mut failed = 0usize;
 
-    for mut job in queued_jobs {
+    let now = now_epoch_ms();
+    let mut jobs_by_worker = vec![Vec::new(); runtime_tuning.media_concurrency.min(queued_jobs.len()).max(1)];
+    let worker_count = jobs_by_worker.len();
+    for (index, mut job) in queued_jobs.into_iter().enumerate() {
         job.status = MediaEnrichmentJobStatus::Running;
-        job.started_at_epoch_ms = Some(now_epoch_ms());
+        job.started_at_epoch_ms = Some(now + index as u64);
         database
             .upsert_media_enrichment_job(&job)
             .map_err(|error| format!("failed to mark media job running: {error}"))?;
+        let worker_index = index % worker_count;
+        jobs_by_worker[worker_index].push(job);
+    }
 
-        match regenerate_asset_media_internal(database, app_data_dir, &job.asset_id.0) {
-            Ok(_) => {
-                job.status = MediaEnrichmentJobStatus::Succeeded;
-                job.completed_at_epoch_ms = Some(now_epoch_ms());
-                job.error_message = None;
-                database
-                    .upsert_media_enrichment_job(&job)
-                    .map_err(|error| format!("failed to mark media job succeeded: {error}"))?;
-                processed += 1;
+    if jobs_by_worker.len() == 1 {
+        for mut job in jobs_by_worker.into_iter().flatten() {
+            match regenerate_asset_media_internal(database, app_data_dir, &job.asset_id.0) {
+                Ok(_) => {
+                    job.status = MediaEnrichmentJobStatus::Succeeded;
+                    job.completed_at_epoch_ms = Some(now_epoch_ms());
+                    job.error_message = None;
+                    database
+                        .upsert_media_enrichment_job(&job)
+                        .map_err(|error| format!("failed to mark media job succeeded: {error}"))?;
+                    processed += 1;
+                }
+                Err(error_message) => {
+                    job.status = MediaEnrichmentJobStatus::Failed;
+                    job.completed_at_epoch_ms = Some(now_epoch_ms());
+                    job.error_message = Some(error_message);
+                    database
+                        .upsert_media_enrichment_job(&job)
+                        .map_err(|error| format!("failed to mark media job failed: {error}"))?;
+                    failed += 1;
+                }
             }
-            Err(error_message) => {
-                job.status = MediaEnrichmentJobStatus::Failed;
-                job.completed_at_epoch_ms = Some(now_epoch_ms());
-                job.error_message = Some(error_message);
-                database
-                    .upsert_media_enrichment_job(&job)
-                    .map_err(|error| format!("failed to mark media job failed: {error}"))?;
-                failed += 1;
-            }
+        }
+    } else {
+        let app_data_dir = app_data_dir.to_path_buf();
+        let handles = jobs_by_worker
+            .into_iter()
+            .map(|jobs| {
+                let app_data_dir = app_data_dir.clone();
+                std::thread::spawn(move || -> Result<(usize, usize), String> {
+                    let database = open_worker_database(&app_data_dir)?;
+                    let mut processed = 0usize;
+                    let mut failed = 0usize;
+                    for mut job in jobs {
+                        match regenerate_asset_media_internal(&database, &app_data_dir, &job.asset_id.0) {
+                            Ok(_) => {
+                                job.status = MediaEnrichmentJobStatus::Succeeded;
+                                job.completed_at_epoch_ms = Some(now_epoch_ms());
+                                job.error_message = None;
+                                database
+                                    .upsert_media_enrichment_job(&job)
+                                    .map_err(|error| format!("failed to mark media job succeeded: {error}"))?;
+                                processed += 1;
+                            }
+                            Err(error_message) => {
+                                job.status = MediaEnrichmentJobStatus::Failed;
+                                job.completed_at_epoch_ms = Some(now_epoch_ms());
+                                job.error_message = Some(error_message);
+                                database
+                                    .upsert_media_enrichment_job(&job)
+                                    .map_err(|error| format!("failed to mark media job failed: {error}"))?;
+                                failed += 1;
+                            }
+                        }
+                    }
+                    Ok((processed, failed))
+                })
+            })
+            .collect::<Vec<_>>();
+
+        for handle in handles {
+            let (worker_processed, worker_failed) = handle
+                .join()
+                .map_err(|_| "media worker thread panicked".to_string())??;
+            processed += worker_processed;
+            failed += worker_failed;
         }
     }
 
     Ok(OperationResult {
-        message: format!("Processed {processed} media job(s), failed {failed}"),
+        message: format!(
+            "Processed {processed} media job(s), failed {failed} (media concurrency {})",
+            runtime_tuning.media_concurrency
+        ),
     })
 }
 

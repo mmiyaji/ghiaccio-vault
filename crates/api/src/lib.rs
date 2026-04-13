@@ -25,8 +25,8 @@ use ghiaccio_core::domain::{
 };
 use ghiaccio_db::{
     AssetInstanceRepository, AssetRepository, DatabaseLocation, JobRepository,
-    MediaEnrichmentRepository, PresetRepository, ScanSessionRepository, SqliteDatabase,
-    StorageRepository, ThumbnailRepository,
+    MediaEnrichmentRepository, PresetRepository, ScanSessionRepository, SettingsRepository,
+    SqliteDatabase, StorageRepository, ThumbnailRepository,
 };
 use ghiaccio_organizer::{plan_destination_relative_path, plan_organization};
 use rusqlite::params_from_iter;
@@ -143,6 +143,7 @@ pub struct StorageConfigurationResponse {
     storage_roots: Vec<StorageRootResponse>,
     watch_folders: Vec<WatchFolderResponse>,
     presets: Vec<PresetResponse>,
+    runtime_settings: RuntimeSettingsResponse,
 }
 
 #[derive(Debug, Serialize)]
@@ -155,6 +156,9 @@ pub struct StorageRootResponse {
     availability: String,
     writable: bool,
     path: String,
+    dependent_watch_folder_count: usize,
+    dependent_preset_count: usize,
+    dependent_asset_instance_count: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -192,6 +196,13 @@ pub struct PresetResponse {
     path_template: String,
     tags: Vec<String>,
     favorite_copy_enabled: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeSettingsResponse {
+    scan_concurrency: usize,
+    media_concurrency: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -317,6 +328,13 @@ struct SavePresetRequest {
     tags: Vec<String>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveRuntimeSettingsRequest {
+    scan_concurrency: usize,
+    media_concurrency: usize,
+}
+
 #[derive(Debug)]
 struct ApiError {
     status: StatusCode,
@@ -368,6 +386,7 @@ pub async fn run_server(config: ApiServerConfig) -> anyhow::Result<()> {
         .route("/api/v1/inbox", get(inbox))
         .route("/api/v1/jobs", get(jobs))
         .route("/api/v1/storage", get(storage_configuration))
+        .route("/api/v1/runtime-settings", post(save_runtime_settings))
         .route("/api/v1/storage-roots", post(save_storage_root))
         .route("/api/v1/storage-roots/{storage_root_id}", delete(delete_storage_root))
         .route("/api/v1/storage-roots/{storage_root_id}/folder-tree", get(storage_root_folder_tree))
@@ -682,9 +701,26 @@ async fn storage_configuration(
     let watch_folders = database
         .list_watch_folders()
         .map_err(|error| ApiError::internal(format!("failed to load watch folders: {error}")))?;
+    let asset_instances = database
+        .list_all_instances()
+        .map_err(|error| ApiError::internal(format!("failed to load asset instances: {error}")))?;
     let presets = database
         .list_presets()
         .map_err(|error| ApiError::internal(format!("failed to load presets: {error}")))?;
+    let runtime_settings = RuntimeSettingsResponse {
+        scan_concurrency: database
+            .get_setting("runtime.scan_concurrency")
+            .map_err(|error| ApiError::internal(format!("failed to load runtime scan concurrency: {error}")))?
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(1)
+            .clamp(1, 4),
+        media_concurrency: database
+            .get_setting("runtime.media_concurrency")
+            .map_err(|error| ApiError::internal(format!("failed to load runtime media concurrency: {error}")))?
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(2)
+            .clamp(1, 4),
+    };
 
     Ok(Json(StorageConfigurationResponse {
         storage_roots: storage_roots
@@ -697,6 +733,21 @@ async fn storage_configuration(
                 availability: format!("{:?}", root.availability),
                 writable: root.writable,
                 path: root.root_path.to_string_lossy().to_string(),
+                dependent_watch_folder_count: watch_folders
+                    .iter()
+                    .filter(|folder| folder.storage_root_id == root.id)
+                    .count(),
+                dependent_preset_count: presets
+                    .iter()
+                    .filter(|preset| {
+                        preset.target_storage_root_id == root.id
+                            || preset.favorite_target_storage_root_id.as_ref() == Some(&root.id)
+                    })
+                    .count(),
+                dependent_asset_instance_count: asset_instances
+                    .iter()
+                    .filter(|instance| instance.storage_root_id == root.id)
+                    .count(),
             })
             .collect(),
         watch_folders: watch_folders
@@ -742,7 +793,37 @@ async fn storage_configuration(
                 favorite_copy_enabled: preset.favorite_copy_enabled,
             })
             .collect(),
+        runtime_settings,
     }))
+}
+
+async fn save_runtime_settings(
+    State(state): State<ApiState>,
+    Json(input): Json<SaveRuntimeSettingsRequest>,
+) -> Result<(StatusCode, Json<OperationResponse>), ApiError> {
+    let database = open_database(&state.app_data_dir)?;
+    let scan_concurrency = input.scan_concurrency.clamp(1, 4).to_string();
+    let media_concurrency = input.media_concurrency.clamp(1, 4).to_string();
+    database
+        .upsert_setting(
+            "runtime.scan_concurrency",
+            Some(scan_concurrency.as_str()),
+        )
+        .map_err(|error| ApiError::internal(format!("failed to save runtime.scan_concurrency: {error}")))?;
+    database
+        .upsert_setting(
+            "runtime.media_concurrency",
+            Some(media_concurrency.as_str()),
+        )
+        .map_err(|error| ApiError::internal(format!("failed to save runtime.media_concurrency: {error}")))?;
+
+    Ok((
+        StatusCode::OK,
+        Json(OperationResponse {
+            accepted: true,
+            message: "Saved runtime tuning".into(),
+        }),
+    ))
 }
 
 async fn save_storage_root(

@@ -521,6 +521,14 @@ code {
   box-shadow: var(--shadow);
 }
 
+.active-chip-row {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+  margin-bottom: 14px;
+}
+
 .form-grid--compact {
   margin-bottom: 0;
 }
@@ -1216,6 +1224,12 @@ thead th {
   display: grid;
   gap: 12px;
   padding-top: 4px;
+}
+
+.storage-root-card__summary {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 .advanced-panel {

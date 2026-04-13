@@ -101,6 +101,9 @@ export type StorageRoot = {
   availability: string
   writable: boolean
   path: string
+  dependentWatchFolderCount: number
+  dependentPresetCount: number
+  dependentAssetInstanceCount: number
 }
 
 export type WatchFolder = {
@@ -138,6 +141,10 @@ export type StorageConfigurationResponse = {
   storageRoots: StorageRoot[]
   watchFolders: WatchFolder[]
   presets: Preset[]
+  runtimeSettings: {
+    scanConcurrency: number
+    mediaConcurrency: number
+  }
 }
 
 export type SceneThumbnail = {
@@ -331,6 +338,11 @@ export const api = {
   }) =>
     request<OperationResponse>(`/api/v1/${input.id ? `presets/${input.id}` : 'presets'}`, {
       method: input.id ? 'PUT' : 'POST',
+      body: JSON.stringify(input),
+    }),
+  saveRuntimeSettings: (input: { scanConcurrency: number; mediaConcurrency: number }) =>
+    request<OperationResponse>('/api/v1/runtime-settings', {
+      method: 'POST',
       body: JSON.stringify(input),
     }),
   deletePreset: (presetId: string) =>

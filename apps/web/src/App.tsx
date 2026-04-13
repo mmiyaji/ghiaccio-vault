@@ -708,6 +708,10 @@ export function App() {
   const [loadingFolderNodes, setLoadingFolderNodes] = useState<Set<string>>(new Set())
   const [includeRootSelection, setIncludeRootSelection] = useState(false)
   const [isSavingStorage, setIsSavingStorage] = useState(false)
+  const [runtimeSettingsForm, setRuntimeSettingsForm] = useState({
+    scanConcurrency: 1,
+    mediaConcurrency: 2,
+  })
   const refreshInFlightRef = useRef(false)
   const inboxAbortControllerRef = useRef<AbortController | null>(null)
   const inboxRequestIdRef = useRef(0)
@@ -1161,6 +1165,16 @@ export function App() {
     }
   }, [editingPresetId, presetForm.targetStorageRootId, state.storage?.storageRoots])
 
+  useEffect(() => {
+    if (!state.storage?.runtimeSettings) {
+      return
+    }
+    setRuntimeSettingsForm({
+      scanConcurrency: state.storage.runtimeSettings.scanConcurrency,
+      mediaConcurrency: state.storage.runtimeSettings.mediaConcurrency,
+    })
+  }, [state.storage?.runtimeSettings])
+
   async function reloadReviewSelection(assetId: string | null) {
     if (!assetId) {
       setSelectedReviewAssetDetail(null)
@@ -1564,6 +1578,68 @@ export function App() {
     }
   }
 
+  async function saveRuntimeSettings() {
+    setIsSavingStorage(true)
+    setError(null)
+    try {
+      const result = await api.saveRuntimeSettings(runtimeSettingsForm)
+      setMessage(result.message)
+      await loadStorage()
+    } catch (nextError) {
+      setError(nextError instanceof Error ? nextError.message : String(nextError))
+    } finally {
+      setIsSavingStorage(false)
+    }
+  }
+
+  function activeViewChips(value: AssetListViewOptions) {
+    return [
+      value.search ? `Search: ${value.search}` : null,
+      value.sort !== 'importedAtDesc' ? `Sort: ${value.sort}` : null,
+      value.reviewStatus ? `Review: ${value.reviewStatus}` : null,
+      value.metadataStatus ? `Metadata: ${value.metadataStatus}` : null,
+      value.thumbnailStatus ? `Thumbnails: ${value.thumbnailStatus}` : null,
+      value.mediaHealthStatus ? `Health: ${value.mediaHealthStatus}` : null,
+    ].filter((chip): chip is string => chip != null)
+  }
+
+  function resetInboxViewOptions() {
+    setInboxViewOptions({
+      search: '',
+      sort: 'importedAtDesc',
+      reviewStatus: '',
+      metadataStatus: '',
+      thumbnailStatus: '',
+      mediaHealthStatus: '',
+    })
+  }
+
+  function resetReviewViewOptions() {
+    setReviewViewOptions({
+      search: '',
+      sort: 'importedAtDesc',
+      reviewStatus: '',
+      metadataStatus: '',
+      thumbnailStatus: '',
+      mediaHealthStatus: '',
+    })
+  }
+
+  function openAssetFromJobs(queue: 'Organization' | 'Media', assetId: string | null) {
+    if (!assetId) {
+      return
+    }
+    const targetSection = queue === 'Media' ? 'inbox' : 'review'
+    setSection(targetSection)
+    if (targetSection === 'inbox') {
+      setInboxViewOptions((current) => ({ ...current, search: assetId }))
+      setIsInboxViewOptionsOpen(true)
+    } else {
+      setReviewViewOptions((current) => ({ ...current, search: assetId }))
+      setIsReviewViewOptionsOpen(true)
+    }
+  }
+
   return (
     <main className={`web-shell ${isSidebarCollapsed ? 'web-shell--sidebar-collapsed' : ''}`}>
       <aside className={`sidebar ${isSidebarCollapsed ? 'sidebar--collapsed' : ''}`}>
@@ -1949,6 +2025,18 @@ export function App() {
                   />
                 </div>
               </div>
+              {activeViewChips(inboxViewOptions).length ? (
+                <div className="active-chip-row">
+                  {activeViewChips(inboxViewOptions).map((chip) => (
+                    <span key={chip} className="pill">
+                      {chip}
+                    </span>
+                  ))}
+                  <button type="button" className="secondary-button" onClick={resetInboxViewOptions}>
+                    Reset
+                  </button>
+                </div>
+              ) : null}
               {sectionLoading.inbox ? <p className="section-loading">Loading inbox assets...</p> : null}
               <div
                 ref={inboxSplitViewRef}
@@ -2126,7 +2214,7 @@ export function App() {
 
         {section === 'review' ? (
           <section className="panel">
-              <div className="panel-heading">
+            <div className="panel-heading">
                 <div>
                   <span className="panel-kicker">REVIEW</span>
                   <h3>Healthy new assets</h3>
@@ -2162,6 +2250,18 @@ export function App() {
                 />
               </div>
             </div>
+            {activeViewChips(reviewViewOptions).length ? (
+              <div className="active-chip-row">
+                {activeViewChips(reviewViewOptions).map((chip) => (
+                  <span key={chip} className="pill">
+                    {chip}
+                  </span>
+                ))}
+                <button type="button" className="secondary-button" onClick={resetReviewViewOptions}>
+                  Reset
+                </button>
+              </div>
+            ) : null}
             {sectionLoading.review ? <p className="section-loading">Loading review queue...</p> : null}
             <div
               ref={reviewSplitViewRef}
@@ -2397,6 +2497,16 @@ export function App() {
                   const rootWatchFolders = (state.storage?.watchFolders ?? []).filter((folder) => folder.storageRootId === root.id)
                   const isRootOpen = folderSelectionRootId === root.id
                   const useEntireRoot = rootWatchFolders.some((folder) => normalizePath(folder.path) === normalizePath(root.path))
+                  const selectedFolderPreview = rootWatchFolders
+                    .map((folder) => relativePathFromRoot(root.path, folder.path))
+                    .filter((value): value is string => value != null && value.length > 0)
+                    .slice(0, 3)
+                  const deleteBlockedReasons = [
+                    root.dependentWatchFolderCount > 0 ? `${root.dependentWatchFolderCount} watch folder` : null,
+                    root.dependentPresetCount > 0 ? `${root.dependentPresetCount} preset` : null,
+                    root.dependentAssetInstanceCount > 0 ? `${root.dependentAssetInstanceCount} asset instance` : null,
+                  ].filter((value): value is string => value != null)
+                  const canDeleteRoot = deleteBlockedReasons.length === 0
                   return (
                     <article key={root.id} className={`storage-root-card ${isRootOpen ? 'storage-root-card--active' : ''}`}>
                       <div className="storage-root-card__header">
@@ -2417,6 +2527,18 @@ export function App() {
                             ? `${rootWatchFolders.length} specific folders selected.`
                             : 'No watch folders selected yet.'}
                       </p>
+                      {selectedFolderPreview.length ? (
+                        <div className="storage-root-card__summary">
+                          {selectedFolderPreview.map((relativePath) => (
+                            <span key={relativePath} className="pill">
+                              {relativePath}
+                            </span>
+                          ))}
+                          {rootWatchFolders.length > selectedFolderPreview.length ? (
+                            <span className="pill">+{rootWatchFolders.length - selectedFolderPreview.length} more</span>
+                          ) : null}
+                        </div>
+                      ) : null}
                       <div className="review-command-group">
                         <button
                           type="button"
@@ -2475,7 +2597,15 @@ export function App() {
                           <dl className="stat-list">
                             <div><dt>Role</dt><dd>{root.role}</dd></div>
                             <div><dt>Writable</dt><dd>{root.writable ? 'Yes' : 'No'}</dd></div>
+                            <div><dt>Watch folders</dt><dd>{formatCount(root.dependentWatchFolderCount)}</dd></div>
+                            <div><dt>Presets</dt><dd>{formatCount(root.dependentPresetCount)}</dd></div>
+                            <div><dt>Asset instances</dt><dd>{formatCount(root.dependentAssetInstanceCount)}</dd></div>
                           </dl>
+                          {!canDeleteRoot ? (
+                            <p className="muted section-note">
+                              Delete is blocked while this root is used by {deleteBlockedReasons.join(', ')}.
+                            </p>
+                          ) : null}
                           <div className="table-actions">
                             <button type="button" className="secondary-button" onClick={() => beginEditStorageRoot(root.id)}>
                               Edit root
@@ -2484,7 +2614,7 @@ export function App() {
                               type="button"
                               className="secondary-button"
                               onClick={() => void removeStorageRoot(root.id)}
-                              disabled={isSavingStorage}
+                              disabled={isSavingStorage || !canDeleteRoot}
                             >
                               Delete root
                             </button>
@@ -2778,6 +2908,58 @@ export function App() {
                     </table>
                   </div>
                 </section>
+                <section className="panel">
+                  <div className="panel-heading">
+                    <div>
+                      <span className="panel-kicker">RUNTIME TUNING</span>
+                      <h3>Safe concurrency limits</h3>
+                    </div>
+                  </div>
+                  <p className="muted section-note">
+                    Lower values keep the PC more responsive. Media concurrency is active now. Scan concurrency is stored here so the next parallel scan step can use it without another UI change.
+                  </p>
+                  <div className="form-grid">
+                    <label>
+                      <span className="summary-label">Scan concurrency</span>
+                      <select
+                        value={runtimeSettingsForm.scanConcurrency}
+                        onChange={(event) =>
+                          setRuntimeSettingsForm((current) => ({
+                            ...current,
+                            scanConcurrency: Number(event.target.value),
+                          }))
+                        }
+                      >
+                        <option value={1}>1</option>
+                        <option value={2}>2</option>
+                        <option value={3}>3</option>
+                        <option value={4}>4</option>
+                      </select>
+                    </label>
+                    <label>
+                      <span className="summary-label">Media concurrency</span>
+                      <select
+                        value={runtimeSettingsForm.mediaConcurrency}
+                        onChange={(event) =>
+                          setRuntimeSettingsForm((current) => ({
+                            ...current,
+                            mediaConcurrency: Number(event.target.value),
+                          }))
+                        }
+                      >
+                        <option value={1}>1</option>
+                        <option value={2}>2</option>
+                        <option value={3}>3</option>
+                        <option value={4}>4</option>
+                      </select>
+                    </label>
+                  </div>
+                  <div className="review-command-group">
+                    <button type="button" onClick={() => void saveRuntimeSettings()} disabled={isSavingStorage}>
+                      Save runtime tuning
+                    </button>
+                  </div>
+                </section>
                 </section>
               </div>
             </details>
@@ -2853,6 +3035,16 @@ export function App() {
                         </div>
                         <strong>{job.assetId ?? job.id}</strong>
                         <p className="muted">{job.errorMessage}</p>
+                        <div className="table-actions">
+                          <button
+                            type="button"
+                            className="secondary-button"
+                            onClick={() => openAssetFromJobs(job.queue as 'Organization' | 'Media', job.assetId ?? null)}
+                            disabled={!job.assetId}
+                          >
+                            Open asset
+                          </button>
+                        </div>
                         <span className="summary-label">
                           {formatEpochMs(job.completedAtEpochMs ?? job.requestedAtEpochMs)}
                         </span>
