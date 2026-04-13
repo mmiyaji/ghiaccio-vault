@@ -6,6 +6,8 @@
     "api:dev": "cargo run -p ghiaccio-api --",
     "desktop:dev": "pnpm --dir apps/desktop tauri dev",
     "desktop:build": "pnpm --dir apps/desktop tauri build",
-    "desktop:web": "pnpm --dir apps/desktop dev"
+    "desktop:web": "pnpm --dir apps/desktop dev",
+    "web:dev": "pnpm --dir apps/web dev",
+    "web:build": "pnpm --dir apps/web build"
   }
 }

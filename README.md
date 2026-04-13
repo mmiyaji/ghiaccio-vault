@@ -50,6 +50,12 @@ To run the new local API server during architecture migration:
 pnpm.cmd api:dev
 ```
 
+To run the new browser client against the local API server:
+
+```powershell
+pnpm.cmd web:dev
+```
+
 If an older `cargo` is present earlier on `PATH`, the desktop app scripts force `C:\Users\mail\.cargo\bin` to the front so Tauri uses the `rustup`-managed toolchain.
 
 ## Current layout

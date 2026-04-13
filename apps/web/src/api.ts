@@ -1,0 +1,125 @@
+export type HealthResponse = {
+  status: string
+  apiVersion: string
+  appDataDir: string
+  desktopWorkerExecutable: string
+  desktopWorkerAvailable: boolean
+}
+
+export type VersionResponse = {
+  apiVersion: string
+  appVersion: string
+  dbSchemaVersion: string | null
+  buildCommit: string | null
+}
+
+export type ScanSummary = {
+  status: string
+  filesScanned: number
+  discoveredAssets: number
+  changedAssets: number
+  unchangedAssets: number
+  missingAssets: number
+  enqueuedMediaJobs: number
+  startedAt: string | null
+  completedAt: string | null
+}
+
+export type MediaSummary = {
+  queued: number
+  running: number
+  failed: number
+  succeeded: number
+}
+
+export type DashboardResponse = {
+  storageRootCount: number
+  watchFolderCount: number
+  inboxAssetCount: number
+  reviewAssetCount: number
+  scanSummary: ScanSummary
+  mediaSummary: MediaSummary
+}
+
+export type InboxAsset = {
+  id: string
+  title: string
+  path: string
+  sourceName: string | null
+  fileSizeBytes: number | null
+  importedAt: string
+  duration: string
+  resolution: string
+  reviewStatus: string
+  metadataStatus: string
+  thumbnailStatus: string
+  mediaHealthStatus: string
+}
+
+export type InboxResponse = {
+  total: number
+  assets: InboxAsset[]
+}
+
+export type JobsResponse = {
+  organizationJobs: Array<{
+    id: string
+    assetId: string | null
+    status: string
+    requestedAtEpochMs: number
+    startedAtEpochMs: number | null
+    completedAtEpochMs: number | null
+    errorMessage: string | null
+  }>
+  mediaJobs: Array<{
+    id: string
+    assetId: string | null
+    status: string
+    requestedAtEpochMs: number
+    startedAtEpochMs: number | null
+    completedAtEpochMs: number | null
+    errorMessage: string | null
+  }>
+}
+
+export type OperationResponse = {
+  accepted: boolean
+  message: string
+}
+
+const apiBaseUrl = (import.meta.env.VITE_API_BASE_URL as string | undefined) ?? 'http://127.0.0.1:43121'
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(`${apiBaseUrl}${path}`, {
+    headers: {
+      'Content-Type': 'application/json',
+      ...(init?.headers ?? {}),
+    },
+    ...init,
+  })
+
+  if (!response.ok) {
+    let message = `${response.status} ${response.statusText}`
+    try {
+      const errorBody = (await response.json()) as { error?: string }
+      if (errorBody.error) message = errorBody.error
+    } catch {
+      // Ignore JSON parse errors for non-JSON failures.
+    }
+    throw new Error(message)
+  }
+
+  return (await response.json()) as T
+}
+
+export const api = {
+  baseUrl: apiBaseUrl,
+  health: () => request<HealthResponse>('/health'),
+  version: () => request<VersionResponse>('/version'),
+  dashboard: () => request<DashboardResponse>('/api/v1/dashboard'),
+  inbox: () => request<InboxResponse>('/api/v1/inbox'),
+  jobs: () => request<JobsResponse>('/api/v1/jobs'),
+  startScan: () => request<OperationResponse>('/api/v1/scan-jobs', { method: 'POST' }),
+  startMediaQueue: () =>
+    request<OperationResponse>('/api/v1/media-jobs/process-queue', { method: 'POST' }),
+}
