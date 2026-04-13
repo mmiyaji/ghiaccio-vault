@@ -45,21 +45,19 @@ export type InboxAsset = {
   id: string
   title: string
   path: string
-  videoUrl: string | null
   primaryThumbnailUrl: string | null
   sourceName: string | null
-  fileSizeBytes: number | null
   importedAt: string
-  duration: string
-  resolution: string
   reviewStatus: string
   metadataStatus: string
   thumbnailStatus: string
   mediaHealthStatus: string
 }
 
-export type InboxResponse = {
+export type PagedAssetResponse = {
   total: number
+  limit: number
+  offset: number
   assets: InboxAsset[]
 }
 
@@ -123,11 +121,6 @@ export type StorageConfigurationResponse = {
   presets: Preset[]
 }
 
-export type ReviewQueueResponse = {
-  total: number
-  assets: InboxAsset[]
-}
-
 export type SceneThumbnail = {
   id: string
   imageUrl: string
@@ -140,6 +133,21 @@ export type SceneThumbnail = {
 
 export type AssetDetailResponse = {
   assetId: string
+  title: string
+  path: string
+  videoUrl: string | null
+  primaryThumbnailUrl: string | null
+  sourceName: string | null
+  fileSizeBytes: number | null
+  importedAt: string
+  duration: string
+  resolution: string
+  reviewStatus: string
+  metadataStatus: string
+  thumbnailStatus: string
+  mediaHealthStatus: string
+  mediaAvailable: boolean
+  mediaError: string | null
   sceneThumbnails: SceneThumbnail[]
 }
 
@@ -173,15 +181,24 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return (await response.json()) as T
 }
 
+function withPaging(path: string, input?: { limit?: number; offset?: number }) {
+  const url = new URL(`${apiBaseUrl}${path}`)
+  if (input?.limit != null) url.searchParams.set('limit', String(input.limit))
+  if (input?.offset != null) url.searchParams.set('offset', String(input.offset))
+  return `${url.pathname}${url.search}`
+}
+
 export const api = {
   baseUrl: apiBaseUrl,
   health: () => request<HealthResponse>('/health'),
   version: () => request<VersionResponse>('/version'),
   dashboard: () => request<DashboardResponse>('/api/v1/dashboard'),
-  inbox: () => request<InboxResponse>('/api/v1/inbox'),
+  inbox: (input?: { limit?: number; offset?: number }) =>
+    request<PagedAssetResponse>(withPaging('/api/v1/inbox', input)),
   jobs: () => request<JobsResponse>('/api/v1/jobs'),
   storage: () => request<StorageConfigurationResponse>('/api/v1/storage'),
-  reviewQueue: () => request<ReviewQueueResponse>('/api/v1/review-queue'),
+  reviewQueue: (input?: { limit?: number; offset?: number }) =>
+    request<PagedAssetResponse>(withPaging('/api/v1/review-queue', input)),
   assetDetail: (assetId: string) => request<AssetDetailResponse>(`/api/v1/assets/${assetId}`),
   selectPrimaryThumbnail: (assetId: string, thumbnailId: string) =>
     request<OperationResponse>(`/api/v1/assets/${assetId}/thumbnails/${thumbnailId}/primary`, {

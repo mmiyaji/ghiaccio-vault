@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use axum::body::Body;
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -107,22 +107,20 @@ pub struct MediaSummaryResponse {
 #[serde(rename_all = "camelCase")]
 pub struct InboxResponse {
     total: usize,
-    assets: Vec<InboxAssetResponse>,
+    limit: usize,
+    offset: usize,
+    assets: Vec<AssetListItemResponse>,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct InboxAssetResponse {
+pub struct AssetListItemResponse {
     id: String,
     title: String,
     path: String,
-    video_url: Option<String>,
     primary_thumbnail_url: Option<String>,
     source_name: Option<String>,
-    file_size_bytes: Option<u64>,
     imported_at: String,
-    duration: String,
-    resolution: String,
     review_status: String,
     metadata_status: String,
     thumbnail_status: String,
@@ -187,13 +185,30 @@ pub struct PresetResponse {
 #[serde(rename_all = "camelCase")]
 pub struct ReviewQueueResponse {
     total: usize,
-    assets: Vec<InboxAssetResponse>,
+    limit: usize,
+    offset: usize,
+    assets: Vec<AssetListItemResponse>,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AssetDetailResponse {
     asset_id: String,
+    title: String,
+    path: String,
+    video_url: Option<String>,
+    primary_thumbnail_url: Option<String>,
+    source_name: Option<String>,
+    file_size_bytes: Option<u64>,
+    imported_at: String,
+    duration: String,
+    resolution: String,
+    review_status: String,
+    metadata_status: String,
+    thumbnail_status: String,
+    media_health_status: String,
+    media_available: bool,
+    media_error: Option<String>,
     scene_thumbnails: Vec<SceneThumbnailResponse>,
 }
 
@@ -235,6 +250,13 @@ struct ApplyReviewDecisionRequest {
     primary_thumbnail_id: Option<String>,
     #[serde(default)]
     tags: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ListQuery {
+    limit: Option<usize>,
+    offset: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -523,27 +545,39 @@ async fn dashboard(State(state): State<ApiState>) -> Result<Json<DashboardRespon
     }))
 }
 
-async fn inbox(State(state): State<ApiState>) -> Result<Json<InboxResponse>, ApiError> {
+async fn inbox(
+    State(state): State<ApiState>,
+    Query(query): Query<ListQuery>,
+) -> Result<Json<InboxResponse>, ApiError> {
     let database = open_database(&state.app_data_dir)?;
     let storage_roots = database
         .list_storage_roots()
         .map_err(|error| ApiError::internal(format!("failed to load storage roots: {error}")))?;
-    let assets = database
+    let mut assets = database
         .list_inbox_assets()
         .map_err(|error| ApiError::internal(format!("failed to load inbox assets: {error}")))?;
+    assets.sort_by(|left, right| right.imported_at_epoch_ms.cmp(&left.imported_at_epoch_ms));
+
+    let total = assets.len();
+    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let offset = query.offset.unwrap_or(0).min(total);
 
     let assets = assets
         .into_iter()
+        .skip(offset)
+        .take(limit)
         .map(|asset| {
             let instances = database
                 .list_instances_for_asset(&asset.id)
                 .map_err(|error| ApiError::internal(format!("failed to load instances: {error}")))?;
-            Ok(map_inbox_asset(asset, &instances, &storage_roots))
+            Ok(map_asset_list_item(asset, &instances, &storage_roots))
         })
         .collect::<Result<Vec<_>, ApiError>>()?;
 
     Ok(Json(InboxResponse {
-        total: assets.len(),
+        total,
+        limit,
+        offset,
         assets,
     }))
 }
@@ -658,7 +692,10 @@ async fn storage_configuration(
     }))
 }
 
-async fn review_queue(State(state): State<ApiState>) -> Result<Json<ReviewQueueResponse>, ApiError> {
+async fn review_queue(
+    State(state): State<ApiState>,
+    Query(query): Query<ListQuery>,
+) -> Result<Json<ReviewQueueResponse>, ApiError> {
     let database = open_database(&state.app_data_dir)?;
     let storage_roots = database
         .list_storage_roots()
@@ -677,12 +714,20 @@ async fn review_queue(State(state): State<ApiState>) -> Result<Json<ReviewQueueR
         let instances = database
             .list_instances_for_asset(&asset.id)
             .map_err(|error| ApiError::internal(format!("failed to load instances: {error}")))?;
-        let row = map_inbox_asset(asset, &instances, &storage_roots);
+        let row = map_asset_list_item(asset, &instances, &storage_roots);
         rows.push(row);
     }
     rows.sort_by(|left, right| right.imported_at.cmp(&left.imported_at));
     let total = rows.len();
-    Ok(Json(ReviewQueueResponse { total, assets: rows }))
+    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let offset = query.offset.unwrap_or(0).min(total);
+    let assets = rows.into_iter().skip(offset).take(limit).collect();
+    Ok(Json(ReviewQueueResponse {
+        total,
+        limit,
+        offset,
+        assets,
+    }))
 }
 
 async fn asset_detail(
@@ -691,19 +736,41 @@ async fn asset_detail(
 ) -> Result<Json<AssetDetailResponse>, ApiError> {
     let database = open_database(&state.app_data_dir)?;
     let asset_key = ghiaccio_core::domain::VideoAssetId(asset_id.clone());
-    database
+    let asset = database
         .get_asset(&asset_key)
         .map_err(|error| ApiError::internal(format!("failed to load asset: {error}")))?
         .ok_or_else(|| ApiError {
             status: StatusCode::NOT_FOUND,
             message: format!("asset was not found: {asset_id}"),
         })?;
+    let storage_roots = database
+        .list_storage_roots()
+        .map_err(|error| ApiError::internal(format!("failed to load storage roots: {error}")))?;
+    let instances = database
+        .list_instances_for_asset(&asset_key)
+        .map_err(|error| ApiError::internal(format!("failed to load instances: {error}")))?;
+    let detail = build_asset_detail(&asset, &instances, &storage_roots);
 
     let thumbnails = database
         .list_thumbnails_for_asset(&asset_key)
         .map_err(|error| ApiError::internal(format!("failed to load thumbnails: {error}")))?;
     Ok(Json(AssetDetailResponse {
         asset_id: asset_id.clone(),
+        title: detail.title,
+        path: detail.path,
+        video_url: detail.video_url,
+        primary_thumbnail_url: detail.primary_thumbnail_url,
+        source_name: detail.source_name,
+        file_size_bytes: detail.file_size_bytes,
+        imported_at: detail.imported_at,
+        duration: detail.duration,
+        resolution: detail.resolution,
+        review_status: detail.review_status,
+        metadata_status: detail.metadata_status,
+        thumbnail_status: detail.thumbnail_status,
+        media_health_status: detail.media_health_status,
+        media_available: detail.media_available,
+        media_error: detail.media_error,
         scene_thumbnails: thumbnails
             .into_iter()
             .map(|thumbnail| SceneThumbnailResponse {
@@ -790,7 +857,7 @@ async fn asset_video(
 
     let metadata = tokio::fs::metadata(&media_path)
         .await
-        .map_err(|error| ApiError::internal(format!("failed to read media metadata: {error}")))?;
+        .map_err(|error| api_error_for_media_access("read media metadata", &error))?;
     let file_len = metadata.len();
 
     let mut response_headers = HeaderMap::new();
@@ -806,7 +873,7 @@ async fn asset_video(
             let length = end.saturating_sub(start).saturating_add(1);
             let mut file = tokio::fs::File::open(&media_path)
                 .await
-                .map_err(|error| ApiError::internal(format!("failed to open media file: {error}")))?;
+                .map_err(|error| api_error_for_media_access("open media file", &error))?;
             file.seek(SeekFrom::Start(start))
                 .await
                 .map_err(|error| ApiError::internal(format!("failed to seek media file: {error}")))?;
@@ -834,7 +901,7 @@ async fn asset_video(
 
     let file = tokio::fs::File::open(&media_path)
         .await
-        .map_err(|error| ApiError::internal(format!("failed to open media file: {error}")))?;
+        .map_err(|error| api_error_for_media_access("open media file", &error))?;
     let stream = ReaderStream::new(file);
     response_headers.insert(
         header::CONTENT_LENGTH,
@@ -1259,16 +1326,31 @@ fn defer_review_asset_internal(
     })
 }
 
-fn map_inbox_asset(
-    asset: VideoAsset,
+struct AssetSummaryView {
+    title: String,
+    path: String,
+    video_url: Option<String>,
+    primary_thumbnail_url: Option<String>,
+    source_name: Option<String>,
+    file_size_bytes: Option<u64>,
+    imported_at: String,
+    duration: String,
+    resolution: String,
+    review_status: String,
+    metadata_status: String,
+    thumbnail_status: String,
+    media_health_status: String,
+    media_available: bool,
+    media_error: Option<String>,
+}
+
+fn build_asset_detail(
+    asset: &VideoAsset,
     instances: &[AssetInstance],
     storage_roots: &[ghiaccio_core::domain::StorageRoot],
-) -> InboxAssetResponse {
+) -> AssetSummaryView {
     let asset_id = asset.id.0.clone();
-    let preferred_instance = instances
-        .iter()
-        .find(|instance| matches!(instance.status, AssetInstanceStatus::Present))
-        .or_else(|| instances.first());
+    let preferred_instance = preferred_instance(instances);
     let title = preferred_instance
         .and_then(|instance| {
             instance
@@ -1287,9 +1369,14 @@ fn map_inbox_asset(
             .find(|root| root.id == instance.storage_root_id)
             .map(|root| root.name.clone())
     });
+    let media_path = choose_asset_media_path(instances);
+    let media_error = media_path
+        .as_ref()
+        .and_then(|path| std::fs::metadata(path).err())
+        .map(|error| describe_media_access_error(&error));
+    let media_available = media_error.is_none() && media_path.is_some();
 
-    InboxAssetResponse {
-        id: asset_id.clone(),
+    AssetSummaryView {
         title,
         path,
         video_url: preferred_instance.map(|_| format!("/api/v1/assets/{asset_id}/video")),
@@ -1306,7 +1393,36 @@ fn map_inbox_asset(
         metadata_status: format!("{:?}", asset.metadata_status),
         thumbnail_status: format!("{:?}", asset.thumbnail_status),
         media_health_status: format!("{:?}", asset.media_health_status),
+        media_available,
+        media_error,
     }
+}
+
+fn map_asset_list_item(
+    asset: VideoAsset,
+    instances: &[AssetInstance],
+    storage_roots: &[ghiaccio_core::domain::StorageRoot],
+) -> AssetListItemResponse {
+    let detail = build_asset_detail(&asset, instances, storage_roots);
+    AssetListItemResponse {
+        id: asset.id.0,
+        title: detail.title,
+        path: detail.path,
+        primary_thumbnail_url: detail.primary_thumbnail_url,
+        source_name: detail.source_name,
+        imported_at: detail.imported_at,
+        review_status: detail.review_status,
+        metadata_status: detail.metadata_status,
+        thumbnail_status: detail.thumbnail_status,
+        media_health_status: detail.media_health_status,
+    }
+}
+
+fn preferred_instance(instances: &[AssetInstance]) -> Option<&AssetInstance> {
+    instances
+        .iter()
+        .find(|instance| matches!(instance.status, AssetInstanceStatus::Present))
+        .or_else(|| instances.first())
 }
 
 fn thumbnail_source_label(source: ThumbnailSource) -> &'static str {
@@ -1345,6 +1461,26 @@ fn choose_asset_media_path(instances: &[AssetInstance]) -> Option<PathBuf> {
         .find(|instance| matches!(instance.status, AssetInstanceStatus::Present))
         .or_else(|| instances.first())
         .map(|instance| instance.path.clone())
+}
+
+fn describe_media_access_error(error: &std::io::Error) -> String {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => "File unavailable".into(),
+        std::io::ErrorKind::PermissionDenied => "Access denied while reading media file".into(),
+        _ => format!("Media file is unavailable: {error}"),
+    }
+}
+
+fn api_error_for_media_access(action: &str, error: &std::io::Error) -> ApiError {
+    let status = match error.kind() {
+        std::io::ErrorKind::NotFound => StatusCode::NOT_FOUND,
+        std::io::ErrorKind::PermissionDenied => StatusCode::FORBIDDEN,
+        _ => StatusCode::SERVICE_UNAVAILABLE,
+    };
+    ApiError {
+        status,
+        message: format!("failed to {action}: {}", describe_media_access_error(error)),
+    }
 }
 
 fn parse_byte_range(value: &str, file_len: u64) -> Option<(u64, u64)> {

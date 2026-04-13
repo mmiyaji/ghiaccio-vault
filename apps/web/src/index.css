@@ -328,6 +328,14 @@ code {
   margin-bottom: 16px;
 }
 
+.panel-heading-actions {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: end;
+}
+
 .search {
   min-width: 280px;
   border: 1px solid var(--border-strong);
@@ -729,6 +737,18 @@ thead th {
 .table-note {
   margin-top: 10px;
   color: var(--muted);
+}
+
+.pagination-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.pagination-actions {
+  display: flex;
+  gap: 8px;
 }
 
 .section-loading {

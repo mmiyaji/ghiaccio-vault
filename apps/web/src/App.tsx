@@ -9,6 +9,7 @@ import {
   type HealthResponse,
   type InboxAsset,
   type JobsResponse,
+  type PagedAssetResponse,
   type StorageConfigurationResponse,
   type VersionResponse,
 } from './api'
@@ -20,8 +21,8 @@ type LoadState = {
   version: VersionResponse | null
   dashboard: DashboardResponse | null
   storage: StorageConfigurationResponse | null
-  inbox: InboxAsset[]
-  review: InboxAsset[]
+  inbox: PagedAssetResponse
+  review: PagedAssetResponse
   jobs: JobsResponse | null
 }
 
@@ -44,8 +45,8 @@ const initialState: LoadState = {
   version: null,
   dashboard: null,
   storage: null,
-  inbox: [],
-  review: [],
+  inbox: { total: 0, limit: 50, offset: 0, assets: [] },
+  review: { total: 0, limit: 50, offset: 0, assets: [] },
   jobs: null,
 }
 
@@ -144,7 +145,11 @@ function AssetThumbnail({ asset, compact = false }: { asset: InboxAsset; compact
   )
 }
 
-function AssetVideoPreview({ asset }: { asset: InboxAsset }) {
+function AssetVideoPreview({
+  asset,
+}: {
+  asset: { title: string; path: string; videoUrl: string | null; primaryThumbnailUrl: string | null }
+}) {
   const src = resolveApiUrl(asset.videoUrl)
   const poster = resolveApiUrl(asset.primaryThumbnailUrl)
   const [isActivated, setIsActivated] = useState(false)
@@ -154,7 +159,7 @@ function AssetVideoPreview({ asset }: { asset: InboxAsset }) {
 
   useEffect(() => {
     setIsActivated(false)
-  }, [asset.id])
+  }, [asset.path, asset.videoUrl])
 
   useEffect(() => {
     if (!isActivated || !isFlv || !source || !videoRef.current) {
@@ -195,7 +200,11 @@ function AssetVideoPreview({ asset }: { asset: InboxAsset }) {
   if (!source) {
     return (
       <div className="video-fallback">
-        <AssetThumbnail asset={asset} />
+        {poster ? (
+          <img className="video-launcher__poster" src={poster} alt={asset.title} loading="lazy" />
+        ) : (
+          <div className="video-launcher__poster video-launcher__poster--empty">No preview image</div>
+        )}
         <p className="muted">Video stream is not available for this asset.</p>
       </div>
     )
@@ -249,6 +258,43 @@ function AssetVideoPreview({ asset }: { asset: InboxAsset }) {
       poster={poster ?? undefined}
       src={isFlv ? undefined : source.src}
     />
+  )
+}
+
+function PaginationControls({
+  total,
+  limit,
+  offset,
+  loading,
+  onPrevious,
+  onNext,
+}: {
+  total: number
+  limit: number
+  offset: number
+  loading: boolean
+  onPrevious: () => void
+  onNext: () => void
+}) {
+  const start = total === 0 ? 0 : offset + 1
+  const end = Math.min(offset + limit, total)
+  const canPrevious = offset > 0
+  const canNext = offset + limit < total
+
+  return (
+    <div className="pagination-bar">
+      <span className="muted">
+        {formatCount(start)}-{formatCount(end)} / {formatCount(total)}
+      </span>
+      <div className="pagination-actions">
+        <button type="button" className="secondary-button" onClick={onPrevious} disabled={loading || !canPrevious}>
+          Previous
+        </button>
+        <button type="button" className="secondary-button" onClick={onNext} disabled={loading || !canNext}>
+          Next
+        </button>
+      </div>
+    </div>
   )
 }
 
@@ -348,11 +394,11 @@ export function App() {
     }
   }
 
-  async function loadInbox() {
+  async function loadInbox(offset = state.inbox.offset, limit = state.inbox.limit) {
     setSectionLoading((current) => ({ ...current, inbox: true }))
     try {
-      const inbox = await api.inbox()
-      setState((current) => ({ ...current, inbox: inbox.assets }))
+      const inbox = await api.inbox({ offset, limit })
+      setState((current) => ({ ...current, inbox }))
       setLoadedSections((current) => ({ ...current, inbox: true }))
     } catch (nextError) {
       setError(nextError instanceof Error ? nextError.message : String(nextError))
@@ -361,11 +407,11 @@ export function App() {
     }
   }
 
-  async function loadReview() {
+  async function loadReview(offset = state.review.offset, limit = state.review.limit) {
     setSectionLoading((current) => ({ ...current, review: true }))
     try {
-      const review = await api.reviewQueue()
-      setState((current) => ({ ...current, review: review.assets }))
+      const review = await api.reviewQueue({ offset, limit })
+      setState((current) => ({ ...current, review }))
       setLoadedSections((current) => ({ ...current, review: true }))
     } catch (nextError) {
       setError(nextError instanceof Error ? nextError.message : String(nextError))
@@ -408,23 +454,23 @@ export function App() {
 
   const filteredInbox = useMemo(() => {
     const query = search.trim().toLowerCase()
-    if (!query) return state.inbox
-    return state.inbox.filter((asset) =>
+    if (!query) return state.inbox.assets
+    return state.inbox.assets.filter((asset) =>
       [asset.title, asset.path, asset.sourceName ?? ''].some((value) =>
         value.toLowerCase().includes(query),
       ),
     )
-  }, [search, state.inbox])
+  }, [search, state.inbox.assets])
 
   const selectedInboxAsset =
     filteredInbox.find((asset) => asset.id === selectedInboxAssetId) ??
-    state.inbox.find((asset) => asset.id === selectedInboxAssetId) ??
+    state.inbox.assets.find((asset) => asset.id === selectedInboxAssetId) ??
     filteredInbox[0] ??
-    state.inbox[0] ??
+    state.inbox.assets[0] ??
     null
 
   const selectedReviewAsset =
-    state.review.find((asset) => asset.id === selectedReviewAssetId) ?? state.review[0] ?? null
+    state.review.assets.find((asset) => asset.id === selectedReviewAssetId) ?? state.review.assets[0] ?? null
   const reviewPresets = state.storage?.presets ?? []
   const selectedReviewPreset =
     reviewPresets.find((preset) => preset.id === selectedReviewPresetId) ?? reviewPresets[0] ?? null
@@ -469,31 +515,31 @@ export function App() {
   }, [section, loadedSections])
 
   useEffect(() => {
-    if (!selectedInboxAssetId && state.inbox[0]) {
-      setSelectedInboxAssetId(state.inbox[0].id)
+    if (!selectedInboxAssetId && state.inbox.assets[0]) {
+      setSelectedInboxAssetId(state.inbox.assets[0].id)
     }
-  }, [selectedInboxAssetId, state.inbox])
+  }, [selectedInboxAssetId, state.inbox.assets])
 
   useEffect(() => {
-    if (!selectedReviewAssetId && state.review[0]) {
-      setSelectedReviewAssetId(state.review[0].id)
+    if (!selectedReviewAssetId && state.review.assets[0]) {
+      setSelectedReviewAssetId(state.review.assets[0].id)
     }
-  }, [selectedReviewAssetId, state.review])
+  }, [selectedReviewAssetId, state.review.assets])
 
   useEffect(() => {
-    if (selectedInboxAssetId && !state.inbox.some((asset) => asset.id === selectedInboxAssetId)) {
-      setSelectedInboxAssetId(state.inbox[0]?.id ?? null)
+    if (selectedInboxAssetId && !state.inbox.assets.some((asset) => asset.id === selectedInboxAssetId)) {
+      setSelectedInboxAssetId(state.inbox.assets[0]?.id ?? null)
     }
-  }, [selectedInboxAssetId, state.inbox])
+  }, [selectedInboxAssetId, state.inbox.assets])
 
   useEffect(() => {
     if (
       selectedReviewAssetId &&
-      !state.review.some((asset) => asset.id === selectedReviewAssetId)
+      !state.review.assets.some((asset) => asset.id === selectedReviewAssetId)
     ) {
-      setSelectedReviewAssetId(state.review[0]?.id ?? null)
+      setSelectedReviewAssetId(state.review.assets[0]?.id ?? null)
     }
-  }, [selectedReviewAssetId, state.review])
+  }, [selectedReviewAssetId, state.review.assets])
 
   useEffect(() => {
     async function loadSelectedAssetDetail() {
@@ -639,6 +685,22 @@ export function App() {
     } finally {
       setIsReviewSubmitting(false)
     }
+  }
+
+  function loadPreviousInboxPage() {
+    void loadInbox(Math.max(0, state.inbox.offset - state.inbox.limit), state.inbox.limit)
+  }
+
+  function loadNextInboxPage() {
+    void loadInbox(state.inbox.offset + state.inbox.limit, state.inbox.limit)
+  }
+
+  function loadPreviousReviewPage() {
+    void loadReview(Math.max(0, state.review.offset - state.review.limit), state.review.limit)
+  }
+
+  function loadNextReviewPage() {
+    void loadReview(state.review.offset + state.review.limit, state.review.limit)
   }
 
   return (
@@ -861,18 +923,28 @@ export function App() {
                   <span className="panel-kicker">INBOX</span>
                   <h3>Indexed assets</h3>
                 </div>
-                <input
-                  type="search"
-                  className="search"
-                  value={search}
-                  onChange={(event) => setSearch(event.target.value)}
-                  placeholder="Search title, path, or source"
-                />
+                <div className="panel-heading-actions">
+                  <input
+                    type="search"
+                    className="search"
+                    value={search}
+                    onChange={(event) => setSearch(event.target.value)}
+                    placeholder="Search title, path, or source"
+                  />
+                  <PaginationControls
+                    total={state.inbox.total}
+                    limit={state.inbox.limit}
+                    offset={state.inbox.offset}
+                    loading={sectionLoading.inbox}
+                    onPrevious={loadPreviousInboxPage}
+                    onNext={loadNextInboxPage}
+                  />
+                </div>
               </div>
               {sectionLoading.inbox ? <p className="section-loading">Loading inbox assets...</p> : null}
               <div className="split-view">
                 <div className="asset-list">
-                  {filteredInbox.slice(0, 100).map((asset) => (
+                  {filteredInbox.map((asset) => (
                     <AssetRow
                       key={asset.id}
                       asset={asset}
@@ -882,34 +954,53 @@ export function App() {
                   ))}
                 </div>
                 <div className="asset-detail-panel">
-                  {selectedInboxAsset ? (
+                  {selectedInboxAsset && selectedAssetDetail ? (
                     <>
                       <div className="asset-detail-header">
-                        <AssetVideoPreview asset={selectedInboxAsset} />
+                        {selectedAssetDetail.mediaAvailable ? (
+                          <AssetVideoPreview
+                            asset={{
+                              title: selectedAssetDetail.title,
+                              path: selectedAssetDetail.path,
+                              videoUrl: selectedAssetDetail.videoUrl,
+                              primaryThumbnailUrl: selectedAssetDetail.primaryThumbnailUrl,
+                            }}
+                          />
+                        ) : (
+                          <div className="video-fallback">
+                            <AssetThumbnail
+                              asset={{
+                                ...selectedInboxAsset,
+                                primaryThumbnailUrl: selectedAssetDetail.primaryThumbnailUrl,
+                              }}
+                            />
+                            <p className="muted">{selectedAssetDetail.mediaError ?? 'File unavailable'}</p>
+                          </div>
+                        )}
                         <div>
-                          <h3>{selectedInboxAsset.title}</h3>
-                          <p className="asset-path">{selectedInboxAsset.path}</p>
+                          <h3>{selectedAssetDetail.title}</h3>
+                          <p className="asset-path">{selectedAssetDetail.path}</p>
                           <p className="muted">
-                            {selectedInboxAsset.sourceName ?? '-'} / {formatBytes(selectedInboxAsset.fileSizeBytes)}
+                            {selectedAssetDetail.sourceName ?? '-'} / {formatBytes(selectedAssetDetail.fileSizeBytes)}
                           </p>
                         </div>
                       </div>
                       <dl className="stat-list">
                         <div>
                           <dt>Imported</dt>
-                          <dd>{selectedInboxAsset.importedAt}</dd>
+                          <dd>{selectedAssetDetail.importedAt}</dd>
                         </div>
                         <div>
                           <dt>Duration</dt>
-                          <dd>{selectedInboxAsset.duration}</dd>
+                          <dd>{selectedAssetDetail.duration}</dd>
                         </div>
                         <div>
                           <dt>Resolution</dt>
-                          <dd>{selectedInboxAsset.resolution}</dd>
+                          <dd>{selectedAssetDetail.resolution}</dd>
                         </div>
                         <div>
                           <dt>Review</dt>
-                          <dd>{selectedInboxAsset.reviewStatus}</dd>
+                          <dd>{selectedAssetDetail.reviewStatus}</dd>
                         </div>
                       </dl>
                       <div className="thumbnail-strip">
@@ -942,17 +1033,27 @@ export function App() {
 
         {section === 'review' ? (
           <section className="panel">
-            <div className="panel-heading">
-              <div>
-                <span className="panel-kicker">REVIEW</span>
-                <h3>Healthy new assets</h3>
+              <div className="panel-heading">
+                <div>
+                  <span className="panel-kicker">REVIEW</span>
+                  <h3>Healthy new assets</h3>
+                </div>
+              <div className="panel-heading-actions">
+                <span className="pill">{formatCount(state.review.total)} items</span>
+                <PaginationControls
+                  total={state.review.total}
+                  limit={state.review.limit}
+                  offset={state.review.offset}
+                  loading={sectionLoading.review}
+                  onPrevious={loadPreviousReviewPage}
+                  onNext={loadNextReviewPage}
+                />
               </div>
-              <span className="pill">{formatCount(state.review.length)} items</span>
             </div>
             {sectionLoading.review ? <p className="section-loading">Loading review queue...</p> : null}
               <div className="split-view">
                 <div className="asset-list">
-                {state.review.slice(0, 100).map((asset) => (
+                {state.review.assets.map((asset) => (
                   <AssetRow
                     key={asset.id}
                     asset={asset}
@@ -962,32 +1063,51 @@ export function App() {
                 ))}
                 </div>
                 <div className="asset-detail-panel">
-                  {selectedReviewAsset ? (
+                  {selectedReviewAsset && selectedReviewAssetDetail ? (
                     <>
                       <div className="asset-detail-header">
-                        <AssetVideoPreview asset={selectedReviewAsset} />
+                        {selectedReviewAssetDetail.mediaAvailable ? (
+                          <AssetVideoPreview
+                            asset={{
+                              title: selectedReviewAssetDetail.title,
+                              path: selectedReviewAssetDetail.path,
+                              videoUrl: selectedReviewAssetDetail.videoUrl,
+                              primaryThumbnailUrl: selectedReviewAssetDetail.primaryThumbnailUrl,
+                            }}
+                          />
+                        ) : (
+                          <div className="video-fallback">
+                            <AssetThumbnail
+                              asset={{
+                                ...selectedReviewAsset,
+                                primaryThumbnailUrl: selectedReviewAssetDetail.primaryThumbnailUrl,
+                              }}
+                            />
+                            <p className="muted">{selectedReviewAssetDetail.mediaError ?? 'File unavailable'}</p>
+                          </div>
+                        )}
                         <div>
-                          <h3>{selectedReviewAsset.title}</h3>
-                          <p className="asset-path">{selectedReviewAsset.path}</p>
-                          <p className="muted">{selectedReviewAsset.sourceName ?? '-'}</p>
+                          <h3>{selectedReviewAssetDetail.title}</h3>
+                          <p className="asset-path">{selectedReviewAssetDetail.path}</p>
+                          <p className="muted">{selectedReviewAssetDetail.sourceName ?? '-'}</p>
                         </div>
                       </div>
                       <dl className="stat-list">
                         <div>
                           <dt>Review status</dt>
-                          <dd>{selectedReviewAsset.reviewStatus}</dd>
+                          <dd>{selectedReviewAssetDetail.reviewStatus}</dd>
                         </div>
                         <div>
                           <dt>Metadata</dt>
-                          <dd>{selectedReviewAsset.metadataStatus}</dd>
+                          <dd>{selectedReviewAssetDetail.metadataStatus}</dd>
                         </div>
                         <div>
                           <dt>Thumbnails</dt>
-                          <dd>{selectedReviewAsset.thumbnailStatus}</dd>
+                          <dd>{selectedReviewAssetDetail.thumbnailStatus}</dd>
                         </div>
                         <div>
                           <dt>Health</dt>
-                          <dd>{selectedReviewAsset.mediaHealthStatus}</dd>
+                          <dd>{selectedReviewAssetDetail.mediaHealthStatus}</dd>
                         </div>
                       </dl>
                       <div className="review-action-bar">
