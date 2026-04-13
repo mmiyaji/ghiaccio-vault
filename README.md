@@ -65,6 +65,11 @@ Recommended startup order:
 1. Start the local API server
 2. Start the Web UI with `VITE_API_BASE_URL` pointing at that API
 
+For LAN access:
+- start the API with `--host 0.0.0.0`
+- open the Web UI using the machine IP or hostname
+- if `VITE_API_BASE_URL` still points to `127.0.0.1` or `localhost`, the Web UI now rewrites that host to the current page host automatically
+
 Example:
 
 ```powershell
@@ -86,6 +91,14 @@ Open:
 
 If the browser shows `ERR_CONNECTION_REFUSED`, verify the API first by opening `/health`.
 If the page shows `Failed to parse URL from http://127.0.0.1:43121 /...`, the `VITE_API_BASE_URL` value contains a trailing space and the Web UI should be restarted with a clean value.
+
+LAN example:
+
+```powershell
+$env:PATH = "$env:USERPROFILE\\.cargo\\bin;$env:PATH"
+cargo run -p ghiaccio-api -- --host 0.0.0.0 --port 43123
+pnpm.cmd --dir apps/web dev -- --host 0.0.0.0 --port 1424 --strictPort
+```
 
 ### Windows executable lock workaround
 

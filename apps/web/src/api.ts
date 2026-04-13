@@ -164,7 +164,35 @@ export type OperationResponse = {
   message: string
 }
 
-const apiBaseUrl = (import.meta.env.VITE_API_BASE_URL as string | undefined) ?? 'http://127.0.0.1:43121'
+function resolveApiBaseUrl() {
+  const configuredBaseUrl = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.trim()
+  const fallbackPort = (import.meta.env.VITE_API_PORT as string | undefined)?.trim() || '43121'
+
+  if (!configuredBaseUrl) {
+    return `${window.location.protocol}//${window.location.hostname}:${fallbackPort}`
+  }
+
+  try {
+    const url = new URL(configuredBaseUrl)
+    const isLoopbackTarget =
+      url.hostname === '127.0.0.1' || url.hostname === 'localhost' || url.hostname === '::1'
+    const isRemotePageHost =
+      window.location.hostname !== '127.0.0.1' &&
+      window.location.hostname !== 'localhost' &&
+      window.location.hostname !== '::1'
+
+    if (isLoopbackTarget && isRemotePageHost) {
+      url.hostname = window.location.hostname
+      return url.toString().replace(/\/$/, '')
+    }
+
+    return configuredBaseUrl.replace(/\/$/, '')
+  } catch {
+    return `${window.location.protocol}//${window.location.hostname}:${fallbackPort}`
+  }
+}
+
+const apiBaseUrl = resolveApiBaseUrl()
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(`${apiBaseUrl}${path}`, {
@@ -227,6 +255,10 @@ export const api = {
     }),
   toggleThumbnailPin: (assetId: string, thumbnailId: string) =>
     request<OperationResponse>(`/api/v1/assets/${assetId}/thumbnails/${thumbnailId}/pin`, {
+      method: 'POST',
+    }),
+  regenerateNonPrimaryThumbnails: (assetId: string) =>
+    request<OperationResponse>(`/api/v1/assets/${assetId}/thumbnails/regenerate`, {
       method: 'POST',
     }),
   applyReviewDecision: (assetId: string, input: { presetId: string; primaryThumbnailId: string | null; tags?: string[] }) =>

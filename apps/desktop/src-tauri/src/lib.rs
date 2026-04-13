@@ -491,11 +491,13 @@ struct DownloadState {
 enum WorkerMode {
     Scan,
     Media,
+    RegenerateThumbnails { asset_id: String },
 }
 
 fn parse_worker_mode_args() -> Result<Option<(WorkerMode, PathBuf)>, String> {
     let mut worker_mode = None;
     let mut app_data_dir = None;
+    let mut asset_id = None;
     let mut args = env::args().skip(1);
 
     while let Some(arg) = args.next() {
@@ -507,6 +509,9 @@ fn parse_worker_mode_args() -> Result<Option<(WorkerMode, PathBuf)>, String> {
                 worker_mode = Some(match value.as_str() {
                     "scan" => WorkerMode::Scan,
                     "media" => WorkerMode::Media,
+                    "regenerate-thumbnails" => WorkerMode::RegenerateThumbnails {
+                        asset_id: String::new(),
+                    },
                     _ => return Err(format!("unsupported worker mode: {value}")),
                 });
             }
@@ -516,9 +521,25 @@ fn parse_worker_mode_args() -> Result<Option<(WorkerMode, PathBuf)>, String> {
                 };
                 app_data_dir = Some(PathBuf::from(value));
             }
+            "--asset-id" => {
+                let Some(value) = args.next() else {
+                    return Err("missing value for --asset-id".into());
+                };
+                asset_id = Some(value);
+            }
             _ => {}
         }
     }
+
+    let worker_mode = match worker_mode {
+        Some(WorkerMode::RegenerateThumbnails { .. }) => {
+            let Some(asset_id) = asset_id else {
+                return Err("missing --asset-id for regenerate-thumbnails mode".into());
+            };
+            Some(WorkerMode::RegenerateThumbnails { asset_id })
+        }
+        other => other,
+    };
 
     match (worker_mode, app_data_dir) {
         (Some(mode), Some(dir)) => Ok(Some((mode, dir))),
@@ -1188,6 +1209,13 @@ fn run_worker_mode(mode: WorkerMode, app_data_dir: PathBuf) -> Result<(), String
         WorkerMode::Media => {
             process_media_enrichment_queue_internal(&context.database, &context.app_data_dir)?;
         }
+        WorkerMode::RegenerateThumbnails { asset_id } => {
+            regenerate_non_primary_thumbnails_random_internal(
+                &context.database,
+                &context.app_data_dir,
+                &asset_id,
+            )?;
+        }
     }
     Ok(())
 }
@@ -1207,6 +1235,7 @@ fn spawn_worker_process(
     let mode_arg = match mode {
         WorkerMode::Scan => "scan",
         WorkerMode::Media => "media",
+        WorkerMode::RegenerateThumbnails { .. } => "regenerate-thumbnails",
     };
 
     let mut child = Command::new(executable_path)
@@ -1237,6 +1266,7 @@ fn spawn_worker_process(
         message: match mode {
             WorkerMode::Scan => "Started scan".into(),
             WorkerMode::Media => "Started media processing".into(),
+            WorkerMode::RegenerateThumbnails { .. } => "Started thumbnail regeneration".into(),
         },
     })
 }
@@ -2547,10 +2577,11 @@ fn regenerate_non_primary_thumbnails_random_internal(
         .list_thumbnails_for_asset(&asset.id)
         .map_err(|error| format!("failed to load thumbnails: {error}"))?;
 
-    let primary_thumbnail = thumbnails
+    let Some(primary_thumbnail) = thumbnails
         .drain(..)
-        .find(|thumbnail| thumbnail.kind == ThumbnailKind::Primary)
-        .ok_or_else(|| format!("primary thumbnail not found for asset {}", asset.id.0))?;
+        .find(|thumbnail| thumbnail.kind == ThumbnailKind::Primary) else {
+        return regenerate_asset_media_internal(database, app_data_dir, asset_id);
+    };
     let primary_position_ms = primary_thumbnail.time_ms;
     let pinned_non_primary = thumbnails
         .into_iter()

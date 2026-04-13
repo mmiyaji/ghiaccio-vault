@@ -1,5 +1,19 @@
-import { useDeferredValue, useEffect, useRef, useState } from 'react'
+import { useDeferredValue, useEffect, useRef, useState, type CSSProperties } from 'react'
 import flvjs from 'flv.js'
+import {
+  CalendarRange,
+  ChevronLeft,
+  ChevronRight,
+  FolderKanban,
+  Inbox,
+  LayoutDashboard,
+  ListChecks,
+  Moon,
+  RefreshCw,
+  Search,
+  Sun,
+  Video,
+} from 'lucide-react'
 import {
   api,
   type Preset,
@@ -39,6 +53,11 @@ type SectionLoadingState = {
   inbox: boolean
   review: boolean
   jobs: boolean
+}
+
+type MediaProgressSample = {
+  timestampMs: number
+  succeeded: number
 }
 
 const initialState: LoadState = {
@@ -83,6 +102,48 @@ function formatDateTime(value: string | null) {
   const parsed = new Date(value)
   if (Number.isNaN(parsed.getTime())) return value
   return parsed.toLocaleString('ja-JP')
+}
+
+function formatEpochMs(value: number | null) {
+  if (value == null || value <= 0) return '-'
+  return new Date(value).toLocaleString('ja-JP')
+}
+
+function formatEta(seconds: number | null) {
+  if (seconds == null || !Number.isFinite(seconds) || seconds <= 0) return 'Estimating...'
+  const rounded = Math.round(seconds)
+  const minutes = Math.floor(rounded / 60)
+  const remainingSeconds = rounded % 60
+  if (minutes <= 0) return `About ${remainingSeconds}s remaining`
+  if (minutes < 60) return `About ${minutes}m ${remainingSeconds.toString().padStart(2, '0')}s remaining`
+  const hours = Math.floor(minutes / 60)
+  const remainingMinutes = minutes % 60
+  return `About ${hours}h ${remainingMinutes.toString().padStart(2, '0')}m remaining`
+}
+
+function countJobStatuses<T extends { status: string }>(jobs: T[] | null | undefined) {
+  const summary = { queued: 0, running: 0, completed: 0, failed: 0 }
+  for (const job of jobs ?? []) {
+    const status = job.status.toLowerCase()
+    if (status.includes('queue')) {
+      summary.queued += 1
+    } else if (status.includes('run')) {
+      summary.running += 1
+    } else if (status.includes('fail') || status.includes('error')) {
+      summary.failed += 1
+    } else {
+      summary.completed += 1
+    }
+  }
+  return summary
+}
+
+function jobStatusPillClass(status: string) {
+  const value = status.toLowerCase()
+  if (value.includes('fail') || value.includes('error')) return 'pill pill--failed'
+  if (value.includes('run')) return 'pill pill--running'
+  if (value.includes('queue')) return 'pill'
+  return 'pill pill--completed'
 }
 
 function inferVideoMimeType(path: string) {
@@ -328,6 +389,33 @@ function AssetRow({
   )
 }
 
+function SidebarIcon({ name }: { name: 'overview' | 'inbox' | 'review' | 'storage' | 'jobs' | 'refresh' | 'scan' | 'media' | 'expand' | 'collapse' }) {
+  switch (name) {
+    case 'overview':
+      return <LayoutDashboard aria-hidden="true" />
+    case 'inbox':
+      return <Inbox aria-hidden="true" />
+    case 'review':
+      return <ListChecks aria-hidden="true" />
+    case 'storage':
+      return <FolderKanban aria-hidden="true" />
+    case 'jobs':
+      return <CalendarRange aria-hidden="true" />
+    case 'refresh':
+      return <RefreshCw aria-hidden="true" />
+    case 'scan':
+      return <Search aria-hidden="true" />
+    case 'media':
+      return <Video aria-hidden="true" />
+    case 'expand':
+      return <ChevronRight aria-hidden="true" />
+    case 'collapse':
+      return <ChevronLeft aria-hidden="true" />
+    default:
+      return null
+  }
+}
+
 function FolderTreeChecklist({
   nodes,
   selected,
@@ -361,6 +449,11 @@ function FolderTreeChecklist({
 }
 
 export function App() {
+  const [theme, setTheme] = useState<'light' | 'dark'>(() => {
+    if (typeof window === 'undefined') return 'light'
+    const stored = window.localStorage.getItem('ghiaccio-theme')
+    return stored === 'dark' ? 'dark' : 'light'
+  })
   const [section, setSection] = useState<Section>('overview')
   const [state, setState] = useState<LoadState>(initialState)
   const [loadedSections, setLoadedSections] = useState<SectionLoadState>({
@@ -380,12 +473,21 @@ export function App() {
   const [isRefreshing, setIsRefreshing] = useState(false)
   const [isStartingScan, setIsStartingScan] = useState(false)
   const [isStartingMedia, setIsStartingMedia] = useState(false)
+  const [isInboxSubmitting, setIsInboxSubmitting] = useState(false)
   const [isReviewSubmitting, setIsReviewSubmitting] = useState(false)
   const [search, setSearch] = useState('')
   const deferredSearch = useDeferredValue(search)
   const [selectedInboxAssetId, setSelectedInboxAssetId] = useState<string | null>(null)
   const [selectedReviewAssetId, setSelectedReviewAssetId] = useState<string | null>(null)
+  const [isInboxDetailOpen, setIsInboxDetailOpen] = useState(true)
+  const [inboxDetailWidth, setInboxDetailWidth] = useState(480)
+  const [isResizingInboxDetail, setIsResizingInboxDetail] = useState(false)
+  const [isReviewDetailOpen, setIsReviewDetailOpen] = useState(true)
+  const [reviewDetailWidth, setReviewDetailWidth] = useState(480)
+  const [isResizingReviewDetail, setIsResizingReviewDetail] = useState(false)
+  const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false)
   const [selectedReviewPresetId, setSelectedReviewPresetId] = useState<string | null>(null)
+  const [mediaProgressSample, setMediaProgressSample] = useState<MediaProgressSample | null>(null)
   const [selectedAssetDetail, setSelectedAssetDetail] = useState<AssetDetailResponse | null>(null)
   const [selectedReviewAssetDetail, setSelectedReviewAssetDetail] = useState<AssetDetailResponse | null>(
     null,
@@ -418,6 +520,8 @@ export function App() {
   const inboxAbortControllerRef = useRef<AbortController | null>(null)
   const inboxRequestIdRef = useRef(0)
   const inboxRequestKeyRef = useRef<string | null>(null)
+  const inboxSplitViewRef = useRef<HTMLDivElement | null>(null)
+  const reviewSplitViewRef = useRef<HTMLDivElement | null>(null)
 
   async function refreshCore() {
     if (refreshInFlightRef.current) {
@@ -550,16 +654,67 @@ export function App() {
   const scanStatus = state.dashboard?.scanSummary.status ?? 'Idle'
   const isScanRunning = scanStatus === 'Running'
   const mediaRunningCount = state.dashboard?.mediaSummary.running ?? 0
+  const mediaQueuedCount = state.dashboard?.mediaSummary.queued ?? 0
+  const mediaSucceededCount = state.dashboard?.mediaSummary.succeeded ?? 0
   const isMediaRunning = mediaRunningCount > 0
   const hasActiveWork = isScanRunning || isMediaRunning
+  const mediaEtaSeconds =
+    isMediaRunning &&
+    mediaProgressSample &&
+    mediaSucceededCount > mediaProgressSample.succeeded &&
+    Date.now() > mediaProgressSample.timestampMs
+      ? ((mediaQueuedCount + mediaRunningCount) /
+          ((mediaSucceededCount - mediaProgressSample.succeeded) /
+            ((Date.now() - mediaProgressSample.timestampMs) / 1000)))
+      : null
+  const organizationJobSummary = countJobStatuses(state.jobs?.organizationJobs)
+  const mediaJobSummary = countJobStatuses(state.jobs?.mediaJobs)
+  const recentJobFailures = [
+    ...(state.jobs?.organizationJobs ?? []).map((job) => ({ ...job, queue: 'Organization' })),
+    ...(state.jobs?.mediaJobs ?? []).map((job) => ({ ...job, queue: 'Media' })),
+  ]
+    .filter((job) => job.errorMessage)
+    .sort((left, right) => (right.completedAtEpochMs ?? right.requestedAtEpochMs) - (left.completedAtEpochMs ?? left.requestedAtEpochMs))
+    .slice(0, 5)
 
   useEffect(() => {
     void refreshCore()
   }, [])
 
   useEffect(() => {
+    document.documentElement.dataset.theme = theme
+    window.localStorage.setItem('ghiaccio-theme', theme)
+  }, [theme])
+
+  useEffect(() => {
     return () => inboxAbortControllerRef.current?.abort()
   }, [])
+
+  useEffect(() => {
+    if (!(isStartingScan || isStartingMedia || hasActiveWork)) {
+      return
+    }
+    const interval = window.setInterval(() => {
+      void refreshCore()
+    }, 4000)
+    return () => window.clearInterval(interval)
+  }, [hasActiveWork, isStartingMedia, isStartingScan])
+
+  useEffect(() => {
+    if (!isMediaRunning) {
+      setMediaProgressSample(null)
+      return
+    }
+    setMediaProgressSample((current) => {
+      if (!current) {
+        return { timestampMs: Date.now(), succeeded: mediaSucceededCount }
+      }
+      if (mediaSucceededCount > current.succeeded) {
+        return { timestampMs: Date.now(), succeeded: mediaSucceededCount }
+      }
+      return current
+    })
+  }, [isMediaRunning, mediaSucceededCount])
 
   useEffect(() => {
     if (section === 'storage' && !loadedSections.storage) {
@@ -610,6 +765,45 @@ export function App() {
   }, [selectedInboxAssetId, state.inbox.assets])
 
   useEffect(() => {
+    if (selectedInboxAssetId) {
+      setIsInboxDetailOpen(true)
+    }
+  }, [selectedInboxAssetId])
+
+  useEffect(() => {
+    if (!isResizingInboxDetail) {
+      return
+    }
+
+    function handleMouseMove(event: MouseEvent) {
+      const container = inboxSplitViewRef.current
+      if (!container) {
+        return
+      }
+      const rect = container.getBoundingClientRect()
+      const nextWidth = Math.round(rect.right - event.clientX - 9)
+      const maxWidth = Math.max(420, Math.min(920, rect.width - 320))
+      setInboxDetailWidth(Math.min(maxWidth, Math.max(360, nextWidth)))
+    }
+
+    function handleMouseUp() {
+      setIsResizingInboxDetail(false)
+    }
+
+    window.addEventListener('mousemove', handleMouseMove)
+    window.addEventListener('mouseup', handleMouseUp)
+    document.body.style.cursor = 'col-resize'
+    document.body.style.userSelect = 'none'
+
+    return () => {
+      window.removeEventListener('mousemove', handleMouseMove)
+      window.removeEventListener('mouseup', handleMouseUp)
+      document.body.style.cursor = ''
+      document.body.style.userSelect = ''
+    }
+  }, [isResizingInboxDetail])
+
+  useEffect(() => {
     if (
       selectedReviewAssetId &&
       !state.review.assets.some((asset) => asset.id === selectedReviewAssetId)
@@ -624,6 +818,45 @@ export function App() {
     }
     setSelectedReviewAssetId(state.review.assets[0].id)
   }, [selectedReviewAssetId, state.review.assets])
+
+  useEffect(() => {
+    if (selectedReviewAssetId) {
+      setIsReviewDetailOpen(true)
+    }
+  }, [selectedReviewAssetId])
+
+  useEffect(() => {
+    if (!isResizingReviewDetail) {
+      return
+    }
+
+    function handleMouseMove(event: MouseEvent) {
+      const container = reviewSplitViewRef.current
+      if (!container) {
+        return
+      }
+      const rect = container.getBoundingClientRect()
+      const nextWidth = Math.round(rect.right - event.clientX - 9)
+      const maxWidth = Math.max(420, Math.min(920, rect.width - 320))
+      setReviewDetailWidth(Math.min(maxWidth, Math.max(360, nextWidth)))
+    }
+
+    function handleMouseUp() {
+      setIsResizingReviewDetail(false)
+    }
+
+    window.addEventListener('mousemove', handleMouseMove)
+    window.addEventListener('mouseup', handleMouseUp)
+    document.body.style.cursor = 'col-resize'
+    document.body.style.userSelect = 'none'
+
+    return () => {
+      window.removeEventListener('mousemove', handleMouseMove)
+      window.removeEventListener('mouseup', handleMouseUp)
+      document.body.style.cursor = ''
+      document.body.style.userSelect = ''
+    }
+  }, [isResizingReviewDetail])
 
   useEffect(() => {
     async function loadSelectedAssetDetail() {
@@ -685,6 +918,18 @@ export function App() {
       setSelectedReviewAssetDetail(await api.assetDetail(assetId))
     } catch {
       setSelectedReviewAssetDetail(null)
+    }
+  }
+
+  async function reloadInboxSelection(assetId: string | null) {
+    if (!assetId) {
+      setSelectedAssetDetail(null)
+      return
+    }
+    try {
+      setSelectedAssetDetail(await api.assetDetail(assetId))
+    } catch {
+      setSelectedAssetDetail(null)
     }
   }
 
@@ -764,6 +1009,20 @@ export function App() {
     }
   }
 
+  async function makeInboxPrimaryThumbnail(thumbnailId: string) {
+    if (!selectedInboxAsset) return
+    setIsInboxSubmitting(true)
+    try {
+      const result = await api.selectPrimaryThumbnail(selectedInboxAsset.id, thumbnailId)
+      setMessage(result.message)
+      await Promise.all([reloadInboxSelection(selectedInboxAsset.id), loadInbox()])
+    } catch (nextError) {
+      setError(nextError instanceof Error ? nextError.message : String(nextError))
+    } finally {
+      setIsInboxSubmitting(false)
+    }
+  }
+
   async function toggleReviewThumbnailPin(thumbnailId: string) {
     if (!selectedReviewAsset) return
     setIsReviewSubmitting(true)
@@ -777,6 +1036,34 @@ export function App() {
       setError(nextError instanceof Error ? nextError.message : String(nextError))
     } finally {
       setIsReviewSubmitting(false)
+    }
+  }
+
+  async function toggleInboxThumbnailPin(thumbnailId: string) {
+    if (!selectedInboxAsset) return
+    setIsInboxSubmitting(true)
+    try {
+      const result = await api.toggleThumbnailPin(selectedInboxAsset.id, thumbnailId)
+      setMessage(result.message)
+      await reloadInboxSelection(selectedInboxAsset.id)
+    } catch (nextError) {
+      setError(nextError instanceof Error ? nextError.message : String(nextError))
+    } finally {
+      setIsInboxSubmitting(false)
+    }
+  }
+
+  async function regenerateInboxThumbnails() {
+    if (!selectedInboxAsset) return
+    setIsInboxSubmitting(true)
+    try {
+      const result = await api.regenerateNonPrimaryThumbnails(selectedInboxAsset.id)
+      setMessage(result.message)
+      await Promise.all([reloadInboxSelection(selectedInboxAsset.id), loadInbox()])
+    } catch (nextError) {
+      setError(nextError instanceof Error ? nextError.message : String(nextError))
+    } finally {
+      setIsInboxSubmitting(false)
     }
   }
 
@@ -973,25 +1260,44 @@ export function App() {
   }
 
   return (
-    <main className="web-shell">
-      <aside className="sidebar">
-        <div className="sidebar-brand">
-          <span className="sidebar-kicker">GHIACCIO VAULT</span>
-          <h1>Local Web Console</h1>
-        </div>
-        <div className="sidebar-card">
-          <strong>API</strong>
-          <span>{api.baseUrl}</span>
-        </div>
-        <div className="sidebar-card">
-          <strong>Status</strong>
-          <span>{isRefreshing ? 'refreshing' : state.health?.status ?? 'connecting'}</span>
-          {hasActiveWork ? (
-            <span className="sidebar-status-note">
-              {isScanRunning ? 'scan in progress' : `media jobs running: ${mediaRunningCount}`}
+    <main className={`web-shell ${isSidebarCollapsed ? 'web-shell--sidebar-collapsed' : ''}`}>
+      <aside className={`sidebar ${isSidebarCollapsed ? 'sidebar--collapsed' : ''}`}>
+        <div className="sidebar-toggle-row">
+          <button
+            type="button"
+            className="secondary-button sidebar-toggle"
+            onClick={() => setIsSidebarCollapsed((current) => !current)}
+            aria-label={isSidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+            title={isSidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+          >
+            <span className="button-icon">
+              <SidebarIcon name={isSidebarCollapsed ? 'expand' : 'collapse'} />
             </span>
-          ) : null}
+          </button>
         </div>
+        <div className="sidebar-brand">
+          <div>
+            <span className="sidebar-kicker">GHIACCIO VAULT</span>
+            {!isSidebarCollapsed ? <h1>Local Web Console</h1> : null}
+          </div>
+        </div>
+        {!isSidebarCollapsed ? (
+          <div className="sidebar-card">
+            <strong>API</strong>
+            <span>{api.baseUrl}</span>
+          </div>
+        ) : null}
+        {!isSidebarCollapsed ? (
+          <div className="sidebar-card">
+            <strong>Status</strong>
+            <span>{isRefreshing ? 'refreshing' : state.health?.status ?? 'connecting'}</span>
+            {hasActiveWork ? (
+              <span className="sidebar-status-note">
+                {isScanRunning ? 'scan in progress' : `media jobs running: ${mediaRunningCount}`}
+              </span>
+            ) : null}
+          </div>
+        ) : null}
         <nav className="sidebar-nav">
           {[
             ['overview', 'Overview'],
@@ -1005,24 +1311,120 @@ export function App() {
               type="button"
               className={`nav-button ${section === value ? 'active' : ''}`}
               onClick={() => setSection(value as Section)}
+              title={label}
             >
-              {label}
+              {isSidebarCollapsed ? (
+                <span className="button-icon">
+                  <SidebarIcon name={value as Parameters<typeof SidebarIcon>[0]['name']} />
+                </span>
+              ) : (
+                <span className="button-with-icon">
+                  <span className="button-icon">
+                    <SidebarIcon name={value as Parameters<typeof SidebarIcon>[0]['name']} />
+                  </span>
+                  <span>{label}</span>
+                </span>
+              )}
             </button>
           ))}
         </nav>
         <div className="sidebar-actions">
-          <button type="button" onClick={() => void refreshCurrentSection()} disabled={isRefreshing}>
-            {isRefreshing ? 'Refreshing...' : 'Refresh'}
+          <button
+            type="button"
+            onClick={() => void refreshCurrentSection()}
+            disabled={isRefreshing}
+            title="Refresh"
+          >
+            {isSidebarCollapsed ? (
+              <span className="button-icon">
+                <SidebarIcon name="refresh" />
+              </span>
+            ) : (
+              <span className="button-with-icon">
+                <span className="button-icon">
+                  <SidebarIcon name="refresh" />
+                </span>
+                <span>{isRefreshing ? 'Refreshing...' : 'Refresh'}</span>
+              </span>
+            )}
           </button>
-          <button type="button" onClick={() => void startScan()} disabled={isStartingScan || isScanRunning}>
-            {isStartingScan ? 'Starting scan...' : isScanRunning ? 'Scan running...' : 'Start scan'}
+          <button
+            type="button"
+            onClick={() => void startScan()}
+            disabled={isStartingScan || isScanRunning}
+            title="Start scan"
+          >
+            {isSidebarCollapsed
+              ? (
+                <span className="button-icon">
+                  <SidebarIcon name="scan" />
+                </span>
+              )
+              : (
+                <span className="button-with-icon">
+                  <span className="button-icon">
+                    <SidebarIcon name="scan" />
+                  </span>
+                  <span>
+                    {isStartingScan
+                      ? 'Starting scan...'
+                      : isScanRunning
+                        ? 'Scan running...'
+                        : 'Start scan'}
+                  </span>
+                </span>
+              )}
           </button>
-          <button type="button" onClick={() => void startMediaQueue()} disabled={isStartingMedia || isMediaRunning}>
+          <button
+            type="button"
+            onClick={() => void startMediaQueue()}
+            disabled={isStartingMedia || isMediaRunning}
+            title="Process media queue"
+          >
             {isStartingMedia
-              ? 'Starting media...'
+              ? isSidebarCollapsed
+                ? (
+                  <span className="button-icon">
+                    <SidebarIcon name="media" />
+                  </span>
+                )
+                : (
+                  <span className="button-with-icon">
+                    <span className="button-icon">
+                      <SidebarIcon name="media" />
+                    </span>
+                    <span>Starting media...</span>
+                  </span>
+                )
               : isMediaRunning
-                ? `Media running (${mediaRunningCount})`
-                : 'Process media queue'}
+                ? isSidebarCollapsed
+                  ? (
+                    <span className="button-icon">
+                      <SidebarIcon name="media" />
+                    </span>
+                  )
+                  : (
+                    <span className="button-with-icon">
+                      <span className="button-icon">
+                        <SidebarIcon name="media" />
+                      </span>
+                      <span>{`Media running (${mediaRunningCount})`}</span>
+                    </span>
+                  )
+                : isSidebarCollapsed
+                  ? (
+                    <span className="button-icon">
+                      <SidebarIcon name="media" />
+                    </span>
+                  )
+                  : (
+                    <span className="button-with-icon">
+                      <span className="button-icon">
+                        <SidebarIcon name="media" />
+                      </span>
+                      <span>Process media queue</span>
+                    </span>
+                  )}
           </button>
         </div>
       </aside>
@@ -1037,6 +1439,17 @@ export function App() {
             </p>
           </div>
           <div className="hero-meta">
+            <button
+              type="button"
+              className="theme-toggle"
+              onClick={() => setTheme((current) => (current === 'dark' ? 'light' : 'dark'))}
+              title={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+            >
+              <span className="button-icon">
+                {theme === 'dark' ? <Sun aria-hidden="true" /> : <Moon aria-hidden="true" />}
+              </span>
+              <span>{theme === 'dark' ? 'Light' : 'Dark'}</span>
+            </button>
             <span>API {state.version?.apiVersion ?? '-'}</span>
             <span>App {state.version?.appVersion ?? '-'}</span>
             <span>Schema {state.version?.dbSchemaVersion ?? '-'}</span>
@@ -1045,12 +1458,6 @@ export function App() {
 
         {message ? <div className="banner banner--info">{message}</div> : null}
         {error ? <div className="banner banner--error">{error}</div> : null}
-        {isRefreshing ? (
-          <div className="banner banner--subtle">
-            <span className="loading-dot" aria-hidden="true" />
-            Updating current view...
-          </div>
-        ) : null}
         {hasActiveWork ? (
           <div className="banner banner--active">
             <span className="loading-dot" aria-hidden="true" />
@@ -1062,10 +1469,18 @@ export function App() {
                       state.dashboard?.scanSummary.discoveredAssets ?? 0,
                     )} discovered, ${formatCount(state.dashboard?.scanSummary.enqueuedMediaJobs ?? 0)} media jobs queued`
                   : `${formatCount(mediaRunningCount)} running, ${formatCount(
-                      state.dashboard?.mediaSummary.queued ?? 0,
-                    )} queued, ${formatCount(state.dashboard?.mediaSummary.succeeded ?? 0)} succeeded`}
+                      mediaQueuedCount,
+                    )} queued, ${formatCount(mediaSucceededCount)} succeeded${
+                      mediaEtaSeconds != null ? `, ${formatEta(mediaEtaSeconds)}` : ''
+                    }`}
               </span>
             </div>
+          </div>
+        ) : null}
+        {isRefreshing ? (
+          <div className="floating-status" role="status" aria-live="polite">
+            <span className="loading-dot" aria-hidden="true" />
+            <span>Updating current view...</span>
           </div>
         ) : null}
 
@@ -1137,23 +1552,30 @@ export function App() {
                     <span className="panel-kicker">MEDIA</span>
                     <h3>Media queue</h3>
                   </div>
+                  <span className={`pill pill--${isMediaRunning ? 'running' : 'completed'}`}>
+                    {isMediaRunning ? 'Running' : 'Idle'}
+                  </span>
                 </div>
                 <dl className="stat-list">
                   <div>
                     <dt>Queued</dt>
-                    <dd>{formatCount(state.dashboard?.mediaSummary.queued ?? 0)}</dd>
+                    <dd>{formatCount(mediaQueuedCount)}</dd>
                   </div>
                   <div>
                     <dt>Running</dt>
-                    <dd>{formatCount(state.dashboard?.mediaSummary.running ?? 0)}</dd>
+                    <dd>{formatCount(mediaRunningCount)}</dd>
                   </div>
                   <div>
                     <dt>Succeeded</dt>
-                    <dd>{formatCount(state.dashboard?.mediaSummary.succeeded ?? 0)}</dd>
+                    <dd>{formatCount(mediaSucceededCount)}</dd>
                   </div>
                   <div>
                     <dt>Failed</dt>
                     <dd>{formatCount(state.dashboard?.mediaSummary.failed ?? 0)}</dd>
+                  </div>
+                  <div>
+                    <dt>ETA</dt>
+                    <dd>{isMediaRunning ? formatEta(mediaEtaSeconds) : '-'}</dd>
                   </div>
                 </dl>
               </article>
@@ -1200,6 +1622,14 @@ export function App() {
                     onChange={(event) => setSearch(event.target.value)}
                     placeholder="Search title, path, or source"
                   />
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    onClick={() => setIsInboxDetailOpen((current) => !current)}
+                    disabled={!selectedInboxAsset}
+                  >
+                    {isInboxDetailOpen ? 'Hide detail' : 'Open detail'}
+                  </button>
                   <PaginationControls
                     total={state.inbox.total}
                     limit={state.inbox.limit}
@@ -1211,20 +1641,51 @@ export function App() {
                 </div>
               </div>
               {sectionLoading.inbox ? <p className="section-loading">Loading inbox assets...</p> : null}
-              <div className="split-view">
+              <div
+                ref={inboxSplitViewRef}
+                className={`split-view split-view--drawer ${isInboxDetailOpen ? '' : 'split-view--drawer-closed'}`}
+                style={
+                  isInboxDetailOpen
+                    ? ({ '--detail-pane-width': `${inboxDetailWidth}px` } as CSSProperties)
+                    : undefined
+                }
+              >
                 <div className="asset-list">
                   {state.inbox.assets.map((asset) => (
                     <AssetRow
                       key={asset.id}
                       asset={asset}
                       selected={selectedInboxAsset?.id === asset.id}
-                      onSelect={() => setSelectedInboxAssetId(asset.id)}
+                      onSelect={() => {
+                        setSelectedInboxAssetId(asset.id)
+                        setIsInboxDetailOpen(true)
+                      }}
                     />
                   ))}
                 </div>
-                <div className="asset-detail-panel">
+                {isInboxDetailOpen ? (
+                  <div
+                    className={`split-view__resizer ${isResizingInboxDetail ? 'active' : ''}`}
+                    onMouseDown={() => setIsResizingInboxDetail(true)}
+                    role="separator"
+                    aria-orientation="vertical"
+                    aria-label="Resize detail pane"
+                  />
+                ) : null}
+                {isInboxDetailOpen ? (
+                <div className="asset-detail-panel asset-detail-panel--drawer">
                   {selectedInboxAsset && selectedAssetDetail ? (
                     <>
+                      <div className="drawer-toolbar">
+                        <span className="pill">{inboxDetailWidth}px</span>
+                        <button
+                          type="button"
+                          className="secondary-button"
+                          onClick={() => setIsInboxDetailOpen(false)}
+                        >
+                          Close
+                        </button>
+                      </div>
                       <div className="asset-detail-header">
                         {selectedAssetDetail.mediaAvailable ? (
                           <AssetVideoPreview
@@ -1272,20 +1733,66 @@ export function App() {
                           <dd>{selectedAssetDetail.reviewStatus}</dd>
                         </div>
                       </dl>
+                      <div className="review-action-bar review-action-bar--compact">
+                        <div className="review-preset-group">
+                          <span className="panel-kicker">THUMBNAILS</span>
+                          <p className="muted">Pin, promote, or regenerate thumbnails without leaving Inbox.</p>
+                        </div>
+                        <div className="review-command-group">
+                          <button
+                            type="button"
+                            className="secondary-button"
+                            onClick={() => void regenerateInboxThumbnails()}
+                            disabled={isInboxSubmitting}
+                          >
+                            {isInboxSubmitting ? 'Updating...' : 'Regenerate non-primary'}
+                          </button>
+                        </div>
+                      </div>
                       <div className="thumbnail-strip">
                         {selectedAssetDetail?.sceneThumbnails.map((thumbnail) => (
-                          <figure key={thumbnail.id} className="scene-thumb">
-                            <img
-                              src={resolveApiUrl(thumbnail.imageUrl) ?? undefined}
-                              alt={thumbnail.id}
-                              loading="lazy"
-                            />
+                          <figure
+                            key={thumbnail.id}
+                            className={`scene-thumb ${thumbnail.isPrimary ? 'scene-thumb--primary' : ''}`}
+                          >
+                            <button
+                              type="button"
+                              className="scene-thumb__button"
+                              onClick={() => void makeInboxPrimaryThumbnail(thumbnail.id)}
+                              disabled={isInboxSubmitting}
+                            >
+                              <img
+                                src={resolveApiUrl(thumbnail.imageUrl) ?? undefined}
+                                alt={thumbnail.id}
+                                loading="lazy"
+                              />
+                            </button>
                             <figcaption>
                               <strong>{formatTimecode(thumbnail.timeMs)}</strong>
                               <span>
                                 {thumbnail.isPrimary ? 'Primary' : 'Scene'}
                                 {thumbnail.pinned ? ' / pinned' : ''}
                               </span>
+                              <div className="scene-thumb__actions">
+                                <button
+                                  type="button"
+                                  className="ghost-button"
+                                  onClick={() => void makeInboxPrimaryThumbnail(thumbnail.id)}
+                                  disabled={isInboxSubmitting || thumbnail.isPrimary}
+                                >
+                                  {thumbnail.isPrimary ? 'Primary' : 'Make primary'}
+                                </button>
+                                {!thumbnail.isPrimary ? (
+                                  <button
+                                    type="button"
+                                    className={`ghost-button ${thumbnail.pinned ? 'active' : ''}`}
+                                    onClick={() => void toggleInboxThumbnailPin(thumbnail.id)}
+                                    disabled={isInboxSubmitting}
+                                  >
+                                    {thumbnail.pinned ? 'Unpin' : 'Pin'}
+                                  </button>
+                                ) : null}
+                              </div>
                             </figcaption>
                           </figure>
                         ))}
@@ -1295,6 +1802,7 @@ export function App() {
                     <p className="muted">No asset selected.</p>
                   )}
                 </div>
+                ) : null}
               </div>
             </section>
           </>
@@ -1302,12 +1810,20 @@ export function App() {
 
         {section === 'review' ? (
           <section className="panel">
-              <div className="panel-heading">
-                <div>
-                  <span className="panel-kicker">REVIEW</span>
-                  <h3>Healthy new assets</h3>
-                </div>
+            <div className="panel-heading">
+              <div>
+                <span className="panel-kicker">REVIEW</span>
+                <h3>Healthy new assets</h3>
+              </div>
               <div className="panel-heading-actions">
+                <button
+                  type="button"
+                  className="secondary-button"
+                  onClick={() => setIsReviewDetailOpen((current) => !current)}
+                  disabled={!selectedReviewAsset}
+                >
+                  {isReviewDetailOpen ? 'Hide detail' : 'Open detail'}
+                </button>
                 <span className="pill">{formatCount(state.review.total)} items</span>
                 <PaginationControls
                   total={state.review.total}
@@ -1320,20 +1836,51 @@ export function App() {
               </div>
             </div>
             {sectionLoading.review ? <p className="section-loading">Loading review queue...</p> : null}
-              <div className="split-view">
-                <div className="asset-list">
+            <div
+              ref={reviewSplitViewRef}
+              className={`split-view split-view--drawer ${isReviewDetailOpen ? '' : 'split-view--drawer-closed'}`}
+              style={
+                isReviewDetailOpen
+                  ? ({ '--detail-pane-width': `${reviewDetailWidth}px` } as CSSProperties)
+                  : undefined
+              }
+            >
+              <div className="asset-list">
                 {state.review.assets.map((asset) => (
                   <AssetRow
                     key={asset.id}
                     asset={asset}
                     selected={selectedReviewAsset?.id === asset.id}
-                    onSelect={() => setSelectedReviewAssetId(asset.id)}
+                    onSelect={() => {
+                      setSelectedReviewAssetId(asset.id)
+                      setIsReviewDetailOpen(true)
+                    }}
                   />
                 ))}
-                </div>
-                <div className="asset-detail-panel">
+              </div>
+              {isReviewDetailOpen ? (
+                <div
+                  className={`split-view__resizer ${isResizingReviewDetail ? 'active' : ''}`}
+                  onMouseDown={() => setIsResizingReviewDetail(true)}
+                  role="separator"
+                  aria-orientation="vertical"
+                  aria-label="Resize detail pane"
+                />
+              ) : null}
+              {isReviewDetailOpen ? (
+                <div className="asset-detail-panel asset-detail-panel--drawer">
                   {selectedReviewAsset && selectedReviewAssetDetail ? (
                     <>
+                      <div className="drawer-toolbar">
+                        <span className="pill">{reviewDetailWidth}px</span>
+                        <button
+                          type="button"
+                          className="secondary-button"
+                          onClick={() => setIsReviewDetailOpen(false)}
+                        >
+                          Close
+                        </button>
+                      </div>
                       <div className="asset-detail-header">
                         {selectedReviewAssetDetail.mediaAvailable ? (
                           <AssetVideoPreview
@@ -1463,10 +2010,11 @@ export function App() {
                         ))}
                       </div>
                     </>
-                ) : (
-                  <p className="muted">No review asset selected.</p>
-                )}
-              </div>
+                  ) : (
+                    <p className="muted">No review asset selected.</p>
+                  )}
+                </div>
+              ) : null}
             </div>
           </section>
         ) : null}
@@ -1476,6 +2024,12 @@ export function App() {
             {sectionLoading.storage ? (
               <p className="section-loading">Loading storage configuration...</p>
             ) : null}
+            <section className="banner banner--subtle">
+              <div className="banner__content">
+                <strong>Manage roots first, then presets and folder scope</strong>
+                <span>Storage roots define destinations and sources. Folder selection controls what each input root scans.</span>
+              </div>
+            </section>
             <section className="summary-grid summary-grid--triple">
               <article className="summary-card">
                 <span className="summary-label">Storage roots</span>
@@ -1741,6 +2295,38 @@ export function App() {
                   </table>
                 </div>
               </article>
+
+              <article className="panel">
+                <div className="panel-heading">
+                  <div>
+                    <span className="panel-kicker">WATCH FOLDERS</span>
+                    <h3>Current watch scope</h3>
+                  </div>
+                  <span className="pill">{formatCount(state.storage?.watchFolders.length ?? 0)} active</span>
+                </div>
+                <div className="table-wrap">
+                  <table className="compact-table">
+                    <thead>
+                      <tr>
+                        <th>Name</th>
+                        <th>Root</th>
+                        <th>Path</th>
+                        <th>Mode</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {state.storage?.watchFolders.map((folder) => (
+                        <tr key={folder.id}>
+                          <td>{folder.area}</td>
+                          <td>{folder.storageRootName ?? folder.storageRootId}</td>
+                          <td className="asset-path">{folder.path}</td>
+                          <td>{folder.enabled ? folder.scanMode : 'Disabled'}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </article>
             </section>
 
             {folderSelectionRootId ? (
@@ -1758,6 +2344,9 @@ export function App() {
                     Close
                   </button>
                 </div>
+                <p className="muted section-note">
+                  Select specific folders for this input root, or use the whole root when the structure is stable.
+                </p>
                 <label className="checkbox-row">
                   <input
                     type="checkbox"
@@ -1786,7 +2375,7 @@ export function App() {
         {section === 'jobs' ? (
           <>
             {sectionLoading.jobs ? <p className="section-loading">Loading jobs...</p> : null}
-            <section className="summary-grid summary-grid--dual">
+            <section className="summary-grid">
               <article className="summary-card">
                 <span className="summary-label">Organization jobs</span>
                 <strong>{formatCount(state.jobs?.organizationJobs.length ?? 0)}</strong>
@@ -1795,6 +2384,73 @@ export function App() {
                 <span className="summary-label">Media jobs</span>
                 <strong>{formatCount(state.jobs?.mediaJobs.length ?? 0)}</strong>
               </article>
+              <article className="summary-card">
+                <span className="summary-label">Running now</span>
+                <strong>{formatCount(organizationJobSummary.running + mediaJobSummary.running)}</strong>
+              </article>
+              <article className="summary-card">
+                <span className="summary-label">Failed</span>
+                <strong>{formatCount(organizationJobSummary.failed + mediaJobSummary.failed)}</strong>
+              </article>
+            </section>
+
+            <section className="panel-grid panel-grid--dual">
+              <article className="panel">
+                <div className="panel-heading">
+                  <div>
+                    <span className="panel-kicker">QUEUE HEALTH</span>
+                    <h3>Execution overview</h3>
+                  </div>
+                </div>
+                <div className="job-summary-grid">
+                  <div className="job-summary-card">
+                    <span className="summary-label">Organization</span>
+                    <dl className="stat-list">
+                      <div><dt>Queued</dt><dd>{formatCount(organizationJobSummary.queued)}</dd></div>
+                      <div><dt>Running</dt><dd>{formatCount(organizationJobSummary.running)}</dd></div>
+                      <div><dt>Completed</dt><dd>{formatCount(organizationJobSummary.completed)}</dd></div>
+                      <div><dt>Failed</dt><dd>{formatCount(organizationJobSummary.failed)}</dd></div>
+                    </dl>
+                  </div>
+                  <div className="job-summary-card">
+                    <span className="summary-label">Media</span>
+                    <dl className="stat-list">
+                      <div><dt>Queued</dt><dd>{formatCount(mediaJobSummary.queued)}</dd></div>
+                      <div><dt>Running</dt><dd>{formatCount(mediaJobSummary.running)}</dd></div>
+                      <div><dt>Completed</dt><dd>{formatCount(mediaJobSummary.completed)}</dd></div>
+                      <div><dt>Failed</dt><dd>{formatCount(mediaJobSummary.failed)}</dd></div>
+                    </dl>
+                  </div>
+                </div>
+              </article>
+
+              <article className="panel">
+                <div className="panel-heading">
+                  <div>
+                    <span className="panel-kicker">RECENT FAILURES</span>
+                    <h3>Needs attention</h3>
+                  </div>
+                </div>
+                {recentJobFailures.length ? (
+                  <div className="issue-list">
+                    {recentJobFailures.map((job) => (
+                      <article key={`${job.queue}-${job.id}`} className="issue-card">
+                        <div className="issue-card__header">
+                          <span className="pill pill--failed">{job.queue}</span>
+                          <span className={jobStatusPillClass(job.status)}>{job.status}</span>
+                        </div>
+                        <strong>{job.assetId ?? job.id}</strong>
+                        <p className="muted">{job.errorMessage}</p>
+                        <span className="summary-label">
+                          {formatEpochMs(job.completedAtEpochMs ?? job.requestedAtEpochMs)}
+                        </span>
+                      </article>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="muted">No recent failures.</p>
+                )}
+              </article>
             </section>
 
             <section className="panel-grid panel-grid--dual">
@@ -1802,14 +2458,15 @@ export function App() {
                 <div className="panel-heading">
                   <div>
                     <span className="panel-kicker">ORGANIZATION</span>
-                    <h3>Organization jobs</h3>
+                    <h3>Recent organization jobs</h3>
                   </div>
+                  <span className="pill">{Math.min(state.jobs?.organizationJobs.length ?? 0, 100)} rows</span>
                 </div>
                 <div className="table-wrap">
-                  <table>
+                  <table className="compact-table">
                     <thead>
                       <tr>
-                        <th>Job</th>
+                        <th>Asset</th>
                         <th>Status</th>
                         <th>Requested</th>
                         <th>Error</th>
@@ -1818,9 +2475,9 @@ export function App() {
                     <tbody>
                       {state.jobs?.organizationJobs.slice(0, 100).map((job) => (
                         <tr key={job.id}>
-                          <td>{job.id}</td>
-                          <td>{job.status}</td>
-                          <td>{job.requestedAtEpochMs}</td>
+                          <td>{job.assetId ?? job.id}</td>
+                          <td><span className={jobStatusPillClass(job.status)}>{job.status}</span></td>
+                          <td>{formatEpochMs(job.requestedAtEpochMs)}</td>
                           <td>{job.errorMessage ?? '-'}</td>
                         </tr>
                       ))}
@@ -1833,14 +2490,15 @@ export function App() {
                 <div className="panel-heading">
                   <div>
                     <span className="panel-kicker">MEDIA</span>
-                    <h3>Media jobs</h3>
+                    <h3>Recent media jobs</h3>
                   </div>
+                  <span className="pill">{Math.min(state.jobs?.mediaJobs.length ?? 0, 100)} rows</span>
                 </div>
                 <div className="table-wrap">
-                  <table>
+                  <table className="compact-table">
                     <thead>
                       <tr>
-                        <th>Job</th>
+                        <th>Asset</th>
                         <th>Status</th>
                         <th>Requested</th>
                         <th>Error</th>
@@ -1849,9 +2507,9 @@ export function App() {
                     <tbody>
                       {state.jobs?.mediaJobs.slice(0, 100).map((job) => (
                         <tr key={job.id}>
-                          <td>{job.id}</td>
-                          <td>{job.status}</td>
-                          <td>{job.requestedAtEpochMs}</td>
+                          <td>{job.assetId ?? job.id}</td>
+                          <td><span className={jobStatusPillClass(job.status)}>{job.status}</span></td>
+                          <td>{formatEpochMs(job.requestedAtEpochMs)}</td>
                           <td>{job.errorMessage ?? '-'}</td>
                         </tr>
                       ))}

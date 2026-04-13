@@ -385,6 +385,10 @@ pub async fn run_server(config: ApiServerConfig) -> anyhow::Result<()> {
             "/api/v1/assets/{asset_id}/thumbnails/{thumbnail_id}/pin",
             post(toggle_thumbnail_pin),
         )
+        .route(
+            "/api/v1/assets/{asset_id}/thumbnails/regenerate",
+            post(regenerate_non_primary_thumbnails),
+        )
         .route("/api/v1/review-queue/{asset_id}/apply", post(apply_review_decision))
         .route("/api/v1/review-queue/{asset_id}/defer", post(defer_review_asset))
         .route("/api/v1/scan-jobs", post(start_scan_job))
@@ -1247,6 +1251,65 @@ async fn toggle_thumbnail_pin(
     let database = open_database(&state.app_data_dir)?;
     let result = toggle_thumbnail_pin_internal(&database, &asset_id, &thumbnail_id)?;
     Ok((StatusCode::OK, Json(result)))
+}
+
+async fn regenerate_non_primary_thumbnails(
+    State(state): State<ApiState>,
+    AxumPath(asset_id): AxumPath<String>,
+) -> Result<(StatusCode, Json<OperationResponse>), ApiError> {
+    let database = open_database(&state.app_data_dir)?;
+    let _ = find_asset(&database, &asset_id)?;
+    if !state.desktop_worker_executable.exists() {
+        return Err(ApiError::internal(format!(
+            "desktop worker executable was not found at {}",
+            state.desktop_worker_executable.display()
+        )));
+    }
+
+    let executable = state.desktop_worker_executable.clone();
+    let app_data_dir = state.app_data_dir.clone();
+    let asset_id_for_worker = asset_id.clone();
+
+    tokio::task::spawn_blocking(move || {
+        let output = Command::new(&executable)
+            .args([
+                "--worker-mode",
+                "regenerate-thumbnails",
+                "--app-data-dir",
+                &app_data_dir.to_string_lossy(),
+                "--asset-id",
+                &asset_id_for_worker,
+            ])
+            .output()
+            .map_err(|error| format!("failed to start regenerate-thumbnails worker: {error}"))?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            let detail = if !stderr.is_empty() { stderr } else { stdout };
+            Err(format!(
+                "thumbnail regeneration worker exited with {}{}",
+                output.status,
+                if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {detail}")
+                }
+            ))
+        }
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("thumbnail regeneration task failed: {error}")))?
+    .map_err(ApiError::internal)?;
+
+    Ok((
+        StatusCode::OK,
+        Json(OperationResponse {
+            accepted: true,
+            message: format!("Regenerated non-primary thumbnails for {asset_id}"),
+        }),
+    ))
 }
 
 async fn apply_review_decision(
