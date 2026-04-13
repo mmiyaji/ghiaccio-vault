@@ -1,0 +1,628 @@
+use std::env;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::Context;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use chrono::{Local, TimeZone};
+use ghiaccio_core::domain::{
+    AssetInstance, AssetInstanceStatus, MediaEnrichmentJobStatus, ReviewStatus, ScanSessionStatus,
+    VideoAsset, VideoMetadata,
+};
+use ghiaccio_db::{
+    AssetInstanceRepository, AssetRepository, DatabaseLocation, JobRepository,
+    MediaEnrichmentRepository, ScanSessionRepository, SqliteDatabase, StorageRepository,
+};
+use serde::Serialize;
+
+const API_VERSION: &str = "v1";
+
+#[derive(Clone)]
+pub struct ApiServerConfig {
+    pub app_data_dir: PathBuf,
+    pub bind_addr: SocketAddr,
+    pub desktop_worker_executable: PathBuf,
+}
+
+#[derive(Clone)]
+struct ApiState {
+    app_data_dir: PathBuf,
+    desktop_worker_executable: PathBuf,
+    scan_active: Arc<AtomicBool>,
+    media_active: Arc<AtomicBool>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HealthResponse {
+    status: &'static str,
+    api_version: &'static str,
+    app_data_dir: String,
+    desktop_worker_executable: String,
+    desktop_worker_available: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VersionResponse {
+    api_version: &'static str,
+    app_version: &'static str,
+    db_schema_version: Option<String>,
+    build_commit: Option<&'static str>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DashboardResponse {
+    storage_root_count: usize,
+    watch_folder_count: usize,
+    inbox_asset_count: usize,
+    review_asset_count: usize,
+    scan_summary: ScanSummaryResponse,
+    media_summary: MediaSummaryResponse,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanSummaryResponse {
+    status: String,
+    files_scanned: u64,
+    discovered_assets: u64,
+    changed_assets: u64,
+    unchanged_assets: u64,
+    missing_assets: u64,
+    enqueued_media_jobs: u64,
+    started_at: Option<String>,
+    completed_at: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaSummaryResponse {
+    queued: usize,
+    running: usize,
+    failed: usize,
+    succeeded: usize,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InboxResponse {
+    total: usize,
+    assets: Vec<InboxAssetResponse>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InboxAssetResponse {
+    id: String,
+    title: String,
+    path: String,
+    source_name: Option<String>,
+    file_size_bytes: Option<u64>,
+    imported_at: String,
+    duration: String,
+    resolution: String,
+    review_status: String,
+    metadata_status: String,
+    thumbnail_status: String,
+    media_health_status: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobsResponse {
+    organization_jobs: Vec<JobSummaryResponse>,
+    media_jobs: Vec<JobSummaryResponse>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobSummaryResponse {
+    id: String,
+    asset_id: Option<String>,
+    status: String,
+    requested_at_epoch_ms: u64,
+    started_at_epoch_ms: Option<u64>,
+    completed_at_epoch_ms: Option<u64>,
+    error_message: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperationResponse {
+    accepted: bool,
+    message: String,
+}
+
+#[derive(Debug)]
+struct ApiError {
+    status: StatusCode,
+    message: String,
+}
+
+impl ApiError {
+    fn internal(error: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: error.into(),
+        }
+    }
+
+    fn conflict(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            message: message.into(),
+        }
+    }
+
+    fn bad_request(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            message: message.into(),
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let body = Json(serde_json::json!({ "error": self.message }));
+        (self.status, body).into_response()
+    }
+}
+
+pub async fn run_server(config: ApiServerConfig) -> anyhow::Result<()> {
+    let state = ApiState {
+        app_data_dir: config.app_data_dir,
+        desktop_worker_executable: config.desktop_worker_executable,
+        scan_active: Arc::new(AtomicBool::new(false)),
+        media_active: Arc::new(AtomicBool::new(false)),
+    };
+
+    let router = Router::new()
+        .route("/health", get(health))
+        .route("/version", get(version))
+        .route("/api/v1/dashboard", get(dashboard))
+        .route("/api/v1/inbox", get(inbox))
+        .route("/api/v1/jobs", get(jobs))
+        .route("/api/v1/scan-jobs", post(start_scan_job))
+        .route("/api/v1/media-jobs/process-queue", post(start_media_job))
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind(config.bind_addr)
+        .await
+        .with_context(|| format!("failed to bind API server on {}", config.bind_addr))?;
+    axum::serve(listener, router)
+        .await
+        .context("API server stopped unexpectedly")
+}
+
+pub fn parse_config_from_env_and_args() -> anyhow::Result<ApiServerConfig> {
+    let mut host = env::var("GHIACCIO_API_HOST").unwrap_or_else(|_| "127.0.0.1".into());
+    let mut port = env::var("GHIACCIO_API_PORT")
+        .ok()
+        .and_then(|value| value.parse::<u16>().ok())
+        .unwrap_or(43121);
+    let mut app_data_dir = default_app_data_dir()?;
+
+    let mut args = env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--host" => {
+                let Some(value) = args.next() else {
+                    return Err(anyhow::anyhow!("missing value for --host"));
+                };
+                host = value;
+            }
+            "--port" => {
+                let Some(value) = args.next() else {
+                    return Err(anyhow::anyhow!("missing value for --port"));
+                };
+                port = value
+                    .parse::<u16>()
+                    .with_context(|| format!("invalid port: {value}"))?;
+            }
+            "--app-data-dir" => {
+                let Some(value) = args.next() else {
+                    return Err(anyhow::anyhow!("missing value for --app-data-dir"));
+                };
+                app_data_dir = PathBuf::from(value);
+            }
+            _ => {}
+        }
+    }
+
+    Ok(ApiServerConfig {
+        app_data_dir,
+        bind_addr: format!("{host}:{port}")
+            .parse()
+            .with_context(|| format!("invalid bind address: {host}:{port}"))?,
+        desktop_worker_executable: resolve_desktop_worker_executable()?,
+    })
+}
+
+fn default_app_data_dir() -> anyhow::Result<PathBuf> {
+    let appdata = env::var("APPDATA").context("APPDATA is not set")?;
+    Ok(PathBuf::from(appdata).join("com.ghiaccio.vault"))
+}
+
+fn resolve_desktop_worker_executable() -> anyhow::Result<PathBuf> {
+    if let Ok(value) = env::var("GHIACCIO_DESKTOP_WORKER_EXE") {
+        return Ok(PathBuf::from(value));
+    }
+
+    let current_exe = env::current_exe().context("failed to resolve current executable")?;
+    let file_name = if cfg!(windows) {
+        "ghiaccio-desktop.exe"
+    } else {
+        "ghiaccio-desktop"
+    };
+    Ok(current_exe
+        .parent()
+        .context("API executable has no parent directory")?
+        .join(file_name))
+}
+
+fn database_path(app_data_dir: &Path) -> PathBuf {
+    app_data_dir.join("ghiaccio-vault.sqlite3")
+}
+
+fn open_database(app_data_dir: &Path) -> Result<SqliteDatabase, ApiError> {
+    std::fs::create_dir_all(app_data_dir)
+        .map_err(|error| ApiError::internal(format!("failed to create app data dir: {error}")))?;
+    SqliteDatabase::open(&DatabaseLocation::new(database_path(app_data_dir)))
+        .map_err(|error| ApiError::internal(format!("failed to open sqlite database: {error}")))
+}
+
+async fn health(State(state): State<ApiState>) -> Json<HealthResponse> {
+    Json(HealthResponse {
+        status: "ok",
+        api_version: API_VERSION,
+        app_data_dir: state.app_data_dir.to_string_lossy().to_string(),
+        desktop_worker_executable: state.desktop_worker_executable.to_string_lossy().to_string(),
+        desktop_worker_available: state.desktop_worker_executable.exists(),
+    })
+}
+
+async fn version(State(state): State<ApiState>) -> Result<Json<VersionResponse>, ApiError> {
+    let database = open_database(&state.app_data_dir)?;
+    let db_schema_version = database
+        .connection()
+        .query_row(
+            "SELECT version FROM schema_migrations ORDER BY applied_at_epoch_ms DESC, version DESC LIMIT 1",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .ok();
+
+    Ok(Json(VersionResponse {
+        api_version: API_VERSION,
+        app_version: env!("CARGO_PKG_VERSION"),
+        db_schema_version,
+        build_commit: option_env!("GIT_COMMIT_HASH"),
+    }))
+}
+
+async fn dashboard(State(state): State<ApiState>) -> Result<Json<DashboardResponse>, ApiError> {
+    let database = open_database(&state.app_data_dir)?;
+    let storage_roots = database
+        .list_storage_roots()
+        .map_err(|error| ApiError::internal(format!("failed to load storage roots: {error}")))?;
+    let watch_folders = database
+        .list_watch_folders()
+        .map_err(|error| ApiError::internal(format!("failed to load watch folders: {error}")))?;
+    let assets = database
+        .list_inbox_assets()
+        .map_err(|error| ApiError::internal(format!("failed to load inbox assets: {error}")))?;
+    let latest_scan = database
+        .latest_scan_session()
+        .map_err(|error| ApiError::internal(format!("failed to load latest scan session: {error}")))?;
+    let media_jobs = database
+        .list_all_media_enrichment_jobs()
+        .map_err(|error| ApiError::internal(format!("failed to load media jobs: {error}")))?;
+
+    let review_asset_count = assets
+        .iter()
+        .filter(|asset| asset.review_status == ReviewStatus::New)
+        .count();
+    let scan_summary = latest_scan
+        .map(|scan| ScanSummaryResponse {
+            status: format!("{:?}", scan.status),
+            files_scanned: scan.files_scanned,
+            discovered_assets: scan.discovered_assets,
+            changed_assets: scan.changed_assets,
+            unchanged_assets: scan.unchanged_assets,
+            missing_assets: scan.missing_assets,
+            enqueued_media_jobs: scan.enqueued_media_jobs,
+            started_at: format_epoch_ms(Some(scan.started_at_epoch_ms)),
+            completed_at: format_epoch_ms(scan.completed_at_epoch_ms),
+        })
+        .unwrap_or(ScanSummaryResponse {
+            status: "Idle".into(),
+            files_scanned: 0,
+            discovered_assets: 0,
+            changed_assets: 0,
+            unchanged_assets: 0,
+            missing_assets: 0,
+            enqueued_media_jobs: 0,
+            started_at: None,
+            completed_at: None,
+        });
+    let media_summary = MediaSummaryResponse {
+        queued: media_jobs
+            .iter()
+            .filter(|job| job.status == MediaEnrichmentJobStatus::Queued)
+            .count(),
+        running: media_jobs
+            .iter()
+            .filter(|job| job.status == MediaEnrichmentJobStatus::Running)
+            .count(),
+        failed: media_jobs
+            .iter()
+            .filter(|job| job.status == MediaEnrichmentJobStatus::Failed)
+            .count(),
+        succeeded: media_jobs
+            .iter()
+            .filter(|job| job.status == MediaEnrichmentJobStatus::Succeeded)
+            .count(),
+    };
+
+    Ok(Json(DashboardResponse {
+        storage_root_count: storage_roots.len(),
+        watch_folder_count: watch_folders.len(),
+        inbox_asset_count: assets.len(),
+        review_asset_count,
+        scan_summary,
+        media_summary,
+    }))
+}
+
+async fn inbox(State(state): State<ApiState>) -> Result<Json<InboxResponse>, ApiError> {
+    let database = open_database(&state.app_data_dir)?;
+    let storage_roots = database
+        .list_storage_roots()
+        .map_err(|error| ApiError::internal(format!("failed to load storage roots: {error}")))?;
+    let assets = database
+        .list_inbox_assets()
+        .map_err(|error| ApiError::internal(format!("failed to load inbox assets: {error}")))?;
+
+    let assets = assets
+        .into_iter()
+        .map(|asset| {
+            let instances = database
+                .list_instances_for_asset(&asset.id)
+                .map_err(|error| ApiError::internal(format!("failed to load instances: {error}")))?;
+            Ok(map_inbox_asset(asset, &instances, &storage_roots))
+        })
+        .collect::<Result<Vec<_>, ApiError>>()?;
+
+    Ok(Json(InboxResponse {
+        total: assets.len(),
+        assets,
+    }))
+}
+
+async fn jobs(State(state): State<ApiState>) -> Result<Json<JobsResponse>, ApiError> {
+    let database = open_database(&state.app_data_dir)?;
+    let organization_jobs = database
+        .list_all_jobs()
+        .map_err(|error| ApiError::internal(format!("failed to load organization jobs: {error}")))?
+        .into_iter()
+        .map(|job| JobSummaryResponse {
+            id: job.id.0,
+            asset_id: Some(job.asset_id.0),
+            status: format!("{:?}", job.status),
+            requested_at_epoch_ms: job.requested_at_epoch_ms,
+            started_at_epoch_ms: None,
+            completed_at_epoch_ms: job.completed_at_epoch_ms,
+            error_message: job.error_message,
+        })
+        .collect();
+    let media_jobs = database
+        .list_all_media_enrichment_jobs()
+        .map_err(|error| ApiError::internal(format!("failed to load media jobs: {error}")))?
+        .into_iter()
+        .map(|job| JobSummaryResponse {
+            id: job.id.0,
+            asset_id: Some(job.asset_id.0),
+            status: format!("{:?}", job.status),
+            requested_at_epoch_ms: job.requested_at_epoch_ms,
+            started_at_epoch_ms: job.started_at_epoch_ms,
+            completed_at_epoch_ms: job.completed_at_epoch_ms,
+            error_message: job.error_message,
+        })
+        .collect();
+
+    Ok(Json(JobsResponse {
+        organization_jobs,
+        media_jobs,
+    }))
+}
+
+async fn start_scan_job(
+    State(state): State<ApiState>,
+) -> Result<(StatusCode, Json<OperationResponse>), ApiError> {
+    if state.scan_active.swap(true, Ordering::SeqCst) {
+        return Err(ApiError::conflict("scan worker is already starting"));
+    }
+
+    let database = open_database(&state.app_data_dir)?;
+    let watch_folders = database
+        .list_watch_folders()
+        .map_err(|error| ApiError::internal(format!("failed to load watch folders: {error}")))?;
+    if watch_folders.is_empty() {
+        state.scan_active.store(false, Ordering::SeqCst);
+        return Err(ApiError::bad_request("no watch folders are configured"));
+    }
+    if matches!(
+        database
+            .latest_scan_session()
+            .map_err(|error| ApiError::internal(format!("failed to load latest scan session: {error}")))?,
+        Some(session) if session.status == ScanSessionStatus::Running
+    ) {
+        state.scan_active.store(false, Ordering::SeqCst);
+        return Err(ApiError::conflict("scan session is already running"));
+    }
+
+    spawn_worker(&state, "scan", Arc::clone(&state.scan_active))?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(OperationResponse {
+            accepted: true,
+            message: "Started scan worker".into(),
+        }),
+    ))
+}
+
+async fn start_media_job(
+    State(state): State<ApiState>,
+) -> Result<(StatusCode, Json<OperationResponse>), ApiError> {
+    if state.media_active.swap(true, Ordering::SeqCst) {
+        return Err(ApiError::conflict("media worker is already starting"));
+    }
+
+    let database = open_database(&state.app_data_dir)?;
+    let pending_jobs = database
+        .list_pending_media_enrichment_jobs()
+        .map_err(|error| ApiError::internal(format!("failed to load media jobs: {error}")))?;
+    if pending_jobs.is_empty() {
+        state.media_active.store(false, Ordering::SeqCst);
+        return Err(ApiError::bad_request("no queued media jobs"));
+    }
+    if pending_jobs
+        .iter()
+        .any(|job| job.status == MediaEnrichmentJobStatus::Running)
+    {
+        state.media_active.store(false, Ordering::SeqCst);
+        return Err(ApiError::conflict("media enrichment is already running"));
+    }
+
+    spawn_worker(&state, "media", Arc::clone(&state.media_active))?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(OperationResponse {
+            accepted: true,
+            message: "Started media worker".into(),
+        }),
+    ))
+}
+
+fn spawn_worker(
+    state: &ApiState,
+    mode: &'static str,
+    active_flag: Arc<AtomicBool>,
+) -> Result<(), ApiError> {
+    if !state.desktop_worker_executable.exists() {
+        active_flag.store(false, Ordering::SeqCst);
+        return Err(ApiError::internal(format!(
+            "desktop worker executable was not found at {}",
+            state.desktop_worker_executable.display()
+        )));
+    }
+
+    let mut child = Command::new(&state.desktop_worker_executable)
+        .args([
+            "--worker-mode",
+            mode,
+            "--app-data-dir",
+            &state.app_data_dir.to_string_lossy(),
+        ])
+        .spawn()
+        .map_err(|error| ApiError::internal(format!("failed to start {mode} worker: {error}")))?;
+
+    tokio::spawn(async move {
+        let _ = child.wait();
+        active_flag.store(false, Ordering::SeqCst);
+    });
+
+    Ok(())
+}
+
+fn map_inbox_asset(
+    asset: VideoAsset,
+    instances: &[AssetInstance],
+    storage_roots: &[ghiaccio_core::domain::StorageRoot],
+) -> InboxAssetResponse {
+    let preferred_instance = instances
+        .iter()
+        .find(|instance| matches!(instance.status, AssetInstanceStatus::Present))
+        .or_else(|| instances.first());
+    let title = preferred_instance
+        .and_then(|instance| {
+            instance
+                .path
+                .file_name()
+                .and_then(|value| value.to_str())
+                .map(ToOwned::to_owned)
+        })
+        .unwrap_or_else(|| asset.id.0.clone());
+    let path = preferred_instance
+        .map(|instance| instance.path.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let source_name = preferred_instance.and_then(|instance| {
+        storage_roots
+            .iter()
+            .find(|root| root.id == instance.storage_root_id)
+            .map(|root| root.name.clone())
+    });
+
+    InboxAssetResponse {
+        id: asset.id.0,
+        title,
+        path,
+        source_name,
+        file_size_bytes: preferred_instance.map(|instance| instance.file_size_bytes),
+        imported_at: format_epoch_ms(Some(asset.imported_at_epoch_ms)).unwrap_or_else(|| "-".into()),
+        duration: format_duration(&asset.metadata),
+        resolution: format_resolution(&asset.metadata),
+        review_status: format!("{:?}", asset.review_status),
+        metadata_status: format!("{:?}", asset.metadata_status),
+        thumbnail_status: format!("{:?}", asset.thumbnail_status),
+        media_health_status: format!("{:?}", asset.media_health_status),
+    }
+}
+
+fn format_duration(metadata: &Option<VideoMetadata>) -> String {
+    let duration_ms = metadata.as_ref().and_then(|value| value.duration_ms);
+    let Some(duration_ms) = duration_ms else {
+        return "Unknown".into();
+    };
+    let total_seconds = duration_ms / 1000;
+    let hours = total_seconds / 3600;
+    let minutes = (total_seconds % 3600) / 60;
+    let seconds = total_seconds % 60;
+    format!("{hours:02}:{minutes:02}:{seconds:02}")
+}
+
+fn format_resolution(metadata: &Option<VideoMetadata>) -> String {
+    metadata
+        .as_ref()
+        .and_then(|metadata| metadata.width.zip(metadata.height))
+        .map(|(width, height)| format!("{width}x{height}"))
+        .unwrap_or_else(|| "Unknown".into())
+}
+
+fn format_epoch_ms(value: Option<u64>) -> Option<String> {
+    value.and_then(|epoch_ms| {
+        Local
+            .timestamp_millis_opt(epoch_ms as i64)
+            .single()
+            .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string())
+    })
+}
+
+#[allow(dead_code)]
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_millis() as u64)
+        .unwrap_or(0)
+}

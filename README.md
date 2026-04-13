@@ -8,6 +8,7 @@ Primary project brief for future sessions:
 
 - [docs/project-brief.md](/C:/Users/mail/Documents/git/ghiaccio-vault/docs/project-brief.md)
 - [docs/scan-strategy.md](/C:/Users/mail/Documents/git/ghiaccio-vault/docs/scan-strategy.md)
+- [docs/client-server-architecture.md](/C:/Users/mail/Documents/git/ghiaccio-vault/docs/client-server-architecture.md)
 
 This brief also contains the current UI design policy. Future sessions should follow that before changing dashboard styling.
 Use the scan strategy document before changing inventory scan, thumbnail generation, progress reporting, or cancellation behavior.
@@ -41,6 +42,12 @@ Node.js is required for the future Tauri frontend. On this machine `pnpm` may ne
 
 ```powershell
 pnpm.cmd --version
+```
+
+To run the new local API server during architecture migration:
+
+```powershell
+pnpm.cmd api:dev
 ```
 
 If an older `cargo` is present earlier on `PATH`, the desktop app scripts force `C:\Users\mail\.cargo\bin` to the front so Tauri uses the `rustup`-managed toolchain.
