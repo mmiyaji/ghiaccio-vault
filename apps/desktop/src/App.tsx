@@ -10,6 +10,7 @@ import {
   type BootstrapState,
   type DashboardData,
   type DashboardPreset,
+  type FolderTreeNode,
   type InboxAssetRow,
   type InboxPageData,
   type InboxHealthFilter,
@@ -84,11 +85,31 @@ function formatEta(seconds: number | null | undefined) {
   return `ETA 約${remainingSeconds}秒`
 }
 
+function workflowTitle(section: Section) {
+  switch (section) {
+    case 'storage':
+      return '1-2. Folder Setup'
+    case 'presets':
+      return '3. Rules'
+    case 'dashboard':
+      return '4. Scan'
+    case 'inbox':
+      return 'Scanned Assets'
+    case 'review':
+      return '5. Sorting Review'
+    default:
+      return ''
+  }
+}
+
+void sectionTitle
+
 function App() {
   const [summary, setSummary] = useState('Connecting to desktop shell...')
   const [bootstrap, setBootstrap] = useState<BootstrapState | null>(null)
   const [dashboard, setDashboard] = useState<DashboardData | null>(null)
   const [configuration, setConfiguration] = useState<StorageConfigurationData | null>(null)
+  const [loadError, setLoadError] = useState<string | null>(null)
   const [inboxAssets, setInboxAssets] = useState<InboxAssetRow[]>([])
   const [inboxPresets, setInboxPresets] = useState<DashboardPreset[]>([])
   const [inboxSources, setInboxSources] = useState<InboxSourceOption[]>([])
@@ -111,6 +132,13 @@ function App() {
   const [isSidebarDrawerOpen, setIsSidebarDrawerOpen] = useState(false)
   const [storageRootForm, setStorageRootForm] = useState(initialStorageRootForm)
   const [watchFolderForm, setWatchFolderForm] = useState(initialWatchFolderForm)
+  const [editingStorageRootId, setEditingStorageRootId] = useState<string | null>(null)
+  const [editingWatchFolderId, setEditingWatchFolderId] = useState<string | null>(null)
+  const [folderPickerRootId, setFolderPickerRootId] = useState<string | null>(null)
+  const [folderTree, setFolderTree] = useState<FolderTreeNode[]>([])
+  const [selectedFolderPaths, setSelectedFolderPaths] = useState<string[]>([])
+  const [includeEntireRoot, setIncludeEntireRoot] = useState(false)
+  const [isLoadingFolderTree, setIsLoadingFolderTree] = useState(false)
   const [presetForm, setPresetForm] = useState(initialPresetForm)
   const [message, setMessage] = useState('')
   const [isScanning, setIsScanning] = useState(false)
@@ -135,24 +163,53 @@ function App() {
   const inboxRequestIdRef = useRef(0)
 
   async function refreshShellState() {
-    const [summaryText, bootstrapState, dashboardData, configData, mediaToolsConfig] =
-      await Promise.all([
-        invokeCommand<string>('app_summary').catch(() => 'Web preview mode active.'),
-        invokeCommand<BootstrapState>('bootstrap_storage_state').catch(() => null),
-        invokeCommand<DashboardData>('dashboard_data').catch(() => null),
-        invokeCommand<StorageConfigurationData>('storage_configuration').catch(() => null),
-        invokeCommand<MediaToolsConfig>('media_tools_configuration').catch(
-          () => initialMediaToolsForm,
-        ),
-      ])
+    const results = await Promise.allSettled([
+      invokeCommand<string>('app_summary'),
+      invokeCommand<BootstrapState>('bootstrap_storage_state'),
+      invokeCommand<DashboardData>('dashboard_data'),
+      invokeCommand<StorageConfigurationData>('storage_configuration'),
+      invokeCommand<MediaToolsConfig>('media_tools_configuration'),
+    ])
 
-    setSummary(summaryText)
-    setBootstrap(bootstrapState)
-    setDashboard(dashboardData)
-    setConfiguration(configData)
-    setMediaTools(mediaToolsConfig)
+    const errors: string[] = []
 
-    const firstStorageRootId = configData?.storageRoots[0]?.id ?? ''
+    if (results[0].status === 'fulfilled') {
+      setSummary(results[0].value)
+    } else {
+      setSummary('Desktop shell is unavailable.')
+      errors.push(`app_summary: ${String(results[0].reason)}`)
+    }
+
+    if (results[1].status === 'fulfilled') {
+      setBootstrap(results[1].value)
+    } else {
+      errors.push(`bootstrap_storage_state: ${String(results[1].reason)}`)
+    }
+
+    if (results[2].status === 'fulfilled') {
+      setDashboard(results[2].value)
+    } else {
+      errors.push(`dashboard_data: ${String(results[2].reason)}`)
+    }
+
+    let nextConfiguration: StorageConfigurationData | null = configuration
+    if (results[3].status === 'fulfilled') {
+      nextConfiguration = results[3].value
+      setConfiguration(results[3].value)
+    } else {
+      errors.push(`storage_configuration: ${String(results[3].reason)}`)
+    }
+
+    if (results[4].status === 'fulfilled') {
+      setMediaTools(results[4].value)
+    } else {
+      setMediaTools(initialMediaToolsForm)
+      errors.push(`media_tools_configuration: ${String(results[4].reason)}`)
+    }
+
+    setLoadError(errors.length > 0 ? errors.join('\n') : null)
+
+    const firstStorageRootId = nextConfiguration?.storageRoots[0]?.id ?? ''
     if (!watchFolderForm.storageRootId && firstStorageRootId) {
       setWatchFolderForm((current) => ({ ...current, storageRootId: firstStorageRootId }))
     }
@@ -350,23 +407,155 @@ function App() {
 
   async function submitStorageRoot() {
     const result = await invokeCommand<OperationResult>('add_storage_root', {
-      input: storageRootForm,
+      input: { ...storageRootForm, id: editingStorageRootId ?? undefined },
     })
     setMessage(result.message)
+    setEditingStorageRootId(null)
     setStorageRootForm(initialStorageRootForm)
     await refreshAll()
   }
 
   async function submitWatchFolder() {
     const result = await invokeCommand<OperationResult>('add_watch_folder', {
-      input: watchFolderForm,
+      input: { ...watchFolderForm, id: editingWatchFolderId ?? undefined },
     })
     setMessage(result.message)
+    setEditingWatchFolderId(null)
     setWatchFolderForm((current) => ({
       ...initialWatchFolderForm,
       storageRootId: current.storageRootId,
     }))
     await refreshAll()
+  }
+
+  function editStorageRoot(id: string) {
+    const root = configuration?.storageRoots.find((item) => item.id === id)
+    if (!root) return
+    setEditingStorageRootId(id)
+    setStorageRootForm({
+      name: root.name,
+      path: root.path,
+      storageType: root.storageType,
+      role: root.role,
+      availability: root.availability,
+      writable: root.writable,
+    })
+  }
+
+  function cancelStorageRootEdit() {
+    setEditingStorageRootId(null)
+    setStorageRootForm(initialStorageRootForm)
+  }
+
+  async function removeStorageRoot(id: string) {
+    try {
+      const result = await invokeCommand<OperationResult>('delete_storage_root', {
+        input: { id },
+      })
+      setMessage(result.message)
+      if (editingStorageRootId === id) {
+        cancelStorageRootEdit()
+      }
+      await refreshAll()
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : String(error))
+    }
+  }
+
+  function editWatchFolder(id: string) {
+    const folder = configuration?.watchFolders.find((item) => item.id === id)
+    if (!folder) return
+    setEditingWatchFolderId(id)
+    setWatchFolderForm({
+      name: folder.id.replace(/^watch-/, ''),
+      storageRootId: folder.storageRootId,
+      path: folder.path,
+      area: folder.area,
+      scanMode: folder.scanMode,
+      enabled: folder.enabled,
+    })
+  }
+
+  function cancelWatchFolderEdit() {
+    setEditingWatchFolderId(null)
+    setWatchFolderForm((current) => ({
+      ...initialWatchFolderForm,
+      storageRootId: current.storageRootId,
+    }))
+  }
+
+  async function openFolderPicker(storageRootId: string) {
+    setFolderPickerRootId(storageRootId)
+    const selected = (configuration?.watchFolders ?? [])
+      .filter((folder) => folder.storageRootId === storageRootId && folder.area === 'Inbox')
+      .map((folder) => folder.path)
+    const root = configuration?.storageRoots.find((item) => item.id === storageRootId)
+    const includesRoot = !!root && selected.some((path) => path === root.path)
+    setIncludeEntireRoot(includesRoot)
+    setSelectedFolderPaths(
+      !root
+        ? []
+        : selected
+            .filter((path) => path !== root.path)
+            .map((path) => path.replace(`${root.path}\\`, '').replace(`${root.path}/`, '')),
+    )
+    setIsLoadingFolderTree(true)
+    try {
+      const result = await invokeCommand<FolderTreeNode[]>('storage_root_folder_tree', {
+        input: { storageRootId },
+      })
+      setFolderTree(result)
+    } finally {
+      setIsLoadingFolderTree(false)
+    }
+  }
+
+  function closeFolderPicker() {
+    setFolderPickerRootId(null)
+    setFolderTree([])
+    setSelectedFolderPaths([])
+    setIncludeEntireRoot(false)
+  }
+
+  function toggleFolderSelection(relativePath: string) {
+    setSelectedFolderPaths((current) =>
+      current.includes(relativePath)
+        ? current.filter((value) => value !== relativePath)
+        : [...current, relativePath],
+    )
+  }
+
+  async function saveFolderPicker() {
+    if (!folderPickerRootId) return
+    try {
+      const result = await invokeCommand<OperationResult>('save_storage_root_folder_selection', {
+        input: {
+          storageRootId: folderPickerRootId,
+          includeRoot: includeEntireRoot,
+          selectedRelativePaths: selectedFolderPaths,
+        },
+      })
+      setMessage(result.message)
+      await refreshAll()
+      closeFolderPicker()
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : String(error))
+    }
+  }
+
+  async function removeWatchFolder(id: string) {
+    try {
+      const result = await invokeCommand<OperationResult>('delete_watch_folder', {
+        input: { id },
+      })
+      setMessage(result.message)
+      if (editingWatchFolderId === id) {
+        cancelWatchFolderEdit()
+      }
+      await refreshAll()
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : String(error))
+    }
   }
 
   async function submitPreset() {
@@ -542,6 +731,8 @@ function App() {
       if (selectedReviewAsset?.id === targetAssetId) {
         setSelectedReviewAssetDetail(detail)
       }
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : String(error))
     } finally {
       setIsRegeneratingMedia(false)
       setRegenerationMessage(null)
@@ -606,6 +797,28 @@ function App() {
     }
   }
 
+  async function toggleThumbnailPin(thumbnailId: string) {
+    const targetAssetId = section === 'review' ? selectedReviewAsset?.id : selectedAsset?.id
+    if (!targetAssetId) return
+    try {
+      const result = await invokeCommand<OperationResult>('toggle_thumbnail_pin', {
+        input: { assetId: targetAssetId, thumbnailId },
+      })
+      setMessage(result.message)
+      const detail = await invokeCommand<AssetDetailData>('asset_detail', {
+        input: { assetId: targetAssetId },
+      }).catch(() => null)
+      if (selectedAsset?.id === targetAssetId) {
+        setSelectedAssetDetail(detail)
+      }
+      if (selectedReviewAsset?.id === targetAssetId) {
+        setSelectedReviewAssetDetail(detail)
+      }
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : String(error))
+    }
+  }
+
   async function generateThumbnailAt(timeSeconds: number) {
     const targetAssetId = section === 'review' ? selectedReviewAsset?.id : selectedAsset?.id
     if (!targetAssetId) return
@@ -621,6 +834,17 @@ function App() {
     }
     if (selectedReviewAsset?.id === targetAssetId) {
       setSelectedReviewAssetDetail(detail)
+    }
+  }
+
+  async function openInExternalPlayer(assetId: string) {
+    try {
+      const result = await invokeCommand<OperationResult>('open_in_external_player', {
+        input: { assetId },
+      })
+      setMessage(result.message)
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : String(error))
     }
   }
 
@@ -663,6 +887,28 @@ function App() {
     if (!isSidebarPinned) {
       closeSidebarDrawer()
     }
+  }
+
+  function renderSectionFallback(title: string) {
+    return (
+      <section className="panel">
+        <div className="section-heading">
+          <div>
+            <span className="panel-kicker">読み込み状態</span>
+            <h2>{title}</h2>
+          </div>
+        </div>
+        <p className="panel-copy">
+          データを読み込めませんでした。接続状態を確認してから読み直してください。
+        </p>
+        {loadError ? <pre className="status-card">{loadError}</pre> : null}
+        <div className="sidebar-actions">
+          <button type="button" className="button secondary" onClick={() => void refreshAll()}>
+            読み直し
+          </button>
+        </div>
+      </section>
+    )
   }
 
   return (
@@ -744,36 +990,41 @@ function App() {
         <nav className="sidebar-nav" aria-label="主ナビゲーション">
           <button
             type="button"
-            className={`nav-item ${section === 'dashboard' ? 'active' : ''}`}
-            onClick={() => handleSectionChange('dashboard')}
+            aria-label="1-2. Folder Setup"
+            className={`nav-item ${section === 'storage' ? 'active' : ''}`}
+            onClick={() => handleSectionChange('storage')}
           >
             ダッシュボード
           </button>
           <button
             type="button"
-            className={`nav-item ${section === 'review' ? 'active' : ''}`}
-            onClick={() => handleSectionChange('review')}
+            aria-label="3. Rules"
+            className={`nav-item ${section === 'presets' ? 'active' : ''}`}
+            onClick={() => handleSectionChange('presets')}
           >
             順送りレビュー
           </button>
           <button
             type="button"
-            className={`nav-item ${section === 'inbox' ? 'active' : ''}`}
-            onClick={() => handleSectionChange('inbox')}
+            aria-label="4. Scan"
+            className={`nav-item ${section === 'dashboard' ? 'active' : ''}`}
+            onClick={() => handleSectionChange('dashboard')}
           >
             未整理一覧
           </button>
           <button
             type="button"
-            className={`nav-item ${section === 'storage' ? 'active' : ''}`}
-            onClick={() => handleSectionChange('storage')}
+            aria-label="Scanned Assets"
+            className={`nav-item ${section === 'inbox' ? 'active' : ''}`}
+            onClick={() => handleSectionChange('inbox')}
           >
             保管場所と取り込み設定
           </button>
           <button
             type="button"
-            className={`nav-item ${section === 'presets' ? 'active' : ''}`}
-            onClick={() => handleSectionChange('presets')}
+            aria-label="5. Sorting Review"
+            className={`nav-item ${section === 'review' ? 'active' : ''}`}
+            onClick={() => handleSectionChange('review')}
           >
             整理ルール
           </button>
@@ -864,12 +1115,16 @@ function App() {
             ) : null}
             <div className="app-topbar__titles">
               <span className="panel-kicker">作業画面</span>
-              <strong>{sectionTitle(section)}</strong>
+              <strong>{workflowTitle(section)}</strong>
             </div>
           </div>
         </header>
 
-        {section === 'dashboard' && dashboard ? <DashboardSection dashboard={dashboard} /> : null}
+        {section === 'dashboard'
+          ? dashboard
+            ? <DashboardSection dashboard={dashboard} />
+            : renderSectionFallback('ダッシュボードを読み込めません')
+          : null}
         {section === 'review' ? (
           <ReviewSection
             assets={reviewAssets}
@@ -882,34 +1137,62 @@ function App() {
             onSelectAsset={setSelectedReviewAssetId}
             onApplyDecision={applyReviewDecision}
             onDeferAsset={deferReviewAsset}
+            onOpenInExternalPlayer={openInExternalPlayer}
             onRegenerateNonPrimaryRandom={regenerateNonPrimaryRandom}
             onGenerateThumbnailAt={generateThumbnailAt}
+            onToggleThumbnailPin={toggleThumbnailPin}
           />
         ) : null}
-        {section === 'storage' && configuration ? (
-          <StorageSection
-            configuration={configuration}
-            storageRootForm={storageRootForm}
-            watchFolderForm={watchFolderForm}
-            mediaTools={mediaTools}
-            onStorageRootFormChange={setStorageRootForm}
-            onWatchFolderFormChange={setWatchFolderForm}
-            onMediaToolsChange={setMediaTools}
-            onSubmitStorageRoot={submitStorageRoot}
-            onSubmitWatchFolder={submitWatchFolder}
-            onSaveMediaTools={saveMediaTools}
-            onDownloadMediaTools={downloadMediaTools}
-          />
-        ) : null}
-        {section === 'presets' && configuration ? (
-          <PresetsSection
-            configuration={configuration}
-            presetForm={presetForm}
-            storageRoots={storageRoots}
-            onPresetFormChange={setPresetForm}
-            onSubmitPreset={submitPreset}
-          />
-        ) : null}
+        {section === 'storage'
+          ? configuration
+            ? (
+              <StorageSection
+                configuration={configuration}
+                storageRootForm={storageRootForm}
+                watchFolderForm={watchFolderForm}
+                mediaTools={mediaTools}
+                folderPickerRootId={folderPickerRootId}
+                folderTree={folderTree}
+                selectedFolderPaths={selectedFolderPaths}
+                includeEntireRoot={includeEntireRoot}
+                isLoadingFolderTree={isLoadingFolderTree}
+                editingStorageRootId={editingStorageRootId}
+                editingWatchFolderId={editingWatchFolderId}
+                onStorageRootFormChange={setStorageRootForm}
+                onWatchFolderFormChange={setWatchFolderForm}
+                onMediaToolsChange={setMediaTools}
+                onSubmitStorageRoot={submitStorageRoot}
+                onSubmitWatchFolder={submitWatchFolder}
+                onEditStorageRoot={editStorageRoot}
+                onDeleteStorageRoot={removeStorageRoot}
+                onCancelStorageRootEdit={cancelStorageRootEdit}
+                onEditWatchFolder={editWatchFolder}
+                onDeleteWatchFolder={removeWatchFolder}
+                onCancelWatchFolderEdit={cancelWatchFolderEdit}
+                onSaveMediaTools={saveMediaTools}
+                onDownloadMediaTools={downloadMediaTools}
+                onOpenFolderPicker={openFolderPicker}
+                onCloseFolderPicker={closeFolderPicker}
+                onToggleFolderSelection={toggleFolderSelection}
+                onIncludeEntireRootChange={setIncludeEntireRoot}
+                onSaveFolderPicker={saveFolderPicker}
+              />
+            )
+            : renderSectionFallback('保管場所と取り込み設定を読み込めません')
+          : null}
+        {section === 'presets'
+          ? configuration
+            ? (
+              <PresetsSection
+                configuration={configuration}
+                presetForm={presetForm}
+                storageRoots={storageRoots}
+                onPresetFormChange={setPresetForm}
+                onSubmitPreset={submitPreset}
+              />
+            )
+            : renderSectionFallback('整理ルールを読み込めません')
+          : null}
         {section === 'inbox' ? (
           <InboxSection
             assets={inboxAssets}
@@ -948,6 +1231,7 @@ function App() {
             onRegenerateNonPrimaryRandom={regenerateNonPrimaryRandom}
             onSelectPrimaryThumbnail={selectPrimaryThumbnail}
             onGenerateThumbnailAt={generateThumbnailAt}
+            onToggleThumbnailPin={toggleThumbnailPin}
             onLoadMore={() => void refreshInboxPage(false)}
             isRegenerating={isRegeneratingMedia}
             regenerationMessage={regenerationMessage}

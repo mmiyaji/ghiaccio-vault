@@ -1,4 +1,4 @@
-import { convertFileSrc, invoke } from '@tauri-apps/api/core'
+﻿import { convertFileSrc, invoke } from '@tauri-apps/api/core'
 
 type JobStatus = 'Queued' | 'Running' | 'Failed' | 'Succeeded'
 type ActionKind = 'Move' | 'Copy'
@@ -9,6 +9,8 @@ type MockStorageRoot = {
   role: string
   storageType: string
   availability: string
+  effectiveAvailability?: string
+  availabilityNote?: string | null
   writable: boolean
   path: string
 }
@@ -20,6 +22,8 @@ type MockWatchFolder = {
   area: string
   scanMode: string
   enabled: boolean
+  effectiveAvailability?: string
+  availabilityNote?: string | null
   path: string
 }
 
@@ -43,6 +47,7 @@ type MockAsset = {
   sourceDetail: string
   sourceKey: string
   path: string
+  fileAvailable: boolean
   thumbnailPath: string | null
   duration: string
   importedAtEpochMs: number
@@ -68,6 +73,8 @@ type MockSceneThumbnail = {
   timeMs: number | null
   isPrimary: boolean
   source: 'Auto' | 'UserSelected'
+  pinned: boolean
+  generatedAtEpochMs: number
 }
 
 type MockJob = {
@@ -98,7 +105,34 @@ type MockState = {
   mediaTools: {
     ffmpegPath: string
     ffprobePath: string
+    ffmpegVersion?: string | null
+    ffprobeVersion?: string | null
   }
+}
+
+type FolderTreeNode = {
+  name: string
+  fullPath: string
+  relativePath: string
+  children: FolderTreeNode[]
+}
+
+function buildMockFolderTree(rootPath: string, children: Record<string, unknown>): FolderTreeNode[] {
+  return Object.entries(children).map(([name, nested]) => {
+    const fullPath = `${rootPath}/${name}`
+    return {
+      name,
+      fullPath,
+      relativePath: fullPath.replace(`${rootPath}/`, ''),
+      children:
+        nested && typeof nested === 'object'
+          ? buildMockFolderTree(fullPath, nested as Record<string, unknown>).map((child) => ({
+              ...child,
+              relativePath: child.fullPath.replace(`${rootPath}/`, ''),
+            }))
+          : [],
+    }
+  })
 }
 
 function placeholderThumbnail(label: string, tone: 'default' | 'success' = 'default') {
@@ -132,6 +166,8 @@ function createInitialState(): MockState {
       role: 'InboxSource',
       storageType: 'Local',
       availability: 'Online',
+      effectiveAvailability: 'Disconnected',
+      availabilityNote: '外付けストレージが未接続か、ドライブレターまたはボリューム名が変わりました',
       writable: true,
       path: 'C:/mock/capture/drop',
     },
@@ -172,6 +208,8 @@ function createInitialState(): MockState {
       area: 'Inbox',
       scanMode: 'Watch',
       enabled: true,
+      effectiveAvailability: 'Disconnected',
+      availabilityNote: '外付けストレージが未接続か、ドライブレターまたはボリューム名が変わりました',
       path: 'C:/mock/capture/drop',
     },
   ]
@@ -191,7 +229,7 @@ function createInitialState(): MockState {
     },
     {
       id: 'preset-favorite-copy',
-      name: 'お気に入り控え付き整理',
+      name: 'お気に入りを別保管しながら整理',
       action: 'Move',
       targetStorageRootId: 'root-library',
       target: 'Library',
@@ -217,6 +255,7 @@ function createInitialState(): MockState {
       sourceDetail: sourceName === 'NAS Incoming' ? 'incoming' : 'drop',
       sourceKey: sourceName === 'NAS Incoming' ? 'watch-nas-incoming' : 'watch-capture-drop',
       path: `C:/mock/${sourceName === 'NAS Incoming' ? 'nas/incoming' : 'capture/drop'}/clip-${String(assetNumber).padStart(3, '0')}.mp4`,
+      fileAvailable: true,
       thumbnailPath: placeholderThumbnail(`clip-${String(assetNumber).padStart(3, '0')}`),
       duration: `${durationMinutes}:${durationSeconds}`,
       importedAtEpochMs,
@@ -246,6 +285,8 @@ function createInitialState(): MockState {
       timeMs: (index + 1) * 30_000,
       isPrimary: index === primaryIndex,
       source: 'Auto' as const,
+      pinned: false,
+      generatedAtEpochMs: Date.now() + index,
     }))
   })
 
@@ -276,6 +317,8 @@ function createInitialState(): MockState {
     mediaTools: {
       ffmpegPath: '',
       ffprobePath: '',
+      ffmpegVersion: null,
+      ffprobeVersion: null,
     },
   }
 }
@@ -292,8 +335,9 @@ function dashboardPayload() {
       name: folder.storageRootName,
       path: folder.path,
       mode: folder.scanMode,
-      status: 'Online',
-      assets: '初回スキャン待ち',
+      status: folder.effectiveAvailability ?? 'Online',
+      note: folder.availabilityNote ?? null,
+      assets: folder.enabled ? '初回スキャン待ち' : '無効',
     })),
     storageTargets: mockState.storageRoots
       .filter((root) => root.role !== 'InboxSource')
@@ -302,7 +346,9 @@ function dashboardPayload() {
         name: root.name,
         note: root.role,
         path: root.path,
-        policy: root.role === 'FavoritesBackup' ? 'コピー' : '移動',
+        policy: root.role === 'FavoritesBackup' ? 'コピー保管' : '移動',
+        status: root.effectiveAvailability ?? root.availability,
+        statusNote: root.availabilityNote ?? null,
       })),
     presets: mockState.presets.map((preset) => ({
       id: preset.id,
@@ -327,15 +373,21 @@ function dashboardPayload() {
     },
   }
 }
-
 function configurationPayload() {
   return {
-    storageRoots: mockState.storageRoots,
-    watchFolders: mockState.watchFolders,
+    storageRoots: mockState.storageRoots.map((root) => ({
+      ...root,
+      effectiveAvailability: root.effectiveAvailability ?? root.availability,
+      availabilityNote: root.availabilityNote ?? null,
+    })),
+    watchFolders: mockState.watchFolders.map((folder) => ({
+      ...folder,
+      effectiveAvailability: folder.effectiveAvailability ?? 'Online',
+      availabilityNote: folder.availabilityNote ?? null,
+    })),
     presets: mockState.presets,
   }
 }
-
 function compareAssets(left: MockAsset, right: MockAsset, sortKey: string) {
   switch (sortKey) {
     case 'source':
@@ -439,6 +491,7 @@ function reviewQueuePayload() {
 }
 
 function addStorageRoot(input: {
+  id?: string
   name: string
   path: string
   storageType: string
@@ -446,8 +499,9 @@ function addStorageRoot(input: {
   availability: string
   writable: boolean
 }) {
-  const id = `root-${input.name.toLowerCase().replace(/\s+/g, '-')}`
-  mockState.storageRoots.push({
+  const id = input.id ?? `root-${input.name.toLowerCase().replace(/\s+/g, '-')}`
+  const existingIndex = mockState.storageRoots.findIndex((item) => item.id === id)
+  const next = {
     id,
     name: input.name,
     role: input.role,
@@ -455,11 +509,23 @@ function addStorageRoot(input: {
     availability: input.availability,
     writable: input.writable,
     path: input.path,
-  })
-  return { message: `Added storage root ${input.name}` }
+  }
+  if (existingIndex >= 0) {
+    mockState.storageRoots[existingIndex] = {
+      ...mockState.storageRoots[existingIndex],
+      ...next,
+    }
+    mockState.watchFolders = mockState.watchFolders.map((folder) =>
+      folder.storageRootId === id ? { ...folder, storageRootName: input.name } : folder,
+    )
+  } else {
+    mockState.storageRoots.push(next)
+  }
+  return { message: `Saved storage root ${input.name}` }
 }
 
 function addWatchFolder(input: {
+  id?: string
   name: string
   storageRootId: string
   path: string
@@ -468,16 +534,100 @@ function addWatchFolder(input: {
   enabled: boolean
 }) {
   const root = mockState.storageRoots.find((item) => item.id === input.storageRootId)
-  mockState.watchFolders.push({
-    id: `watch-${input.name.toLowerCase().replace(/\s+/g, '-')}`,
+  const id = input.id ?? `watch-${input.name.toLowerCase().replace(/\s+/g, '-')}`
+  const next = {
+    id,
     storageRootId: input.storageRootId,
     storageRootName: root?.name ?? 'Unknown',
     area: input.area,
     scanMode: input.scanMode,
     enabled: input.enabled,
     path: input.path,
-  })
-  return { message: `Added watch folder ${input.name}` }
+  }
+  const existingIndex = mockState.watchFolders.findIndex((item) => item.id === id)
+  if (existingIndex >= 0) {
+    mockState.watchFolders[existingIndex] = {
+      ...mockState.watchFolders[existingIndex],
+      ...next,
+    }
+  } else {
+    mockState.watchFolders.push(next)
+  }
+  return { message: `Saved watch folder ${id}` }
+}
+
+function deleteStorageRoot(input: { id: string }) {
+  const usedByWatchFolders = mockState.watchFolders.some((item) => item.storageRootId === input.id)
+  if (usedByWatchFolders) {
+    throw new Error('storage root is still used by watch folders')
+  }
+  const usedByPresets = mockState.presets.some(
+    (item) => item.targetStorageRootId === input.id || item.favoriteTargetStorageRootId === input.id,
+  )
+  if (usedByPresets) {
+    throw new Error('storage root is still used by presets')
+  }
+  mockState.storageRoots = mockState.storageRoots.filter((item) => item.id !== input.id)
+  return { message: `Deleted storage root ${input.id}` }
+}
+
+function deleteWatchFolder(input: { id: string }) {
+  mockState.watchFolders = mockState.watchFolders.filter((item) => item.id !== input.id)
+  return { message: `Deleted watch folder ${input.id}` }
+}
+
+function storageRootFolderTree(input: { storageRootId: string }) {
+  const root = mockState.storageRoots.find((item) => item.id === input.storageRootId)
+  if (!root) return []
+  const templates: Record<string, Record<string, unknown>> = {
+    'root-nas-inbox': {
+      apps: {
+        raw: {},
+        edited: {},
+      },
+      pictures: {
+        camera_roll: {},
+        exported: {},
+      },
+      desktop: {
+        clips: {},
+      },
+    },
+    'root-capture-ssd': {
+      drop: {
+        today: {},
+        keep: {},
+      },
+      archive: {},
+    },
+  }
+  return buildMockFolderTree(root.path, templates[root.id] ?? { sample: {}, nested: { child: {} } })
+}
+
+function saveStorageRootFolderSelection(input: {
+  storageRootId: string
+  includeRoot: boolean
+  selectedRelativePaths: string[]
+}) {
+  const root = mockState.storageRoots.find((item) => item.id === input.storageRootId)
+  if (!root) throw new Error(`storage root not found: ${input.storageRootId}`)
+  mockState.watchFolders = mockState.watchFolders.filter(
+    (item) => !(item.storageRootId === input.storageRootId && item.area === 'Inbox'),
+  )
+  const nextPaths = input.includeRoot ? [''] : input.selectedRelativePaths
+  for (const relativePath of nextPaths) {
+    const path = relativePath ? `${root.path}/${relativePath}` : root.path
+    mockState.watchFolders.push({
+      id: `watch-${root.id}-${relativePath || 'root'}`.replace(/[^a-zA-Z0-9-]/g, '-'),
+      storageRootId: root.id,
+      storageRootName: root.name,
+      area: 'Inbox',
+      scanMode: 'Watch',
+      enabled: true,
+      path,
+    })
+  }
+  return { message: `Saved folder selection for ${root.name}` }
 }
 
 function addPreset(input: {
@@ -562,6 +712,15 @@ function deferReviewAsset(input: { assetId: string }) {
   return { message: 'Deferred review item' }
 }
 
+function openInExternalPlayer(input: { assetId: string }) {
+  const asset = mockState.assets.find((item) => item.id === input.assetId)
+  return {
+    message: asset
+      ? `Opened ${asset.title} in the system player`
+      : 'Opened media file in the system player',
+  }
+}
+
 function runPendingJobs() {
   let succeeded = 0
   for (const job of mockState.jobs) {
@@ -592,6 +751,7 @@ function scanAllWatchFolders() {
     sourceDetail: mockState.watchFolders[0]?.path.split('/').at(-1) ?? 'incoming',
     sourceKey: mockState.watchFolders[0]?.id ?? 'watch-imported',
     path: 'C:/mock/imported/scan-imported.mp4',
+    fileAvailable: true,
     thumbnailPath: null,
     duration: '00:45',
     importedAtEpochMs: Date.now(),
@@ -626,14 +786,18 @@ function saveMediaTools(input: { ffmpegPath: string; ffprobePath: string }) {
   mockState.mediaTools = {
     ffmpegPath: input.ffmpegPath,
     ffprobePath: input.ffprobePath,
+    ffmpegVersion: input.ffmpegPath ? 'ffmpeg version mock-build' : null,
+    ffprobeVersion: input.ffprobePath ? 'ffprobe version mock-build' : null,
   }
-  return { message: 'Saved media tool configuration' }
+  return { message: 'Saved media tool configuration / ffmpeg: mock-build / ffprobe: mock-build' }
 }
 
 function downloadMediaTools() {
   mockState.mediaTools = {
     ffmpegPath: 'C:/mock/tools/ffmpeg/current/bin/ffmpeg.exe',
     ffprobePath: 'C:/mock/tools/ffmpeg/current/bin/ffprobe.exe',
+    ffmpegVersion: 'ffmpeg version mock-download',
+    ffprobeVersion: 'ffprobe version mock-download',
   }
   return { message: 'Downloaded FFmpeg tools to C:/mock/tools/ffmpeg/current' }
 }
@@ -648,6 +812,7 @@ function regenerateAssetMedia(input: { assetId: string }) {
     const thumbnails = mockState.sceneThumbnails.filter((thumbnail) => thumbnail.assetId === input.assetId)
     thumbnails.forEach((thumbnail, index) => {
       thumbnail.path = placeholderThumbnail(`regenerated-${index + 1}`, 'success')
+      thumbnail.generatedAtEpochMs = Date.now() + index
     })
     asset.thumbnailPath = thumbnails.find((thumbnail) => thumbnail.isPrimary)?.path ?? placeholderThumbnail('regenerated', 'success')
   }
@@ -716,9 +881,25 @@ function generateThumbnailAt(input: { assetId: string; timeSeconds: number }) {
     timeMs: input.timeSeconds * 1000,
     isPrimary: false,
     source: 'UserSelected' as const,
+    pinned: false,
+    generatedAtEpochMs: Date.now(),
   }
   mockState.sceneThumbnails.push(thumbnail)
   return { message: `Generated thumbnail at ${input.timeSeconds}s` }
+}
+
+function toggleThumbnailPin(input: { assetId: string; thumbnailId: string }) {
+  const thumbnail = mockState.sceneThumbnails.find(
+    (item) => item.assetId === input.assetId && item.id === input.thumbnailId,
+  )
+  if (!thumbnail) {
+    throw new Error(`thumbnail not found: ${input.thumbnailId}`)
+  }
+  if (thumbnail.isPrimary) {
+    throw new Error('primary thumbnail cannot be pinned')
+  }
+  thumbnail.pinned = !thumbnail.pinned
+  return { message: thumbnail.pinned ? 'Pinned thumbnail' : 'Unpinned thumbnail' }
 }
 
 function regenerateNonPrimaryThumbnailsRandom(input: { assetId: string }) {
@@ -727,19 +908,30 @@ function regenerateNonPrimaryThumbnailsRandom(input: { assetId: string }) {
   if (!primary) {
     return { message: 'No primary thumbnail available' }
   }
+  const pinned = thumbnails
+    .filter((item) => !item.isPrimary && item.pinned)
+    .sort((left, right) => (left.timeMs ?? 0) - (right.timeMs ?? 0))
   mockState.sceneThumbnails = mockState.sceneThumbnails.filter(
-    (item) => item.assetId !== input.assetId || item.isPrimary,
+    (item) => item.assetId !== input.assetId || item.isPrimary || item.pinned,
   )
-  const generated = Array.from({ length: 4 }, (_, index) => ({
-    id: `${input.assetId}:scene-random:${index + 1}`,
+  const generatedCount = Math.max(0, 4 - pinned.length)
+  const generated = Array.from({ length: generatedCount }, (_, index) => ({
+    id: `${input.assetId}:scene-alt:${index + 1}`,
     assetId: input.assetId,
     path: placeholderThumbnail(`random-${index + 1}`, 'success'),
     timeMs: (index + 1) * 47_000 + 15_000,
     isPrimary: false,
     source: 'Auto' as const,
+    pinned: false,
+    generatedAtEpochMs: Date.now() + index,
   }))
   mockState.sceneThumbnails.push(...generated)
-  return { message: 'Regenerated non-primary thumbnails (4)' }
+  return {
+    message:
+      pinned.length > 0
+        ? `Regenerated non-primary thumbnails (${generated.length}) and kept ${pinned.length} pinned`
+        : `Regenerated non-primary thumbnails (${generated.length})`,
+  }
 }
 
 async function invokeMock<T>(command: string, args?: Record<string, unknown>): Promise<T> {
@@ -773,12 +965,22 @@ async function invokeMock<T>(command: string, args?: Record<string, unknown>): P
       return reviewQueuePayload() as T
     case 'media_tools_configuration':
       return mediaToolsPayload() as T
+    case 'open_in_external_player':
+      return openInExternalPlayer((args?.input ?? {}) as never) as T
     case 'asset_detail':
       return assetDetail((args?.input ?? {}) as never) as T
     case 'add_storage_root':
       return addStorageRoot((args?.input ?? {}) as never) as T
     case 'add_watch_folder':
       return addWatchFolder((args?.input ?? {}) as never) as T
+    case 'delete_storage_root':
+      return deleteStorageRoot((args?.input ?? {}) as never) as T
+    case 'delete_watch_folder':
+      return deleteWatchFolder((args?.input ?? {}) as never) as T
+    case 'storage_root_folder_tree':
+      return storageRootFolderTree((args?.input ?? {}) as never) as T
+    case 'save_storage_root_folder_selection':
+      return saveStorageRootFolderSelection((args?.input ?? {}) as never) as T
     case 'add_preset':
       return addPreset((args?.input ?? {}) as never) as T
     case 'save_media_tools_configuration':
@@ -799,6 +1001,8 @@ async function invokeMock<T>(command: string, args?: Record<string, unknown>): P
       return selectPrimaryThumbnail((args?.input ?? {}) as never) as T
     case 'generate_thumbnail_at':
       return generateThumbnailAt((args?.input ?? {}) as never) as T
+    case 'toggle_thumbnail_pin':
+      return toggleThumbnailPin((args?.input ?? {}) as never) as T
     case 'regenerate_non_primary_thumbnails_random':
       return regenerateNonPrimaryThumbnailsRandom((args?.input ?? {}) as never) as T
     case 'scan_all_watch_folders':
@@ -833,3 +1037,4 @@ export function resolveAssetImageSrc(path: string | null | undefined) {
   }
   return convertFileSrc(path)
 }
+

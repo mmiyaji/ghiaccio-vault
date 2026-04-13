@@ -56,6 +56,7 @@ type Props = {
   onSelectPrimaryThumbnail: (thumbnailId: string) => void | Promise<void>
   onGenerateThumbnailAt: (timeSeconds: number) => void | Promise<void>
   onLoadMore: () => void | Promise<void>
+  onToggleThumbnailPin: (thumbnailId: string) => void | Promise<void>
   isRegenerating: boolean
   regenerationMessage: string | null
 }
@@ -89,6 +90,13 @@ function pickerToSeconds(value: TimePickerValue) {
 
 function thumbnailLabel(thumbnail: SceneThumbnailRow) {
   return thumbnail.isPrimary ? '現在の代表サムネイル' : '候補'
+}
+
+function thumbnailSrc(thumbnail: SceneThumbnailRow) {
+  const resolved = resolveAssetImageSrc(thumbnail.path)
+  if (!resolved) return undefined
+  const separator = resolved.includes('?') ? '&' : '?'
+  return `${resolved}${separator}v=${thumbnail.generatedAtEpochMs}`
 }
 
 export function InboxSection({
@@ -129,6 +137,7 @@ export function InboxSection({
   onSelectPrimaryThumbnail,
   onGenerateThumbnailAt,
   onLoadMore,
+  onToggleThumbnailPin,
   isRegenerating,
   regenerationMessage,
 }: Props) {
@@ -140,6 +149,7 @@ export function InboxSection({
     () =>
       [...(assetDetail?.sceneThumbnails ?? [])].sort((left, right) => {
         if (left.isPrimary === right.isPrimary) {
+          if (left.pinned !== right.pinned) return left.pinned ? -1 : 1
           return (left.timeMs ?? 0) - (right.timeMs ?? 0)
         }
         return left.isPrimary ? -1 : 1
@@ -436,7 +446,7 @@ export function InboxSection({
               <div className="preview-card">
                 <div className="preview-card__media">
                   <img
-                    src={resolveAssetImageSrc(previewThumbnail.path) ?? undefined}
+                    src={thumbnailSrc(previewThumbnail)}
                     alt=""
                     className="asset-thumb-image"
                   />
@@ -550,8 +560,24 @@ export function InboxSection({
                     onClick={() => setPreviewThumbnailId(thumbnail.id)}
                   >
                     <div className="scene-thumb-media">
+                      {!thumbnail.isPrimary ? (
+                        <button
+                          type="button"
+                          className={`thumb-pin ${thumbnail.pinned ? 'active' : ''}`}
+                          aria-label={thumbnail.pinned ? 'unpin-thumbnail' : 'pin-thumbnail'}
+                          onClick={(event) => {
+                            event.stopPropagation()
+                            void onToggleThumbnailPin(thumbnail.id)
+                          }}
+                        >
+                          <svg viewBox="0 0 24 24" aria-hidden="true">
+                            <path d="M9 4h6l-1 5 3 3v1H7v-1l3-3-1-5Z" />
+                            <path d="M12 13v7" />
+                          </svg>
+                        </button>
+                      ) : null}
                       <img
-                        src={resolveAssetImageSrc(thumbnail.path) ?? undefined}
+                        src={thumbnailSrc(thumbnail)}
                         alt=""
                         className="asset-thumb-image"
                         loading="lazy"
@@ -560,7 +586,7 @@ export function InboxSection({
                     </div>
                     <div className="scene-thumb-meta">
                       <strong>{formatMillisecondsAsTimestamp(thumbnail.timeMs)}</strong>
-                      <span>{thumbnailLabel(thumbnail)}</span>
+                      <span>{thumbnail.pinned ? `${thumbnailLabel(thumbnail)} / pinned` : thumbnailLabel(thumbnail)}</span>
                     </div>
                   </button>
                 ))}

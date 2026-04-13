@@ -4,6 +4,7 @@ export type DashboardWatchSource = {
   path: string
   mode: string
   status: string
+  note?: string | null
   assets: string
 }
 export type DashboardStorageTarget = {
@@ -12,6 +13,8 @@ export type DashboardStorageTarget = {
   note: string
   path: string
   policy: string
+  status?: string
+  statusNote?: string | null
 }
 export type DashboardPreset = { id: string; name: string; action: string; result: string }
 export type DashboardJobSummary = {
@@ -52,9 +55,12 @@ export type DashboardData = {
 export type StorageRootRow = {
   id: string
   name: string
+  roleKey: string
   role: string
   storageType: string
   availability: string
+  effectiveAvailability?: string
+  availabilityNote?: string | null
   writable: boolean
   path: string
 }
@@ -66,6 +72,8 @@ export type WatchFolderRow = {
   area: string
   scanMode: string
   enabled: boolean
+  effectiveAvailability?: string
+  availabilityNote?: string | null
   path: string
 }
 
@@ -88,7 +96,19 @@ export type StorageConfigurationData = {
   presets: PresetRow[]
 }
 
-export type MediaToolsConfig = { ffmpegPath: string; ffprobePath: string }
+export type FolderTreeNode = {
+  name: string
+  fullPath: string
+  relativePath: string
+  children: FolderTreeNode[]
+}
+
+export type MediaToolsConfig = {
+  ffmpegPath: string
+  ffprobePath: string
+  ffmpegVersion?: string | null
+  ffprobeVersion?: string | null
+}
 
 export type InboxAssetRow = {
   id: string
@@ -97,6 +117,7 @@ export type InboxAssetRow = {
   sourceDetail: string
   sourceKey: string
   path: string
+  fileAvailable: boolean
   thumbnailPath: string | null
   duration: string
   importedAtEpochMs: number | null
@@ -119,7 +140,9 @@ export type SceneThumbnailRow = {
   path: string
   timeMs: number | null
   isPrimary: boolean
+  pinned: boolean
   source: string
+  generatedAtEpochMs: number
 }
 
 export type AssetDetailData = {
@@ -210,4 +233,6 @@ export const initialPresetForm: PresetForm = {
 export const initialMediaToolsForm: MediaToolsConfig = {
   ffmpegPath: '',
   ffprobePath: '',
+  ffmpegVersion: null,
+  ffprobeVersion: null,
 }

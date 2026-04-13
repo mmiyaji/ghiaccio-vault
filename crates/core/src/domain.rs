@@ -171,6 +171,7 @@ pub struct ThumbnailArtifact {
     pub kind: ThumbnailKind,
     pub time_ms: Option<u64>,
     pub source: ThumbnailSource,
+    pub pinned: bool,
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub score: Option<u32>,

@@ -153,6 +153,31 @@
   color: var(--text-h);
   text-align: left;
   cursor: pointer;
+  font-size: 0;
+}
+
+.nav-item::after {
+  font-size: 14px;
+}
+
+.sidebar-nav .nav-item:nth-child(1)::after {
+  content: '1-2. Folder Setup';
+}
+
+.sidebar-nav .nav-item:nth-child(2)::after {
+  content: '3. Rules';
+}
+
+.sidebar-nav .nav-item:nth-child(3)::after {
+  content: '4. Scan';
+}
+
+.sidebar-nav .nav-item:nth-child(4)::after {
+  content: 'Scanned Assets';
+}
+
+.sidebar-nav .nav-item:nth-child(5)::after {
+  content: '5. Sorting Review';
 }
 
 .nav-item.active {
@@ -167,6 +192,65 @@
 .sidebar-actions {
   display: grid;
   gap: 12px;
+}
+
+.folder-picker-panel {
+  margin-top: 20px;
+  display: grid;
+  gap: 14px;
+}
+
+.folder-tree {
+  display: grid;
+  gap: 8px;
+  max-height: 360px;
+  overflow: auto;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: #fff;
+}
+
+.folder-tree__node {
+  display: grid;
+  gap: 8px;
+}
+
+.folder-tree__row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.folder-tree__children {
+  margin-left: 20px;
+}
+
+.folder-tree__toggle {
+  width: 24px;
+  height: 24px;
+  display: inline-grid;
+  place-items: center;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: #ffffff;
+  color: var(--text-h);
+  cursor: pointer;
+  flex: 0 0 auto;
+}
+
+.folder-tree__toggle--spacer {
+  border-color: transparent;
+  background: transparent;
+  cursor: default;
+}
+
+.folder-tree__label {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-height: 24px;
 }
 
 .dashboard {
@@ -435,6 +519,13 @@
 .review-video-card__meta {
   display: grid;
   gap: 4px;
+}
+
+.inline-action-row {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+  flex-wrap: wrap;
 }
 
 .review-filmstrip {
@@ -1087,6 +1178,45 @@
   border: 1px solid var(--border);
   border-radius: 4px;
   background: linear-gradient(180deg, #dde6ef 0%, #c9d7e5 100%);
+}
+
+.thumb-pin {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 2;
+  display: inline-grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border: 1px solid rgba(18, 31, 47, 0.18);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.92);
+  color: #425466;
+  box-shadow: 0 8px 20px rgba(18, 31, 47, 0.12);
+  cursor: pointer;
+}
+
+.thumb-pin:hover {
+  background: #ffffff;
+  color: var(--accent);
+}
+
+.thumb-pin.active {
+  border-color: #bfd4f6;
+  background: #e8f1ff;
+  color: var(--accent);
+}
+
+.thumb-pin svg {
+  width: 16px;
+  height: 16px;
+  display: block;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
 
 .scene-thumb-meta {

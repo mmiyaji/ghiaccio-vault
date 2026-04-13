@@ -223,6 +223,7 @@ impl MediaInspector for FfmpegInspector {
             kind: ThumbnailKind::Primary,
             time_ms: request.position_ms,
             source: ThumbnailSource::Auto,
+            pinned: false,
             width: None,
             height: None,
             score: None,

@@ -1,7 +1,8 @@
-use std::collections::HashSet;
+﻿use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -52,6 +53,7 @@ struct DashboardWatchSource {
     path: String,
     mode: String,
     status: String,
+    note: Option<String>,
     assets: String,
 }
 
@@ -63,6 +65,8 @@ struct DashboardStorageTarget {
     note: String,
     path: String,
     policy: String,
+    status: String,
+    status_note: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -122,9 +126,12 @@ struct DashboardMediaSummary {
 struct StorageRootRow {
     id: String,
     name: String,
+    role_key: String,
     role: String,
     storage_type: String,
     availability: String,
+    effective_availability: String,
+    availability_note: Option<String>,
     writable: bool,
     path: String,
 }
@@ -138,6 +145,8 @@ struct WatchFolderRow {
     area: String,
     scan_mode: String,
     enabled: bool,
+    effective_availability: String,
+    availability_note: Option<String>,
     path: String,
 }
 
@@ -166,6 +175,15 @@ struct StorageConfigurationData {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+struct FolderTreeNode {
+    name: String,
+    full_path: String,
+    relative_path: String,
+    children: Vec<FolderTreeNode>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct InboxAssetRow {
     id: String,
     title: String,
@@ -173,6 +191,7 @@ struct InboxAssetRow {
     source_detail: String,
     source_key: String,
     path: String,
+    file_available: bool,
     thumbnail_path: Option<String>,
     duration: String,
     imported_at_epoch_ms: Option<u64>,
@@ -197,7 +216,9 @@ struct SceneThumbnailRow {
     path: String,
     time_ms: Option<u64>,
     is_primary: bool,
+    pinned: bool,
     source: String,
+    generated_at_epoch_ms: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -260,6 +281,7 @@ struct JobExecutionResult {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CreateStorageRootInput {
+    id: Option<String>,
     name: String,
     path: String,
     storage_type: String,
@@ -271,12 +293,39 @@ struct CreateStorageRootInput {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CreateWatchFolderInput {
+    id: Option<String>,
     name: String,
     storage_root_id: String,
     path: String,
     area: String,
     scan_mode: String,
     enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeleteStorageRootInput {
+    id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeleteWatchFolderInput {
+    id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StorageRootFolderTreeInput {
+    storage_root_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveStorageRootFolderSelectionInput {
+    storage_root_id: String,
+    include_root: bool,
+    selected_relative_paths: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -306,6 +355,12 @@ struct RegenerateAssetInput {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct OpenInExternalPlayerInput {
+    asset_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct AssetDetailInput {
     asset_id: String,
 }
@@ -326,6 +381,13 @@ struct GenerateThumbnailAtInput {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct ToggleThumbnailPinInput {
+    asset_id: String,
+    thumbnail_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RegenerateNonPrimaryThumbnailsInput {
     asset_id: String,
 }
@@ -341,6 +403,8 @@ struct RegenerateAssetsInput {
 struct MediaToolsConfig {
     ffmpeg_path: String,
     ffprobe_path: String,
+    ffmpeg_version: Option<String>,
+    ffprobe_version: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -447,6 +511,15 @@ fn make_id(prefix: &str, value: &str) -> String {
     format!("{prefix}-{suffix}")
 }
 
+fn relative_label_from_root(root_path: &Path, target_path: &Path) -> String {
+    target_path
+        .strip_prefix(root_path)
+        .ok()
+        .map(|value| value.to_string_lossy().replace('\\', "/"))
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| ".".into())
+}
+
 fn parse_storage_type(value: &str) -> Result<StorageType, String> {
     match value {
         "Local" => Ok(StorageType::Local),
@@ -514,6 +587,41 @@ fn storage_status_label(availability: StorageAvailability) -> &'static str {
         StorageAvailability::Offline => "Offline",
         StorageAvailability::Unknown => "要確認",
     }
+}
+
+fn live_availability(
+    storage_type: StorageType,
+    configured: StorageAvailability,
+    path: &Path,
+) -> (&'static str, Option<String>) {
+    if matches!(configured, StorageAvailability::Offline) {
+        return ("Offline", Some("設定上オフラインです".into()));
+    }
+
+    if path.exists() {
+        return ("Online", None);
+    }
+
+    let note = match storage_type {
+        StorageType::External => {
+            "外付けストレージが見つかりません。ドライブレターまたはボリューム名が変わった可能性があります。"
+        }
+        StorageType::Network => "NAS または共有パスに接続できません。",
+        StorageType::Local => "設定されたパスが見つかりません。",
+    };
+    ("Disconnected", Some(note.into()))
+}
+
+fn storage_root_availability_map(
+    storage_roots: &[StorageRoot],
+) -> std::collections::HashMap<String, bool> {
+    storage_roots
+        .iter()
+        .map(|root| {
+            let (status, _) = live_availability(root.storage_type, root.availability, &root.root_path);
+            (root.id.0.clone(), status == "Online")
+        })
+        .collect()
 }
 
 fn storage_role_label(role: StorageRole) -> &'static str {
@@ -695,6 +803,14 @@ fn ensure_demo_file(path: &Path, label: &str) -> Result<(), String> {
 }
 
 fn seed_demo_state(database: &SqliteDatabase, app_data_dir: &Path) -> Result<(), String> {
+    let has_existing_roots = !database
+        .list_storage_roots()
+        .map_err(|error| format!("failed to inspect storage roots before seeding: {error}"))?
+        .is_empty();
+    if has_existing_roots {
+        return Ok(());
+    }
+
     let paths = demo_paths(app_data_dir);
     for directory in [
         &paths.nas_watch,
@@ -1000,16 +1116,43 @@ fn ensure_ready_from_dir(app_data_dir: PathBuf) -> Result<AppContext, String> {
     Ok(context)
 }
 
+fn detect_media_tool_version(path: &str) -> Option<String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let output = std::process::Command::new(trimmed)
+        .arg("-version")
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    stdout
+        .lines()
+        .chain(stderr.lines())
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(|line| line.to_string())
+}
+
 fn read_media_tools_config(database: &SqliteDatabase) -> Result<MediaToolsConfig, String> {
+    let ffmpeg_path = database
+        .get_setting("media.ffmpeg_path")
+        .map_err(|error| format!("failed to load ffmpeg setting: {error}"))?
+        .unwrap_or_default();
+    let ffprobe_path = database
+        .get_setting("media.ffprobe_path")
+        .map_err(|error| format!("failed to load ffprobe setting: {error}"))?
+        .unwrap_or_default();
+
     Ok(MediaToolsConfig {
-        ffmpeg_path: database
-            .get_setting("media.ffmpeg_path")
-            .map_err(|error| format!("failed to load ffmpeg setting: {error}"))?
-            .unwrap_or_default(),
-        ffprobe_path: database
-            .get_setting("media.ffprobe_path")
-            .map_err(|error| format!("failed to load ffprobe setting: {error}"))?
-            .unwrap_or_default(),
+        ffmpeg_path: ffmpeg_path.clone(),
+        ffprobe_path: ffprobe_path.clone(),
+        ffmpeg_version: detect_media_tool_version(&ffmpeg_path),
+        ffprobe_version: detect_media_tool_version(&ffprobe_path),
     })
 }
 
@@ -1366,13 +1509,14 @@ fn generate_thumbnail_set(
         position_ms: Some(primary_position_ms),
     };
 
-    if let Ok(mut artifact) = inspector.create_thumbnail(&primary_request) {
-        artifact.id = format!("{}:primary", asset_id.0);
-        artifact.kind = ThumbnailKind::Primary;
-        artifact.source = ThumbnailSource::Auto;
-        artifact.generated_at_epoch_ms = now_epoch_ms();
-        thumbnails.push(artifact);
-    }
+        if let Ok(mut artifact) = inspector.create_thumbnail(&primary_request) {
+            artifact.id = format!("{}:primary", asset_id.0);
+            artifact.kind = ThumbnailKind::Primary;
+            artifact.source = ThumbnailSource::Auto;
+            artifact.pinned = false;
+            artifact.generated_at_epoch_ms = now_epoch_ms();
+            thumbnails.push(artifact);
+        }
 
     let positions_ms = scene_positions_excluding_primary(duration_ms, 4, primary_position_ms);
     for (index, position_ms) in positions_ms.into_iter().enumerate() {
@@ -1387,6 +1531,7 @@ fn generate_thumbnail_set(
             artifact.id = format!("{}:scene:{:02}", asset_id.0, index + 1);
             artifact.kind = ThumbnailKind::Scene;
             artifact.source = ThumbnailSource::Auto;
+            artifact.pinned = false;
             artifact.generated_at_epoch_ms = now_epoch_ms();
             thumbnails.push(artifact);
         }
@@ -1430,10 +1575,11 @@ fn rebuild_non_primary_thumbnail_set(
         let mut generated = inspector
             .create_thumbnail(&request)
             .map_err(|error| format!("failed to regenerate thumbnail: {error}"))?;
-        generated.id = format!("{}:scene-random:{:02}", asset_id.0, index + 1);
+        generated.id = format!("{}:scene-alt:{:02}", asset_id.0, index + 1);
         generated.kind = ThumbnailKind::Scene;
         generated.time_ms = Some(position_ms);
         generated.source = ThumbnailSource::Auto;
+        generated.pinned = false;
         generated.generated_at_epoch_ms = now_epoch_ms();
         thumbnails.push(generated);
     }
@@ -1670,6 +1816,9 @@ fn scan_all_watch_folders_internal(
     let watch_folders = database
         .list_watch_folders()
         .map_err(|error| format!("failed to load watch folders: {error}"))?;
+    let storage_roots = database
+        .list_storage_roots()
+        .map_err(|error| format!("failed to load storage roots: {error}"))?;
     let existing_instances = database
         .list_all_instances()
         .map_err(|error| format!("failed to load existing instances: {error}"))?;
@@ -1680,11 +1829,26 @@ fn scan_all_watch_folders_internal(
         .collect::<std::collections::HashMap<_, _>>();
     let mut seen_paths = HashSet::new();
 
+    let mut skipped_unavailable = 0_u64;
+
     for watch_folder in watch_folders
         .into_iter()
         .filter(|watch_folder| watch_folder.enabled && watch_folder.area == AssetArea::Inbox)
     {
-        if !watch_folder.path.exists() {
+        let Some(storage_root) = storage_roots
+            .iter()
+            .find(|root| root.id == watch_folder.storage_root_id)
+        else {
+            continue;
+        };
+
+        let (availability, _) = live_availability(
+            storage_root.storage_type,
+            storage_root.availability,
+            &watch_folder.path,
+        );
+        if availability != "Online" {
+            skipped_unavailable += 1;
             continue;
         }
         let mut files = Vec::new();
@@ -1740,13 +1904,14 @@ fn scan_all_watch_folders_internal(
 
     Ok(OperationResult {
         message: format!(
-            "Scanned {} files / new {} / changed {} / unchanged {} / missing {} / queued {} media job(s)",
+            "Scanned {} files / new {} / changed {} / unchanged {} / missing {} / queued {} media job(s) / skipped unavailable {} source(s)",
             session.files_scanned,
             session.discovered_assets,
             session.changed_assets,
             session.unchanged_assets,
             session.missing_assets,
-            session.enqueued_media_jobs
+            session.enqueued_media_jobs,
+            skipped_unavailable,
         ),
     })
 }
@@ -1759,18 +1924,92 @@ fn primary_instance_for_asset(
         .list_instances_for_asset(asset_id)
         .map_err(|error| format!("failed to load asset instances: {error}"))?;
 
+    if let Some(instance) = instances.iter().find(|instance| {
+        instance.kind == AssetInstanceKind::Primary
+            && instance.status == AssetInstanceStatus::Present
+            && instance.path.exists()
+    }) {
+        return Ok(instance.clone());
+    }
+
+    if let Some(instance) = instances
+        .iter()
+        .find(|instance| instance.status == AssetInstanceStatus::Present && instance.path.exists())
+    {
+        return Ok(instance.clone());
+    }
+
+    if let Some(instance) = instances.iter().find(|instance| {
+        instance.kind == AssetInstanceKind::Primary && instance.status == AssetInstanceStatus::Present
+    }) {
+        return Ok(instance.clone());
+    }
+
     instances
         .into_iter()
-        .find(|instance| {
-            instance.kind == AssetInstanceKind::Primary && instance.status == AssetInstanceStatus::Present
-        })
-        .or_else(|| {
-            database
-                .list_instances_for_asset(asset_id)
-                .ok()
-                .and_then(|instances| instances.into_iter().find(|instance| instance.status == AssetInstanceStatus::Present))
-        })
+        .find(|instance| instance.status == AssetInstanceStatus::Present)
         .ok_or_else(|| format!("no present file instance found for asset {}", asset_id.0))
+}
+
+fn open_in_external_player_internal(
+    database: &SqliteDatabase,
+    asset_id: &str,
+) -> Result<OperationResult, String> {
+    let primary_instance = primary_instance_for_asset(database, &VideoAssetId(asset_id.to_string()))?;
+    let target_path = primary_instance.path;
+
+    if !target_path.exists() {
+        return Err(format!(
+            "media file was not found at {}",
+            target_path.to_string_lossy()
+        ));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        // PowerShell Start-Process handles Windows file associations and paths with spaces reliably.
+        std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                "Start-Process -LiteralPath $args[0]",
+                &target_path.to_string_lossy(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| format!("failed to open external player: {error}"))?;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&target_path)
+            .spawn()
+            .map_err(|error| format!("failed to open external player: {error}"))?;
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&target_path)
+            .spawn()
+            .map_err(|error| format!("failed to open external player: {error}"))?;
+    }
+
+    Ok(OperationResult {
+        message: format!(
+            "Opened {} in the system player",
+            target_path
+                .file_name()
+                .and_then(|value| value.to_str())
+                .unwrap_or("media file")
+        ),
+    })
 }
 
 fn regenerate_asset_media_internal(
@@ -2041,6 +2280,41 @@ fn generate_thumbnail_at_internal(
     })
 }
 
+fn toggle_thumbnail_pin_internal(
+    database: &SqliteDatabase,
+    asset_id: &str,
+    thumbnail_id: &str,
+) -> Result<OperationResult, String> {
+    let asset = find_asset(database, asset_id)?;
+    let mut thumbnails = database
+        .list_thumbnails_for_asset(&asset.id)
+        .map_err(|error| format!("failed to load thumbnails: {error}"))?;
+
+    let target = thumbnails
+        .iter_mut()
+        .find(|thumbnail| thumbnail.id == thumbnail_id)
+        .ok_or_else(|| format!("thumbnail not found: {thumbnail_id}"))?;
+
+    if target.kind == ThumbnailKind::Primary {
+        return Err("primary thumbnail cannot be pinned".into());
+    }
+
+    target.pinned = !target.pinned;
+    let pinned = target.pinned;
+
+    database
+        .replace_thumbnails(&asset.id, &thumbnails)
+        .map_err(|error| format!("failed to save thumbnail pins: {error}"))?;
+
+    Ok(OperationResult {
+        message: if pinned {
+            "Pinned thumbnail".into()
+        } else {
+            "Unpinned thumbnail".into()
+        },
+    })
+}
+
 fn regenerate_non_primary_thumbnails_random_internal(
     database: &SqliteDatabase,
     app_data_dir: &Path,
@@ -2058,11 +2332,16 @@ fn regenerate_non_primary_thumbnails_random_internal(
         .find(|thumbnail| thumbnail.kind == ThumbnailKind::Primary)
         .ok_or_else(|| format!("primary thumbnail not found for asset {}", asset.id.0))?;
     let primary_position_ms = primary_thumbnail.time_ms;
+    let pinned_non_primary = thumbnails
+        .into_iter()
+        .filter(|thumbnail| thumbnail.kind == ThumbnailKind::Scene && thumbnail.pinned)
+        .collect::<Vec<_>>();
     let thumbnail_dir = app_data_dir.join("thumbnails").join(&asset.id.0);
     fs::create_dir_all(&thumbnail_dir)
         .map_err(|error| format!("failed to create thumbnail dir: {error}"))?;
     let non_primary_target_count = 4usize;
-    let thumbnails = rebuild_non_primary_thumbnail_set(
+    let generated_count = non_primary_target_count.saturating_sub(pinned_non_primary.len());
+    let mut thumbnails = rebuild_non_primary_thumbnail_set(
         &inspector,
         &thumbnail_dir,
         &asset.id,
@@ -2070,8 +2349,19 @@ fn regenerate_non_primary_thumbnails_random_internal(
         asset.metadata.as_ref().and_then(|value| value.duration_ms),
         primary_position_ms,
         primary_thumbnail,
-        non_primary_target_count,
+        generated_count,
     )?;
+    thumbnails.extend(pinned_non_primary);
+    thumbnails.sort_by(|left, right| {
+        if left.kind != right.kind {
+            return if left.kind == ThumbnailKind::Primary {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Greater
+            };
+        }
+        left.time_ms.cmp(&right.time_ms).then_with(|| left.id.cmp(&right.id))
+    });
 
     database
         .replace_thumbnails(&asset.id, &thumbnails)
@@ -2259,17 +2549,23 @@ fn load_dashboard_data(database: &SqliteDatabase) -> Result<DashboardData, Strin
                 let root = storage_roots
                     .iter()
                     .find(|root| root.id == watch_folder.storage_root_id);
+                let (status, note) = root
+                    .map(|storage_root| {
+                        live_availability(
+                            storage_root.storage_type,
+                            storage_root.availability,
+                            &watch_folder.path,
+                        )
+                    })
+                    .unwrap_or(("Unknown", Some("保管場所が見つかりません".into())));
                 DashboardWatchSource {
                     name: root
                         .map(|storage_root| storage_root.name.clone())
                         .unwrap_or_else(|| watch_folder.id.0.clone()),
                     path: watch_folder.path.display().to_string(),
                     mode: scan_mode_label(watch_folder.scan_mode).into(),
-                    status: root
-                        .map(|storage_root| {
-                            storage_status_label(storage_root.availability).to_string()
-                        })
-                        .unwrap_or_else(|| "未登録".into()),
+                    status: status.into(),
+                    note,
                     assets: if watch_folder.enabled {
                         "初回スキャン待ち".into()
                     } else {
@@ -2286,12 +2582,18 @@ fn load_dashboard_data(database: &SqliteDatabase) -> Result<DashboardData, Strin
                     StorageRole::Library | StorageRole::FavoritesBackup | StorageRole::Archive
                 )
             })
-            .map(|root| DashboardStorageTarget {
-                id: root.id.0.clone(),
-                name: root.name.clone(),
-                note: storage_role_label(root.role).into(),
-                path: root.root_path.display().to_string(),
-                policy: storage_policy_label(root.role).into(),
+            .map(|root| {
+                let (status, status_note) =
+                    live_availability(root.storage_type, root.availability, &root.root_path);
+                DashboardStorageTarget {
+                    id: root.id.0.clone(),
+                    name: root.name.clone(),
+                    note: storage_role_label(root.role).into(),
+                    path: root.root_path.display().to_string(),
+                    policy: storage_policy_label(root.role).into(),
+                    status: status.into(),
+                    status_note,
+                }
             })
             .collect(),
         presets: presets
@@ -2333,27 +2635,43 @@ fn load_storage_configuration(
     Ok(StorageConfigurationData {
         storage_roots: storage_roots
             .iter()
-            .map(|root| StorageRootRow {
-                id: root.id.0.clone(),
-                name: root.name.clone(),
-                role: storage_role_label(root.role).into(),
-                storage_type: storage_type_label(root.storage_type).into(),
-                availability: storage_status_label(root.availability).into(),
-                writable: root.writable,
-                path: root.root_path.display().to_string(),
+            .map(|root| {
+                let (effective_availability, availability_note) =
+                    live_availability(root.storage_type, root.availability, &root.root_path);
+                StorageRootRow {
+                    id: root.id.0.clone(),
+                    name: root.name.clone(),
+                    role_key: format!("{:?}", root.role),
+                    role: storage_role_label(root.role).into(),
+                    storage_type: storage_type_label(root.storage_type).into(),
+                    availability: storage_status_label(root.availability).into(),
+                    effective_availability: effective_availability.into(),
+                    availability_note,
+                    writable: root.writable,
+                    path: root.root_path.display().to_string(),
+                }
             })
             .collect(),
         watch_folders: watch_folders
             .iter()
-            .map(|folder| WatchFolderRow {
-                id: folder.id.0.clone(),
-                storage_root_id: folder.storage_root_id.0.clone(),
-                storage_root_name: storage_root_name(&storage_roots, &folder.storage_root_id)
-                    .into(),
-                area: asset_area_label(folder.area).into(),
-                scan_mode: scan_mode_label(folder.scan_mode).into(),
-                enabled: folder.enabled,
-                path: folder.path.display().to_string(),
+            .map(|folder| {
+                let root = storage_roots.iter().find(|root| root.id == folder.storage_root_id);
+                let (effective_availability, availability_note) = root
+                    .map(|root| live_availability(root.storage_type, root.availability, &folder.path))
+                    .map(|(status, note)| (status.to_string(), note))
+                    .unwrap_or(("Unknown".into(), Some("保管場所が見つかりません".into())));
+                WatchFolderRow {
+                    id: folder.id.0.clone(),
+                    storage_root_id: folder.storage_root_id.0.clone(),
+                    storage_root_name: storage_root_name(&storage_roots, &folder.storage_root_id)
+                        .into(),
+                    area: asset_area_label(folder.area).into(),
+                    scan_mode: scan_mode_label(folder.scan_mode).into(),
+                    enabled: folder.enabled,
+                    effective_availability,
+                    availability_note,
+                    path: folder.path.display().to_string(),
+                }
             })
             .collect(),
         presets: presets
@@ -2383,6 +2701,7 @@ fn load_storage_configuration(
 fn build_inbox_row(
     database: &SqliteDatabase,
     storage_roots: &[StorageRoot],
+    storage_root_availability: &std::collections::HashMap<String, bool>,
     watch_folders: &[WatchFolder],
     asset: VideoAsset,
 ) -> Result<InboxAssetRow, String> {
@@ -2394,7 +2713,7 @@ fn build_inbox_row(
         .find(|instance| instance.kind == AssetInstanceKind::Primary)
         .or_else(|| instances.first());
 
-    let (source_name, source_detail, source_key, path, title, file_timestamp_epoch_ms) = if let Some(instance) = instance {
+    let (source_name, source_detail, source_key, path, title, file_timestamp_epoch_ms, file_available) = if let Some(instance) = instance {
         let watch_folder = instance
             .watch_folder_id
             .as_ref()
@@ -2412,6 +2731,10 @@ fn build_inbox_row(
             instance.path.display().to_string(),
             instance_title(&instance.path, &asset.id.0),
             instance.modified_at_epoch_ms.or(Some(instance.created_at_epoch_ms)),
+            storage_root_availability
+                .get(&instance.storage_root_id.0)
+                .copied()
+                .unwrap_or(true),
         )
     } else {
         (
@@ -2421,7 +2744,21 @@ fn build_inbox_row(
             String::new(),
             asset.id.0.clone(),
             None,
+            false,
         )
+    };
+
+    let media_health_status = if file_available {
+        media_health_label(asset.media_health_status).to_string()
+    } else {
+        "MissingFile".into()
+    };
+    let media_health_note = if file_available {
+        asset.media_health_note.clone()
+    } else if path.is_empty() {
+        Some("再生元ファイルの参照が見つかりません。".into())
+    } else {
+        Some(format!("再生元ファイルが見つかりません: {path}"))
     };
 
     Ok(InboxAssetRow {
@@ -2431,6 +2768,7 @@ fn build_inbox_row(
         source_detail,
         source_key,
         path,
+        file_available,
         thumbnail_path: asset
             .primary_thumbnail_id
             .clone()
@@ -2441,8 +2779,8 @@ fn build_inbox_row(
         file_timestamp_epoch_ms,
         file_timestamp: format_epoch_ms(file_timestamp_epoch_ms),
         resolution: format_resolution(&asset.metadata),
-        media_health_status: media_health_label(asset.media_health_status).into(),
-        media_health_note: asset.media_health_note.clone(),
+        media_health_status,
+        media_health_note,
         review_status_key: format!("{:?}", asset.review_status),
         review_status: review_status_label(asset.review_status).into(),
         tags: asset.tags.clone(),
@@ -2542,6 +2880,7 @@ fn load_review_queue(database: &SqliteDatabase) -> Result<ReviewQueueData, Strin
     let storage_roots = database
         .list_storage_roots()
         .map_err(|error| format!("failed to load storage roots: {error}"))?;
+    let storage_root_availability = storage_root_availability_map(&storage_roots);
     let watch_folders = database
         .list_watch_folders()
         .map_err(|error| format!("failed to load watch folders: {error}"))?;
@@ -2550,10 +2889,18 @@ fn load_review_queue(database: &SqliteDatabase) -> Result<ReviewQueueData, Strin
         .map_err(|error| format!("failed to load inbox assets: {error}"))?;
     let mut rows = assets
         .into_iter()
-        .map(|asset| build_inbox_row(database, &storage_roots, &watch_folders, asset))
+        .map(|asset| {
+            build_inbox_row(
+                database,
+                &storage_roots,
+                &storage_root_availability,
+                &watch_folders,
+                asset,
+            )
+        })
         .collect::<Result<Vec<_>, _>>()?;
 
-    rows.retain(|row| row.review_status_key == "New" && row.media_health_status == "Healthy");
+    rows.retain(|row| row.review_status_key == "New" && row.media_health_status == "Healthy" && row.file_available);
     sort_inbox_rows(&mut rows, "fileTimestamp", "desc");
 
     Ok(ReviewQueueData {
@@ -2577,6 +2924,7 @@ fn load_inbox_page(
     let storage_roots = database
         .list_storage_roots()
         .map_err(|error| format!("failed to load storage roots: {error}"))?;
+    let storage_root_availability = storage_root_availability_map(&storage_roots);
     let watch_folders = database
         .list_watch_folders()
         .map_err(|error| format!("failed to load watch folders: {error}"))?;
@@ -2585,7 +2933,15 @@ fn load_inbox_page(
         .map_err(|error| format!("failed to load inbox assets: {error}"))?;
     let mut rows = assets
         .into_iter()
-        .map(|asset| build_inbox_row(database, &storage_roots, &watch_folders, asset))
+        .map(|asset| {
+            build_inbox_row(
+                database,
+                &storage_roots,
+                &storage_root_availability,
+                &watch_folders,
+                asset,
+            )
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let available_sources = collect_inbox_sources(&rows);
     if let Some(source_filter) = source_filter.filter(|value| !value.is_empty() && *value != "all") {
@@ -2656,7 +3012,9 @@ fn load_asset_detail(database: &SqliteDatabase, asset_id: &str) -> Result<AssetD
                 path: thumbnail.path.to_string_lossy().to_string(),
                 time_ms: thumbnail.time_ms,
                 is_primary: thumbnail.kind == ThumbnailKind::Primary,
+                pinned: thumbnail.pinned,
                 source: thumbnail_source_label(thumbnail.source).into(),
+                generated_at_epoch_ms: thumbnail.generated_at_epoch_ms,
             })
             .collect(),
     })
@@ -2760,6 +3118,58 @@ fn find_storage_root(
         .into_iter()
         .find(|root| root.id.0 == storage_root_id)
         .ok_or_else(|| format!("storage root not found: {storage_root_id}"))
+}
+
+fn find_watch_folder(database: &SqliteDatabase, watch_folder_id: &str) -> Result<WatchFolder, String> {
+    database
+        .list_watch_folders()
+        .map_err(|error| format!("failed to load watch folders: {error}"))?
+        .into_iter()
+        .find(|folder| folder.id.0 == watch_folder_id)
+        .ok_or_else(|| format!("watch folder not found: {watch_folder_id}"))
+}
+
+fn collect_directory_tree(
+    root_path: &Path,
+    current_path: &Path,
+    depth: usize,
+    max_depth: usize,
+) -> Vec<FolderTreeNode> {
+    if depth > max_depth {
+        return Vec::new();
+    }
+
+    let mut directories = fs::read_dir(current_path)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| {
+            let path = entry.path();
+            let metadata = entry.metadata().ok()?;
+            if metadata.is_dir() {
+                Some(path)
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+
+    directories.sort();
+
+    directories
+        .into_iter()
+        .map(|path| FolderTreeNode {
+            name: path
+                .file_name()
+                .and_then(|value| value.to_str())
+                .unwrap_or("folder")
+                .to_string(),
+            full_path: path.display().to_string(),
+            relative_path: relative_label_from_root(root_path, &path),
+            children: collect_directory_tree(root_path, &path, depth + 1, max_depth),
+        })
+        .collect()
 }
 
 fn queue_jobs_for_asset(
@@ -3087,6 +3497,15 @@ fn inbox_assets_page(
 }
 
 #[tauri::command]
+fn open_in_external_player(
+    app: tauri::AppHandle,
+    input: OpenInExternalPlayerInput,
+) -> Result<OperationResult, String> {
+    let context = ensure_ready(&app)?;
+    open_in_external_player_internal(&context.database, &input.asset_id)
+}
+
+#[tauri::command]
 fn asset_detail(
     app: tauri::AppHandle,
     input: AssetDetailInput,
@@ -3101,8 +3520,12 @@ fn add_storage_root(
     input: CreateStorageRootInput,
 ) -> Result<OperationResult, String> {
     let context = ensure_ready(&app)?;
+    let existing_storage_root = input
+        .id
+        .as_ref()
+        .and_then(|id| find_storage_root(&context.database, id).ok());
     let storage_root = StorageRoot {
-        id: StorageRootId(make_id("root", &input.name)),
+        id: StorageRootId(input.id.unwrap_or_else(|| make_id("root", &input.name))),
         name: input.name,
         root_path: PathBuf::from(input.path),
         storage_type: parse_storage_type(&input.storage_type)?,
@@ -3114,8 +3537,32 @@ fn add_storage_root(
         .database
         .save_storage_root(&storage_root)
         .map_err(|error| format!("failed to save storage root: {error}"))?;
+    if let Some(previous) = existing_storage_root {
+        if previous.root_path != storage_root.root_path {
+            let watch_folders = context
+                .database
+                .list_watch_folders()
+                .map_err(|error| format!("failed to load watch folders: {error}"))?;
+            for mut watch_folder in watch_folders
+                .into_iter()
+                .filter(|folder| folder.storage_root_id == storage_root.id)
+            {
+                let next_path = watch_folder
+                    .path
+                    .strip_prefix(&previous.root_path)
+                    .ok()
+                    .map(|relative| storage_root.root_path.join(relative))
+                    .unwrap_or_else(|| storage_root.root_path.clone());
+                watch_folder.path = next_path;
+                context
+                    .database
+                    .save_watch_folder(&watch_folder)
+                    .map_err(|error| format!("failed to update watch folder path: {error}"))?;
+            }
+        }
+    }
     Ok(OperationResult {
-        message: format!("Added storage root {}", storage_root.name),
+        message: format!("Saved storage root {}", storage_root.name),
     })
 }
 
@@ -3126,7 +3573,7 @@ fn add_watch_folder(
 ) -> Result<OperationResult, String> {
     let context = ensure_ready(&app)?;
     let watch_folder = WatchFolder {
-        id: WatchFolderId(make_id("watch", &input.name)),
+        id: WatchFolderId(input.id.unwrap_or_else(|| make_id("watch", &input.name))),
         storage_root_id: StorageRootId(input.storage_root_id),
         path: PathBuf::from(input.path),
         area: parse_asset_area(&input.area)?,
@@ -3138,7 +3585,164 @@ fn add_watch_folder(
         .save_watch_folder(&watch_folder)
         .map_err(|error| format!("failed to save watch folder: {error}"))?;
     Ok(OperationResult {
-        message: format!("Added watch folder {}", watch_folder.id.0),
+        message: format!("Saved watch folder {}", watch_folder.id.0),
+    })
+}
+
+#[tauri::command]
+fn delete_watch_folder(
+    app: tauri::AppHandle,
+    input: DeleteWatchFolderInput,
+) -> Result<OperationResult, String> {
+    let context = ensure_ready(&app)?;
+    let folder = find_watch_folder(&context.database, &input.id)?;
+    context
+        .database
+        .delete_watch_folder(&folder.id)
+        .map_err(|error| format!("failed to delete watch folder: {error}"))?;
+    Ok(OperationResult {
+        message: format!("Deleted watch folder {}", folder.id.0),
+    })
+}
+
+#[tauri::command]
+fn delete_storage_root(
+    app: tauri::AppHandle,
+    input: DeleteStorageRootInput,
+) -> Result<OperationResult, String> {
+    let context = ensure_ready(&app)?;
+    let storage_root = find_storage_root(&context.database, &input.id)?;
+
+    let dependent_watch_folders = context
+        .database
+        .list_watch_folders()
+        .map_err(|error| format!("failed to load watch folders: {error}"))?
+        .into_iter()
+        .filter(|folder| folder.storage_root_id == storage_root.id)
+        .count();
+    if dependent_watch_folders > 0 {
+        return Err(format!(
+            "storage root {} is still used by {} watch folder(s)",
+            storage_root.name, dependent_watch_folders
+        ));
+    }
+
+    let dependent_presets = context
+        .database
+        .list_presets()
+        .map_err(|error| format!("failed to load presets: {error}"))?
+        .into_iter()
+        .filter(|preset| {
+            preset.target_storage_root_id == storage_root.id
+                || preset.favorite_target_storage_root_id.as_ref() == Some(&storage_root.id)
+        })
+        .count();
+    if dependent_presets > 0 {
+        return Err(format!(
+            "storage root {} is still used by {} preset(s)",
+            storage_root.name, dependent_presets
+        ));
+    }
+
+    let dependent_instances = context
+        .database
+        .list_all_instances()
+        .map_err(|error| format!("failed to load asset instances: {error}"))?
+        .into_iter()
+        .filter(|instance| instance.storage_root_id == storage_root.id)
+        .count();
+    if dependent_instances > 0 {
+        return Err(format!(
+            "storage root {} is still referenced by {} asset instance(s)",
+            storage_root.name, dependent_instances
+        ));
+    }
+
+    context
+        .database
+        .delete_storage_root(&storage_root.id)
+        .map_err(|error| format!("failed to delete storage root: {error}"))?;
+    Ok(OperationResult {
+        message: format!("Deleted storage root {}", storage_root.name),
+    })
+}
+
+#[tauri::command]
+fn storage_root_folder_tree(
+    app: tauri::AppHandle,
+    input: StorageRootFolderTreeInput,
+) -> Result<Vec<FolderTreeNode>, String> {
+    let context = ensure_ready(&app)?;
+    let storage_root = find_storage_root(&context.database, &input.storage_root_id)?;
+    if !storage_root.root_path.exists() {
+        return Ok(Vec::new());
+    }
+    Ok(collect_directory_tree(
+        &storage_root.root_path,
+        &storage_root.root_path,
+        1,
+        3,
+    ))
+}
+
+#[tauri::command]
+fn save_storage_root_folder_selection(
+    app: tauri::AppHandle,
+    input: SaveStorageRootFolderSelectionInput,
+) -> Result<OperationResult, String> {
+    let context = ensure_ready(&app)?;
+    let storage_root = find_storage_root(&context.database, &input.storage_root_id)?;
+    let existing_watch_folders = context
+        .database
+        .list_watch_folders()
+        .map_err(|error| format!("failed to load watch folders: {error}"))?;
+
+    let managed_watch_folders = existing_watch_folders
+        .iter()
+        .filter(|folder| folder.storage_root_id == storage_root.id && folder.area == AssetArea::Inbox)
+        .cloned()
+        .collect::<Vec<_>>();
+
+    let desired_paths = if input.include_root {
+        vec![storage_root.root_path.clone()]
+    } else {
+        input
+            .selected_relative_paths
+            .iter()
+            .map(|relative| storage_root.root_path.join(relative))
+            .collect::<Vec<_>>()
+    };
+
+    for folder in &managed_watch_folders {
+        if !desired_paths.iter().any(|path| path == &folder.path) {
+            context
+                .database
+                .delete_watch_folder(&folder.id)
+                .map_err(|error| format!("failed to delete watch folder: {error}"))?;
+        }
+    }
+
+    for path in desired_paths {
+        let relative_label = relative_label_from_root(&storage_root.root_path, &path);
+        let existing = managed_watch_folders.iter().find(|folder| folder.path == path);
+        let watch_folder = WatchFolder {
+            id: existing
+                .map(|folder| folder.id.clone())
+                .unwrap_or_else(|| WatchFolderId(make_id("watch", &format!("{}-{relative_label}", storage_root.name)))),
+            storage_root_id: storage_root.id.clone(),
+            path,
+            area: AssetArea::Inbox,
+            scan_mode: ScanMode::Watch,
+            enabled: true,
+        };
+        context
+            .database
+            .save_watch_folder(&watch_folder)
+            .map_err(|error| format!("failed to save watch folder selection: {error}"))?;
+    }
+
+    Ok(OperationResult {
+        message: format!("Saved folder selection for {}", storage_root.name),
     })
 }
 
@@ -3195,8 +3799,14 @@ fn save_media_tools_configuration(
             },
         )
         .map_err(|error| format!("failed to save ffprobe path: {error}"))?;
+    let ffmpeg_version = detect_media_tool_version(ffmpeg_path);
+    let ffprobe_version = detect_media_tool_version(ffprobe_path);
     Ok(OperationResult {
-        message: "Saved media tool configuration".into(),
+        message: format!(
+            "Saved media tool configuration / ffmpeg: {} / ffprobe: {}",
+            ffmpeg_version.as_deref().unwrap_or("not detected"),
+            ffprobe_version.as_deref().unwrap_or("not detected")
+        ),
     })
 }
 
@@ -3359,6 +3969,15 @@ async fn regenerate_non_primary_thumbnails_random(
 }
 
 #[tauri::command]
+fn toggle_thumbnail_pin(
+    app: tauri::AppHandle,
+    input: ToggleThumbnailPinInput,
+) -> Result<OperationResult, String> {
+    let context = ensure_ready(&app)?;
+    toggle_thumbnail_pin_internal(&context.database, &input.asset_id, &input.thumbnail_id)
+}
+
+#[tauri::command]
 async fn scan_all_watch_folders(app: tauri::AppHandle) -> Result<OperationResult, String> {
     let app_data_dir = app
         .path()
@@ -3430,9 +4049,14 @@ pub fn run() {
             inbox_overview,
             review_queue_data,
             inbox_assets_page,
+            open_in_external_player,
             asset_detail,
             add_storage_root,
             add_watch_folder,
+            delete_storage_root,
+            delete_watch_folder,
+            storage_root_folder_tree,
+            save_storage_root_folder_selection,
             add_preset,
             save_media_tools_configuration,
             download_media_tools,
@@ -3444,6 +4068,7 @@ pub fn run() {
             select_primary_thumbnail,
             generate_thumbnail_at,
             regenerate_non_primary_thumbnails_random,
+            toggle_thumbnail_pin,
             scan_all_watch_folders,
             queue_organization_for_asset,
             apply_review_decision,

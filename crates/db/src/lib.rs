@@ -17,6 +17,10 @@ const APP_SETTINGS_MIGRATION_VERSION: &str = "0002_app_settings";
 const APP_SETTINGS_MIGRATION_SQL: &str = include_str!("../migrations/0002_app_settings.sql");
 const SCAN_PIPELINE_MIGRATION_VERSION: &str = "0003_scan_pipeline";
 const SCAN_PIPELINE_MIGRATION_SQL: &str = include_str!("../migrations/0003_scan_pipeline.sql");
+const MEDIA_HEALTH_MIGRATION_VERSION: &str = "0004_media_health";
+const MEDIA_HEALTH_MIGRATION_SQL: &str = include_str!("../migrations/0004_media_health.sql");
+const THUMBNAIL_PINS_MIGRATION_VERSION: &str = "0005_thumbnail_pins";
+const THUMBNAIL_PINS_MIGRATION_SQL: &str = include_str!("../migrations/0005_thumbnail_pins.sql");
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DatabaseLocation {
@@ -81,6 +85,10 @@ impl SqliteDatabase {
             .context("failed to apply app settings migration")?;
         self.apply_migration(SCAN_PIPELINE_MIGRATION_VERSION, SCAN_PIPELINE_MIGRATION_SQL)
             .context("failed to apply scan pipeline migration")?;
+        self.apply_migration(MEDIA_HEALTH_MIGRATION_VERSION, MEDIA_HEALTH_MIGRATION_SQL)
+            .context("failed to apply media health migration")?;
+        self.apply_migration(THUMBNAIL_PINS_MIGRATION_VERSION, THUMBNAIL_PINS_MIGRATION_SQL)
+            .context("failed to apply thumbnail pins migration")?;
 
         Ok(())
     }
@@ -267,6 +275,8 @@ pub trait StorageRepository {
     fn list_watch_folders(&self) -> anyhow::Result<Vec<WatchFolder>>;
     fn save_storage_root(&self, storage_root: &StorageRoot) -> anyhow::Result<()>;
     fn save_watch_folder(&self, watch_folder: &WatchFolder) -> anyhow::Result<()>;
+    fn delete_storage_root(&self, storage_root_id: &StorageRootId) -> anyhow::Result<()>;
+    fn delete_watch_folder(&self, watch_folder_id: &WatchFolderId) -> anyhow::Result<()>;
 }
 
 pub trait PresetRepository {
@@ -349,6 +359,7 @@ fn row_to_thumbnail(row: &Row<'_>) -> rusqlite::Result<ThumbnailArtifact> {
         kind: text_to_enum(row.get("kind")?).map_err(to_sql_err)?,
         time_ms: row.get("time_ms")?,
         source: text_to_enum(row.get("source")?).map_err(to_sql_err)?,
+        pinned: row.get::<_, i64>("pinned").unwrap_or(0) != 0,
         width: row.get("width")?,
         height: row.get("height")?,
         score: row.get("score")?,
@@ -483,6 +494,26 @@ impl StorageRepository for SqliteDatabase {
             .context("failed to save watch folder")?;
         Ok(())
     }
+
+    fn delete_storage_root(&self, storage_root_id: &StorageRootId) -> anyhow::Result<()> {
+        self.connection
+            .execute(
+                "DELETE FROM storage_roots WHERE id = ?1",
+                [storage_root_id.0.clone()],
+            )
+            .context("failed to delete storage root")?;
+        Ok(())
+    }
+
+    fn delete_watch_folder(&self, watch_folder_id: &WatchFolderId) -> anyhow::Result<()> {
+        self.connection
+            .execute(
+                "DELETE FROM watch_folders WHERE id = ?1",
+                [watch_folder_id.0.clone()],
+            )
+            .context("failed to delete watch folder")?;
+        Ok(())
+    }
 }
 
 impl AssetRepository for SqliteDatabase {
@@ -606,9 +637,9 @@ impl ThumbnailRepository for SqliteDatabase {
         for thumbnail in thumbnails {
             tx.execute(
                 "INSERT INTO thumbnails (
-                    id, asset_id, path, kind, time_ms, source, width, height, score,
+                    id, asset_id, path, kind, time_ms, source, pinned, width, height, score,
                     generated_at_epoch_ms, created_at_epoch_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     thumbnail.id,
                     asset_id.0,
@@ -616,6 +647,7 @@ impl ThumbnailRepository for SqliteDatabase {
                     enum_to_text(&thumbnail.kind)?,
                     thumbnail.time_ms,
                     enum_to_text(&thumbnail.source)?,
+                    i64::from(thumbnail.pinned),
                     thumbnail.width,
                     thumbnail.height,
                     thumbnail.score,
@@ -639,14 +671,15 @@ impl ThumbnailRepository for SqliteDatabase {
         self.connection
             .execute(
                 "INSERT INTO thumbnails (
-                    id, asset_id, path, kind, time_ms, source, width, height, score,
+                    id, asset_id, path, kind, time_ms, source, pinned, width, height, score,
                     generated_at_epoch_ms, created_at_epoch_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                  ON CONFLICT(id) DO UPDATE SET
                     path = excluded.path,
                     kind = excluded.kind,
                     time_ms = excluded.time_ms,
                     source = excluded.source,
+                    pinned = excluded.pinned,
                     width = excluded.width,
                     height = excluded.height,
                     score = excluded.score,
@@ -658,6 +691,7 @@ impl ThumbnailRepository for SqliteDatabase {
                     enum_to_text(&thumbnail.kind)?,
                     thumbnail.time_ms,
                     enum_to_text(&thumbnail.source)?,
+                    i64::from(thumbnail.pinned),
                     thumbnail.width,
                     thumbnail.height,
                     thumbnail.score,
