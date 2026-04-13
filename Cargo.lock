@@ -1299,6 +1299,7 @@ dependencies = [
  "ghiaccio-core",
  "ghiaccio-db",
  "ghiaccio-organizer",
+ "rusqlite",
  "serde",
  "serde_json",
  "tokio",

@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::env;
 use std::io::SeekFrom;
 use std::net::SocketAddr;
@@ -30,6 +29,7 @@ use ghiaccio_db::{
     StorageRepository, ThumbnailRepository,
 };
 use ghiaccio_organizer::{plan_destination_relative_path, plan_organization};
+use rusqlite::params_from_iter;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
@@ -612,47 +612,15 @@ async fn inbox(
     Query(query): Query<ListQuery>,
 ) -> Result<Json<InboxResponse>, ApiError> {
     let database = open_database(&state.app_data_dir)?;
-    let storage_roots = database
-        .list_storage_roots()
-        .map_err(|error| ApiError::internal(format!("failed to load storage roots: {error}")))?;
-    let mut assets = database
-        .list_inbox_assets()
-        .map_err(|error| ApiError::internal(format!("failed to load inbox assets: {error}")))?;
-    let instance_map = load_instance_map(&database)?;
-    assets.sort_by(|left, right| right.imported_at_epoch_ms.cmp(&left.imported_at_epoch_ms));
-    let search = query.search.as_deref().map(str::trim).filter(|value| !value.is_empty());
-    let mut rows = Vec::with_capacity(assets.len());
-    for asset in assets {
-        let instances = instance_map
-            .get(&asset.id.0)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let row = map_asset_list_item(asset, instances, &storage_roots);
-        if let Some(search) = search {
-            let needle = search.to_ascii_lowercase();
-            if ![
-                row.title.to_ascii_lowercase(),
-                row.path.to_ascii_lowercase(),
-                row.source_name.clone().unwrap_or_default().to_ascii_lowercase(),
-            ]
-            .iter()
-            .any(|value| value.contains(&needle))
-            {
-                continue;
-            }
-        }
-        rows.push(row);
-    }
-
-    let total = rows.len();
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
-    let offset = query.offset.unwrap_or(0).min(total);
-    let assets = rows.into_iter().skip(offset).take(limit).collect::<Vec<_>>();
+    let offset = query.offset.unwrap_or(0);
+    let search = query.search.as_deref().map(str::trim).filter(|value| !value.is_empty());
+    let (total, assets) = query_asset_list_rows(&database, AssetListScope::Inbox, limit, offset, search)?;
 
     Ok(Json(InboxResponse {
         total,
         limit,
-        offset,
+        offset: offset.min(total),
         assets,
     }))
 }
@@ -1045,37 +1013,13 @@ async fn review_queue(
     Query(query): Query<ListQuery>,
 ) -> Result<Json<ReviewQueueResponse>, ApiError> {
     let database = open_database(&state.app_data_dir)?;
-    let storage_roots = database
-        .list_storage_roots()
-        .map_err(|error| ApiError::internal(format!("failed to load storage roots: {error}")))?;
-    let assets = database
-        .list_inbox_assets()
-        .map_err(|error| ApiError::internal(format!("failed to load inbox assets: {error}")))?;
-    let instance_map = load_instance_map(&database)?;
-    let mut rows = Vec::new();
-    for asset in assets {
-        if asset.review_status != ReviewStatus::New {
-            continue;
-        }
-        if !matches!(asset.media_health_status, ghiaccio_core::domain::MediaHealthStatus::Healthy) {
-            continue;
-        }
-        let instances = instance_map
-            .get(&asset.id.0)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let row = map_asset_list_item(asset, instances, &storage_roots);
-        rows.push(row);
-    }
-    rows.sort_by(|left, right| right.imported_at.cmp(&left.imported_at));
-    let total = rows.len();
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
-    let offset = query.offset.unwrap_or(0).min(total);
-    let assets = rows.into_iter().skip(offset).take(limit).collect();
+    let offset = query.offset.unwrap_or(0);
+    let (total, assets) = query_asset_list_rows(&database, AssetListScope::ReviewQueue, limit, offset, None)?;
     Ok(Json(ReviewQueueResponse {
         total,
         limit,
-        offset,
+        offset: offset.min(total),
         assets,
     }))
 }
@@ -1748,37 +1692,163 @@ fn build_asset_detail(
     }
 }
 
-fn map_asset_list_item(
-    asset: VideoAsset,
-    instances: &[AssetInstance],
-    storage_roots: &[ghiaccio_core::domain::StorageRoot],
-) -> AssetListItemResponse {
-    let detail = build_asset_detail(&asset, instances, storage_roots);
-    AssetListItemResponse {
-        id: asset.id.0,
-        title: detail.title,
-        path: detail.path,
-        primary_thumbnail_url: detail.primary_thumbnail_url,
-        source_name: detail.source_name,
-        imported_at: detail.imported_at,
-        review_status: detail.review_status,
-        metadata_status: detail.metadata_status,
-        thumbnail_status: detail.thumbnail_status,
-        media_health_status: detail.media_health_status,
-    }
+#[derive(Clone, Copy)]
+enum AssetListScope {
+    Inbox,
+    ReviewQueue,
 }
 
-fn load_instance_map(
+struct AssetListSqlRow {
+    id: String,
+    path: Option<String>,
+    source_name: Option<String>,
+    imported_at_epoch_ms: u64,
+    review_status: String,
+    metadata_status: String,
+    thumbnail_status: String,
+    media_health_status: String,
+    has_primary_thumbnail: bool,
+}
+
+fn query_asset_list_rows(
     database: &SqliteDatabase,
-) -> Result<HashMap<String, Vec<AssetInstance>>, ApiError> {
-    let instances = database
-        .list_all_instances()
-        .map_err(|error| ApiError::internal(format!("failed to load asset instances: {error}")))?;
-    let mut map: HashMap<String, Vec<AssetInstance>> = HashMap::new();
-    for instance in instances {
-        map.entry(instance.asset_id.0.clone()).or_default().push(instance);
+    scope: AssetListScope,
+    limit: usize,
+    offset: usize,
+    search: Option<&str>,
+) -> Result<(usize, Vec<AssetListItemResponse>), ApiError> {
+    let mut where_clauses = vec!["a.area = ?1".to_string()];
+    let mut params: Vec<String> = vec!["Inbox".to_string()];
+
+    if matches!(scope, AssetListScope::ReviewQueue) {
+        where_clauses.push("a.review_status = ?2".to_string());
+        where_clauses.push("a.media_health_status = ?3".to_string());
+        params.push("New".to_string());
+        params.push("Healthy".to_string());
     }
-    Ok(map)
+
+    if let Some(search) = search {
+        let placeholder = format!("%{}%", search.to_ascii_lowercase());
+        let search_start = params.len() + 1;
+        where_clauses.push(format!(
+            "(LOWER(COALESCE(pi.path, '')) LIKE ?{search_start} OR LOWER(COALESCE(sr.name, '')) LIKE ?{} )",
+            search_start + 1
+        ));
+        params.push(placeholder.clone());
+        params.push(placeholder);
+    }
+
+    let where_sql = where_clauses.join(" AND ");
+    let preferred_instance_cte = "
+        WITH preferred_instances AS (
+            SELECT * FROM (
+                SELECT
+                    ai.asset_id,
+                    ai.path,
+                    ai.storage_root_id,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY ai.asset_id
+                        ORDER BY CASE WHEN ai.status = 'Present' THEN 0 ELSE 1 END, ai.created_at_epoch_ms ASC
+                    ) AS row_rank
+                FROM asset_instances ai
+            )
+            WHERE row_rank = 1
+        )
+    ";
+
+    let count_sql = format!(
+        "{preferred_instance_cte}
+        SELECT COUNT(*)
+        FROM assets a
+        LEFT JOIN preferred_instances pi ON pi.asset_id = a.id
+        LEFT JOIN storage_roots sr ON sr.id = pi.storage_root_id
+        WHERE {where_sql}"
+    );
+    let total: usize = database
+        .connection()
+        .query_row(&count_sql, params_from_iter(params.iter()), |row| row.get(0))
+        .map_err(|error| ApiError::internal(format!("failed to count asset rows: {error}")))?;
+
+    let mut page_params = params.clone();
+    page_params.push(limit.to_string());
+    page_params.push(offset.min(total).to_string());
+    let limit_index = page_params.len() - 1;
+    let offset_index = page_params.len();
+
+    let page_sql = format!(
+        "{preferred_instance_cte}
+        SELECT
+            a.id,
+            pi.path,
+            sr.name AS source_name,
+            a.imported_at_epoch_ms,
+            a.review_status,
+            a.metadata_status,
+            a.thumbnail_status,
+            a.media_health_status,
+            a.primary_thumbnail_id
+        FROM assets a
+        LEFT JOIN preferred_instances pi ON pi.asset_id = a.id
+        LEFT JOIN storage_roots sr ON sr.id = pi.storage_root_id
+        WHERE {where_sql}
+        ORDER BY a.imported_at_epoch_ms DESC
+        LIMIT ?{limit_index} OFFSET ?{offset_index}"
+    );
+
+    let mut statement = database
+        .connection()
+        .prepare(&page_sql)
+        .map_err(|error| ApiError::internal(format!("failed to prepare asset list query: {error}")))?;
+    let rows = statement
+        .query_map(params_from_iter(page_params.iter()), |row| {
+            Ok(AssetListSqlRow {
+                id: row.get("id")?,
+                path: row.get("path")?,
+                source_name: row.get("source_name")?,
+                imported_at_epoch_ms: row.get("imported_at_epoch_ms")?,
+                review_status: row.get("review_status")?,
+                metadata_status: row.get("metadata_status")?,
+                thumbnail_status: row.get("thumbnail_status")?,
+                media_health_status: row.get("media_health_status")?,
+                has_primary_thumbnail: row.get::<_, Option<String>>("primary_thumbnail_id")?.is_some(),
+            })
+        })
+        .map_err(|error| ApiError::internal(format!("failed to query asset list rows: {error}")))?;
+
+    let assets = rows
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|error| ApiError::internal(format!("failed to map asset list rows: {error}")))?
+        .into_iter()
+        .map(asset_list_item_from_sql_row)
+        .collect();
+
+    Ok((total, assets))
+}
+
+fn asset_list_item_from_sql_row(row: AssetListSqlRow) -> AssetListItemResponse {
+    let title = row
+        .path
+        .as_deref()
+        .and_then(|path| Path::new(path).file_name())
+        .and_then(|value| value.to_str())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| row.id.clone());
+    let path = row.path.unwrap_or_default();
+    let asset_id = row.id;
+    AssetListItemResponse {
+        id: asset_id.clone(),
+        title,
+        path,
+        primary_thumbnail_url: row
+            .has_primary_thumbnail
+            .then(|| format!("/api/v1/assets/{asset_id}/primary-thumbnail")),
+        source_name: row.source_name,
+        imported_at: format_epoch_ms(Some(row.imported_at_epoch_ms)).unwrap_or_else(|| "-".into()),
+        review_status: row.review_status,
+        metadata_status: row.metadata_status,
+        thumbnail_status: row.thumbnail_status,
+        media_health_status: row.media_health_status,
+    }
 }
 
 fn preferred_instance(instances: &[AssetInstance]) -> Option<&AssetInstance> {
