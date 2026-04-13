@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
+import { MediaCommunitySkin, MediaOutlet, MediaPlayer, MediaPoster } from '@vidstack/react'
 import {
   api,
   type Preset,
@@ -121,14 +122,18 @@ function AssetVideoPreview({ asset }: { asset: InboxAsset }) {
   }
 
   return (
-    <video
-      className="asset-video"
-      controls
-      preload="metadata"
-      autoPlay
-      poster={poster ?? undefined}
+    <MediaPlayer
+      className="asset-video-player"
+      title={asset.title}
       src={src}
-    />
+      poster={poster ?? undefined}
+      autoPlay
+      playsInline
+    >
+      <MediaOutlet />
+      <MediaPoster className="asset-video-poster" alt={asset.title} />
+      <MediaCommunitySkin />
+    </MediaPlayer>
   )
 }
 
