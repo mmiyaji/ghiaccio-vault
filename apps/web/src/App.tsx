@@ -80,6 +80,28 @@ function AssetThumbnail({ asset, compact = false }: { asset: InboxAsset; compact
   )
 }
 
+function AssetVideoPreview({ asset }: { asset: InboxAsset }) {
+  const src = resolveApiUrl(asset.videoUrl)
+  if (!src) {
+    return (
+      <div className="video-fallback">
+        <AssetThumbnail asset={asset} />
+        <p className="muted">Video stream is not available for this asset.</p>
+      </div>
+    )
+  }
+
+  return (
+    <video
+      className="asset-video"
+      controls
+      preload="metadata"
+      poster={resolveApiUrl(asset.primaryThumbnailUrl) ?? undefined}
+      src={src}
+    />
+  )
+}
+
 function AssetRow({
   asset,
   selected,
@@ -473,7 +495,7 @@ export function App() {
                   {selectedInboxAsset ? (
                     <>
                       <div className="asset-detail-header">
-                        <AssetThumbnail asset={selectedInboxAsset} />
+                        <AssetVideoPreview asset={selectedInboxAsset} />
                         <div>
                           <h3>{selectedInboxAsset.title}</h3>
                           <p className="asset-path">{selectedInboxAsset.path}</p>
@@ -550,11 +572,11 @@ export function App() {
               </div>
               <div className="asset-detail-panel">
                 {selectedReviewAsset ? (
-                  <>
-                    <div className="asset-detail-header">
-                      <AssetThumbnail asset={selectedReviewAsset} />
-                      <div>
-                        <h3>{selectedReviewAsset.title}</h3>
+                    <>
+                      <div className="asset-detail-header">
+                        <AssetVideoPreview asset={selectedReviewAsset} />
+                        <div>
+                          <h3>{selectedReviewAsset.title}</h3>
                         <p className="asset-path">{selectedReviewAsset.path}</p>
                         <p className="muted">{selectedReviewAsset.sourceName ?? '-'}</p>
                       </div>

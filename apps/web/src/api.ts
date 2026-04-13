@@ -45,6 +45,7 @@ export type InboxAsset = {
   id: string
   title: string
   path: string
+  videoUrl: string | null
   primaryThumbnailUrl: string | null
   sourceName: string | null
   fileSizeBytes: number | null

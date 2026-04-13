@@ -1,5 +1,6 @@
 use std::env;
 use std::net::SocketAddr;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -24,6 +25,7 @@ use ghiaccio_db::{
     StorageRepository, ThumbnailRepository,
 };
 use serde::Serialize;
+use tower_http::cors::{Any, CorsLayer};
 
 const API_VERSION: &str = "v1";
 
@@ -108,6 +110,7 @@ pub struct InboxAssetResponse {
     id: String,
     title: String,
     path: String,
+    video_url: Option<String>,
     primary_thumbnail_url: Option<String>,
     source_name: Option<String>,
     file_size_bytes: Option<u64>,
@@ -272,10 +275,12 @@ pub async fn run_server(config: ApiServerConfig) -> anyhow::Result<()> {
         .route("/api/v1/storage", get(storage_configuration))
         .route("/api/v1/review-queue", get(review_queue))
         .route("/api/v1/assets/{asset_id}", get(asset_detail))
+        .route("/api/v1/assets/{asset_id}/video", get(asset_video))
         .route("/api/v1/assets/{asset_id}/primary-thumbnail", get(primary_thumbnail))
         .route("/api/v1/assets/{asset_id}/thumbnails/{thumbnail_id}", get(asset_thumbnail))
         .route("/api/v1/scan-jobs", post(start_scan_job))
         .route("/api/v1/media-jobs/process-queue", post(start_media_job))
+        .layer(CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any))
         .with_state(state);
 
     let listener = tokio::net::TcpListener::bind(config.bind_addr)
@@ -708,6 +713,79 @@ async fn primary_thumbnail(
     Ok((headers, Body::from(bytes)).into_response())
 }
 
+async fn asset_video(
+    State(state): State<ApiState>,
+    AxumPath(asset_id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let database = open_database(&state.app_data_dir)?;
+    let asset_key = ghiaccio_core::domain::VideoAssetId(asset_id.clone());
+    database
+        .get_asset(&asset_key)
+        .map_err(|error| ApiError::internal(format!("failed to load asset: {error}")))?
+        .ok_or_else(|| ApiError {
+            status: StatusCode::NOT_FOUND,
+            message: format!("asset was not found: {asset_id}"),
+        })?;
+
+    let instances = database
+        .list_instances_for_asset(&asset_key)
+        .map_err(|error| ApiError::internal(format!("failed to load asset instances: {error}")))?;
+    let media_path = choose_asset_media_path(&instances).ok_or_else(|| ApiError {
+        status: StatusCode::NOT_FOUND,
+        message: format!("media file was not found for asset: {asset_id}"),
+    })?;
+
+    let mut file = std::fs::File::open(&media_path)
+        .map_err(|error| ApiError::internal(format!("failed to open media file: {error}")))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| ApiError::internal(format!("failed to read media metadata: {error}")))?;
+    let file_len = metadata.len();
+
+    let mut response_headers = HeaderMap::new();
+    response_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(content_type_for_path(&media_path)),
+    );
+    response_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    response_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+
+    if let Some(range_header) = headers.get(header::RANGE).and_then(|value| value.to_str().ok()) {
+        if let Some((start, end)) = parse_byte_range(range_header, file_len) {
+            let length = end.saturating_sub(start).saturating_add(1);
+            let mut buffer = vec![0_u8; length as usize];
+            file.seek(SeekFrom::Start(start))
+                .map_err(|error| ApiError::internal(format!("failed to seek media file: {error}")))?;
+            file.read_exact(&mut buffer)
+                .map_err(|error| ApiError::internal(format!("failed to read media range: {error}")))?;
+
+            let content_range = format!("bytes {start}-{end}/{file_len}");
+            response_headers.insert(
+                header::CONTENT_RANGE,
+                HeaderValue::from_str(&content_range)
+                    .map_err(|error| ApiError::internal(format!("failed to set content-range: {error}")))?,
+            );
+            response_headers.insert(
+                header::CONTENT_LENGTH,
+                HeaderValue::from_str(&length.to_string())
+                    .map_err(|error| ApiError::internal(format!("failed to set content-length: {error}")))?,
+            );
+            return Ok((StatusCode::PARTIAL_CONTENT, response_headers, Body::from(buffer)).into_response());
+        }
+    }
+
+    let mut buffer = Vec::with_capacity(file_len as usize);
+    file.read_to_end(&mut buffer)
+        .map_err(|error| ApiError::internal(format!("failed to read media file: {error}")))?;
+    response_headers.insert(
+        header::CONTENT_LENGTH,
+        HeaderValue::from_str(&file_len.to_string())
+            .map_err(|error| ApiError::internal(format!("failed to set content-length: {error}")))?,
+    );
+    Ok((StatusCode::OK, response_headers, Body::from(buffer)).into_response())
+}
+
 async fn asset_thumbnail(
     State(state): State<ApiState>,
     AxumPath((asset_id, thumbnail_id)): AxumPath<(String, String)>,
@@ -866,6 +944,8 @@ fn map_inbox_asset(
         id: asset_id.clone(),
         title,
         path,
+        video_url: preferred_instance
+            .map(|_| format!("/api/v1/assets/{asset_id}/video")),
         primary_thumbnail_url: asset
             .primary_thumbnail_id
             .as_ref()
@@ -900,8 +980,54 @@ fn content_type_for_path(path: &Path) -> &'static str {
         Some("png") => "image/png",
         Some("webp") => "image/webp",
         Some("gif") => "image/gif",
+        Some("mp4" | "m4v" | "mp4v") => "video/mp4",
+        Some("webm") => "video/webm",
+        Some("mov" | "qt") => "video/quicktime",
+        Some("mkv") => "video/x-matroska",
+        Some("avi") => "video/x-msvideo",
+        Some("wmv" | "asf") => "video/x-ms-wmv",
+        Some("mpeg" | "mpg" | "mpe" | "m1v" | "m2v" | "mpv" | "mpv2" | "ts" | "mts" | "m2ts") => "video/mpeg",
         _ => "application/octet-stream",
     }
+}
+
+fn choose_asset_media_path(instances: &[AssetInstance]) -> Option<PathBuf> {
+    instances
+        .iter()
+        .find(|instance| matches!(instance.status, AssetInstanceStatus::Present) && instance.path.exists())
+        .or_else(|| instances.iter().find(|instance| instance.path.exists()))
+        .map(|instance| instance.path.clone())
+}
+
+fn parse_byte_range(value: &str, file_len: u64) -> Option<(u64, u64)> {
+    if file_len == 0 {
+        return None;
+    }
+    let value = value.strip_prefix("bytes=")?;
+    let (start_raw, end_raw) = value.split_once('-')?;
+
+    if start_raw.is_empty() {
+        let suffix_len = end_raw.parse::<u64>().ok()?;
+        if suffix_len == 0 {
+            return None;
+        }
+        let clamped = suffix_len.min(file_len);
+        return Some((file_len - clamped, file_len - 1));
+    }
+
+    let start = start_raw.parse::<u64>().ok()?;
+    if start >= file_len {
+        return None;
+    }
+    let end = if end_raw.is_empty() {
+        file_len - 1
+    } else {
+        end_raw.parse::<u64>().ok()?.min(file_len - 1)
+    };
+    if start > end {
+        return None;
+    }
+    Some((start, end))
 }
 
 fn format_duration(metadata: &Option<VideoMetadata>) -> String {
