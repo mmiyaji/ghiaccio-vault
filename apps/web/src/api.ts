@@ -45,6 +45,7 @@ export type InboxAsset = {
   id: string
   title: string
   path: string
+  primaryThumbnailUrl: string | null
   sourceName: string | null
   fileSizeBytes: number | null
   importedAt: string
@@ -122,4 +123,10 @@ export const api = {
   startScan: () => request<OperationResponse>('/api/v1/scan-jobs', { method: 'POST' }),
   startMediaQueue: () =>
     request<OperationResponse>('/api/v1/media-jobs/process-queue', { method: 'POST' }),
+}
+
+export function resolveApiUrl(path: string | null | undefined) {
+  if (!path) return null
+  if (path.startsWith('http://') || path.startsWith('https://')) return path
+  return `${apiBaseUrl}${path}`
 }

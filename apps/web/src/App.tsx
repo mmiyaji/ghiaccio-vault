@@ -1,5 +1,13 @@
 import { useEffect, useMemo, useState } from 'react'
-import { api, type DashboardResponse, type HealthResponse, type InboxAsset, type JobsResponse, type VersionResponse } from './api'
+import {
+  api,
+  resolveApiUrl,
+  type DashboardResponse,
+  type HealthResponse,
+  type InboxAsset,
+  type JobsResponse,
+  type VersionResponse,
+} from './api'
 
 function formatCount(value: number) {
   return value.toLocaleString('ja-JP')
@@ -247,6 +255,7 @@ export function App() {
             <table>
               <thead>
                 <tr>
+                  <th>Thumb</th>
                   <th>Title</th>
                   <th>Source</th>
                   <th>Size</th>
@@ -261,6 +270,18 @@ export function App() {
               <tbody>
                 {filteredInbox.slice(0, 100).map((asset) => (
                   <tr key={asset.id}>
+                    <td className="thumb-cell">
+                      {asset.primaryThumbnailUrl ? (
+                        <img
+                          className="asset-thumb"
+                          src={resolveApiUrl(asset.primaryThumbnailUrl) ?? undefined}
+                          alt={asset.title}
+                          loading="lazy"
+                        />
+                      ) : (
+                        <div className="asset-thumb asset-thumb--empty">No image</div>
+                      )}
+                    </td>
                     <td>
                       <div className="asset-title">{asset.title}</div>
                       <div className="asset-path">{asset.path}</div>

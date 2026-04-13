@@ -317,6 +317,30 @@ thead th {
   margin-bottom: 2px;
 }
 
+.thumb-cell {
+  width: 118px;
+}
+
+.asset-thumb {
+  width: 92px;
+  height: 56px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: #eef3f8;
+  object-fit: cover;
+  display: block;
+}
+
+.asset-thumb--empty {
+  display: grid;
+  place-items: center;
+  color: var(--muted);
+  font-size: 0.72rem;
+  background:
+    linear-gradient(135deg, rgba(0, 90, 194, 0.08), rgba(255, 255, 255, 0.85)),
+    #eef3f8;
+}
+
 .asset-path {
   color: var(--muted);
   font-size: 0.85rem;

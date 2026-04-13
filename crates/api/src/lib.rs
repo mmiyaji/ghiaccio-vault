@@ -7,8 +7,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
-use axum::extract::State;
-use axum::http::StatusCode;
+use axum::body::Body;
+use axum::extract::{Path as AxumPath, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -20,6 +21,7 @@ use ghiaccio_core::domain::{
 use ghiaccio_db::{
     AssetInstanceRepository, AssetRepository, DatabaseLocation, JobRepository,
     MediaEnrichmentRepository, ScanSessionRepository, SqliteDatabase, StorageRepository,
+    ThumbnailRepository,
 };
 use serde::Serialize;
 
@@ -106,6 +108,7 @@ pub struct InboxAssetResponse {
     id: String,
     title: String,
     path: String,
+    primary_thumbnail_url: Option<String>,
     source_name: Option<String>,
     file_size_bytes: Option<u64>,
     imported_at: String,
@@ -193,6 +196,7 @@ pub async fn run_server(config: ApiServerConfig) -> anyhow::Result<()> {
         .route("/api/v1/dashboard", get(dashboard))
         .route("/api/v1/inbox", get(inbox))
         .route("/api/v1/jobs", get(jobs))
+        .route("/api/v1/assets/{asset_id}/primary-thumbnail", get(primary_thumbnail))
         .route("/api/v1/scan-jobs", post(start_scan_job))
         .route("/api/v1/media-jobs/process-queue", post(start_media_job))
         .with_state(state);
@@ -447,6 +451,52 @@ async fn jobs(State(state): State<ApiState>) -> Result<Json<JobsResponse>, ApiEr
     }))
 }
 
+async fn primary_thumbnail(
+    State(state): State<ApiState>,
+    AxumPath(asset_id): AxumPath<String>,
+) -> Result<Response, ApiError> {
+    let database = open_database(&state.app_data_dir)?;
+    let asset = database
+        .get_asset(&ghiaccio_core::domain::VideoAssetId(asset_id.clone()))
+        .map_err(|error| ApiError::internal(format!("failed to load asset: {error}")))?
+        .ok_or_else(|| ApiError {
+            status: StatusCode::NOT_FOUND,
+            message: format!("asset was not found: {asset_id}"),
+        })?;
+
+    let mut candidate_paths = Vec::new();
+    if let Some(path) = asset.primary_thumbnail_id {
+        candidate_paths.push(PathBuf::from(path));
+    }
+    let thumbnails = database
+        .list_thumbnails_for_asset(&ghiaccio_core::domain::VideoAssetId(asset_id.clone()))
+        .map_err(|error| ApiError::internal(format!("failed to load thumbnails: {error}")))?;
+    if let Some(primary) = thumbnails
+        .into_iter()
+        .find(|thumbnail| matches!(thumbnail.kind, ghiaccio_core::domain::ThumbnailKind::Primary))
+    {
+        candidate_paths.push(primary.path);
+    }
+
+    let thumbnail_path = candidate_paths
+        .into_iter()
+        .find(|path| path.exists())
+        .ok_or_else(|| ApiError {
+            status: StatusCode::NOT_FOUND,
+            message: format!("primary thumbnail was not found for asset: {asset_id}"),
+        })?;
+    let bytes = std::fs::read(&thumbnail_path)
+        .map_err(|error| ApiError::internal(format!("failed to read thumbnail: {error}")))?;
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(content_type_for_path(&thumbnail_path)),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok((headers, Body::from(bytes)).into_response())
+}
+
 async fn start_scan_job(
     State(state): State<ApiState>,
 ) -> Result<(StatusCode, Json<OperationResponse>), ApiError> {
@@ -551,6 +601,7 @@ fn map_inbox_asset(
     instances: &[AssetInstance],
     storage_roots: &[ghiaccio_core::domain::StorageRoot],
 ) -> InboxAssetResponse {
+    let asset_id = asset.id.0.clone();
     let preferred_instance = instances
         .iter()
         .find(|instance| matches!(instance.status, AssetInstanceStatus::Present))
@@ -575,9 +626,13 @@ fn map_inbox_asset(
     });
 
     InboxAssetResponse {
-        id: asset.id.0,
+        id: asset_id.clone(),
         title,
         path,
+        primary_thumbnail_url: asset
+            .primary_thumbnail_id
+            .as_ref()
+            .map(|_| format!("/api/v1/assets/{asset_id}/primary-thumbnail")),
         source_name,
         file_size_bytes: preferred_instance.map(|instance| instance.file_size_bytes),
         imported_at: format_epoch_ms(Some(asset.imported_at_epoch_ms)).unwrap_or_else(|| "-".into()),
@@ -587,6 +642,21 @@ fn map_inbox_asset(
         metadata_status: format!("{:?}", asset.metadata_status),
         thumbnail_status: format!("{:?}", asset.thumbnail_status),
         media_health_status: format!("{:?}", asset.media_health_status),
+    }
+}
+
+fn content_type_for_path(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(|value| value.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("png") => "image/png",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        _ => "application/octet-stream",
     }
 }
 
