@@ -108,28 +108,47 @@ type MockState = {
     ffmpegVersion?: string | null
     ffprobeVersion?: string | null
   }
+  scanFilters: {
+    ignoreDotfiles: boolean
+    minFileSizeMb: number
+    ignoredNamePrefixes: string
+  }
 }
 
 type FolderTreeNode = {
   name: string
   fullPath: string
   relativePath: string
+  hasChildren: boolean
+  childrenLoaded: boolean
   children: FolderTreeNode[]
 }
 
-function buildMockFolderTree(rootPath: string, children: Record<string, unknown>): FolderTreeNode[] {
+function buildMockFolderTree(
+  rootPath: string,
+  children: Record<string, unknown>,
+  currentDepth = 1,
+  maxDepth = 2,
+): FolderTreeNode[] {
   return Object.entries(children).map(([name, nested]) => {
     const fullPath = `${rootPath}/${name}`
+    const nestedChildren =
+      nested && typeof nested === 'object' ? (nested as Record<string, unknown>) : {}
+    const hasChildren = Object.keys(nestedChildren).length > 0
     return {
       name,
       fullPath,
       relativePath: fullPath.replace(`${rootPath}/`, ''),
+      hasChildren,
+      childrenLoaded: currentDepth < maxDepth || !hasChildren,
       children:
-        nested && typeof nested === 'object'
-          ? buildMockFolderTree(fullPath, nested as Record<string, unknown>).map((child) => ({
-              ...child,
-              relativePath: child.fullPath.replace(`${rootPath}/`, ''),
-            }))
+        hasChildren && currentDepth < maxDepth
+          ? buildMockFolderTree(fullPath, nestedChildren, currentDepth + 1, maxDepth).map(
+              (child) => ({
+                ...child,
+                relativePath: child.fullPath.replace(`${rootPath}/`, ''),
+              }),
+            )
           : [],
     }
   })
@@ -320,6 +339,11 @@ function createInitialState(): MockState {
       ffmpegVersion: null,
       ffprobeVersion: null,
     },
+    scanFilters: {
+      ignoreDotfiles: true,
+      minFileSizeMb: 0,
+      ignoredNamePrefixes: '._, ~$',
+    },
   }
 }
 
@@ -471,6 +495,10 @@ function mediaToolsPayload() {
   return mockState.mediaTools
 }
 
+function scanFilterPayload() {
+  return mockState.scanFilters
+}
+
 function reviewQueuePayload() {
   const assets = mockState.assets
     .filter((asset) => asset.area === 'Inbox')
@@ -601,7 +629,30 @@ function storageRootFolderTree(input: { storageRootId: string }) {
       archive: {},
     },
   }
-  return buildMockFolderTree(root.path, templates[root.id] ?? { sample: {}, nested: { child: {} } })
+  const template = templates[root.id] ?? {
+    sample: {},
+    nested: { child: { deep: { leaf: {} } } },
+  }
+  const relativePath = (input as { relativePath?: string | null }).relativePath?.trim()
+  const maxDepth = Math.max(1, Number((input as { maxDepth?: number }).maxDepth ?? 2))
+  if (!relativePath) {
+    return buildMockFolderTree(root.path, template, 1, maxDepth)
+  }
+
+  const segments = relativePath.split('/').filter(Boolean)
+  let cursor: Record<string, unknown> = template
+  let currentPath = root.path
+  for (const segment of segments) {
+    const next = cursor[segment]
+    if (!next || typeof next !== 'object') return []
+    cursor = next as Record<string, unknown>
+    currentPath = `${currentPath}/${segment}`
+  }
+
+  return buildMockFolderTree(currentPath, cursor, 1, maxDepth).map((child) => ({
+    ...child,
+    relativePath: child.fullPath.replace(`${root.path}/`, ''),
+  }))
 }
 
 function saveStorageRootFolderSelection(input: {
@@ -792,6 +843,19 @@ function saveMediaTools(input: { ffmpegPath: string; ffprobePath: string }) {
   return { message: 'Saved media tool configuration / ffmpeg: mock-build / ffprobe: mock-build' }
 }
 
+function saveScanFilters(input: {
+  ignoreDotfiles: boolean
+  minFileSizeMb: number
+  ignoredNamePrefixes: string
+}) {
+  mockState.scanFilters = {
+    ignoreDotfiles: input.ignoreDotfiles,
+    minFileSizeMb: Number(input.minFileSizeMb || 0),
+    ignoredNamePrefixes: input.ignoredNamePrefixes,
+  }
+  return { message: 'Saved scan filters' }
+}
+
 function downloadMediaTools() {
   mockState.mediaTools = {
     ffmpegPath: 'C:/mock/tools/ffmpeg/current/bin/ffmpeg.exe',
@@ -965,6 +1029,8 @@ async function invokeMock<T>(command: string, args?: Record<string, unknown>): P
       return reviewQueuePayload() as T
     case 'media_tools_configuration':
       return mediaToolsPayload() as T
+    case 'scan_filter_configuration':
+      return scanFilterPayload() as T
     case 'open_in_external_player':
       return openInExternalPlayer((args?.input ?? {}) as never) as T
     case 'asset_detail':
@@ -985,6 +1051,8 @@ async function invokeMock<T>(command: string, args?: Record<string, unknown>): P
       return addPreset((args?.input ?? {}) as never) as T
     case 'save_media_tools_configuration':
       return saveMediaTools((args?.input ?? {}) as never) as T
+    case 'save_scan_filter_configuration':
+      return saveScanFilters((args?.input ?? {}) as never) as T
     case 'download_media_tools':
       return downloadMediaTools() as T
     case 'cancel_media_tools_download':

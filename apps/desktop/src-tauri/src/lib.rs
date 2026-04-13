@@ -1,8 +1,9 @@
 ﻿use std::collections::HashSet;
+use std::env;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -179,6 +180,8 @@ struct FolderTreeNode {
     name: String,
     full_path: String,
     relative_path: String,
+    has_children: bool,
+    children_loaded: bool,
     children: Vec<FolderTreeNode>,
 }
 
@@ -318,6 +321,8 @@ struct DeleteWatchFolderInput {
 #[serde(rename_all = "camelCase")]
 struct StorageRootFolderTreeInput {
     storage_root_id: String,
+    relative_path: Option<String>,
+    max_depth: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -407,11 +412,27 @@ struct MediaToolsConfig {
     ffprobe_version: Option<String>,
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct ScanFilterConfig {
+    ignore_dotfiles: bool,
+    min_file_size_mb: u64,
+    ignored_name_prefixes: String,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SaveMediaToolsInput {
     ffmpeg_path: String,
     ffprobe_path: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveScanFilterInput {
+    ignore_dotfiles: bool,
+    min_file_size_mb: u64,
+    ignored_name_prefixes: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -463,6 +484,48 @@ struct AppContext {
 struct DownloadState {
     media_tools_active: AtomicBool,
     cancel_media_tools: AtomicBool,
+    scan_active: AtomicBool,
+    media_queue_active: AtomicBool,
+}
+
+enum WorkerMode {
+    Scan,
+    Media,
+}
+
+fn parse_worker_mode_args() -> Result<Option<(WorkerMode, PathBuf)>, String> {
+    let mut worker_mode = None;
+    let mut app_data_dir = None;
+    let mut args = env::args().skip(1);
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--worker-mode" => {
+                let Some(value) = args.next() else {
+                    return Err("missing value for --worker-mode".into());
+                };
+                worker_mode = Some(match value.as_str() {
+                    "scan" => WorkerMode::Scan,
+                    "media" => WorkerMode::Media,
+                    _ => return Err(format!("unsupported worker mode: {value}")),
+                });
+            }
+            "--app-data-dir" => {
+                let Some(value) = args.next() else {
+                    return Err("missing value for --app-data-dir".into());
+                };
+                app_data_dir = Some(PathBuf::from(value));
+            }
+            _ => {}
+        }
+    }
+
+    match (worker_mode, app_data_dir) {
+        (Some(mode), Some(dir)) => Ok(Some((mode, dir))),
+        (None, None) => Ok(None),
+        (Some(_), None) => Err("missing --app-data-dir for worker mode".into()),
+        (None, Some(_)) => Err("missing --worker-mode".into()),
+    }
 }
 
 struct DemoPaths {
@@ -1116,6 +1179,68 @@ fn ensure_ready_from_dir(app_data_dir: PathBuf) -> Result<AppContext, String> {
     Ok(context)
 }
 
+fn run_worker_mode(mode: WorkerMode, app_data_dir: PathBuf) -> Result<(), String> {
+    let context = ensure_ready_from_dir(app_data_dir)?;
+    match mode {
+        WorkerMode::Scan => {
+            scan_all_watch_folders_internal(&context.database, &context.app_data_dir)?;
+        }
+        WorkerMode::Media => {
+            process_media_enrichment_queue_internal(&context.database, &context.app_data_dir)?;
+        }
+    }
+    Ok(())
+}
+
+fn spawn_worker_process(
+    app: &tauri::AppHandle,
+    mode: WorkerMode,
+    active_flag: &'static str,
+) -> Result<OperationResult, String> {
+    let app_data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| format!("failed to resolve app data dir: {error}"))?;
+    let executable_path =
+        env::current_exe().map_err(|error| format!("failed to resolve current executable: {error}"))?;
+
+    let mode_arg = match mode {
+        WorkerMode::Scan => "scan",
+        WorkerMode::Media => "media",
+    };
+
+    let mut child = Command::new(executable_path)
+        .args([
+            "--worker-mode",
+            mode_arg,
+            "--app-data-dir",
+            &app_data_dir.to_string_lossy(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("failed to start {mode_arg} worker: {error}"))?;
+
+    let app_handle = app.clone();
+    std::thread::spawn(move || {
+        let _ = child.wait();
+        let state = app_handle.state::<DownloadState>();
+        match active_flag {
+            "scan" => state.scan_active.store(false, Ordering::SeqCst),
+            "media" => state.media_queue_active.store(false, Ordering::SeqCst),
+            _ => {}
+        }
+    });
+
+    Ok(OperationResult {
+        message: match mode {
+            WorkerMode::Scan => "Started scan".into(),
+            WorkerMode::Media => "Started media processing".into(),
+        },
+    })
+}
+
 fn detect_media_tool_version(path: &str) -> Option<String> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
@@ -1153,6 +1278,29 @@ fn read_media_tools_config(database: &SqliteDatabase) -> Result<MediaToolsConfig
         ffprobe_path: ffprobe_path.clone(),
         ffmpeg_version: detect_media_tool_version(&ffmpeg_path),
         ffprobe_version: detect_media_tool_version(&ffprobe_path),
+    })
+}
+
+fn read_scan_filter_config(database: &SqliteDatabase) -> Result<ScanFilterConfig, String> {
+    let ignore_dotfiles = database
+        .get_setting("scan.ignore_dotfiles")
+        .map_err(|error| format!("failed to load scan.ignore_dotfiles: {error}"))?
+        .map(|value| value == "true")
+        .unwrap_or(true);
+    let min_file_size_mb = database
+        .get_setting("scan.min_file_size_mb")
+        .map_err(|error| format!("failed to load scan.min_file_size_mb: {error}"))?
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    let ignored_name_prefixes = database
+        .get_setting("scan.ignored_name_prefixes")
+        .map_err(|error| format!("failed to load scan.ignored_name_prefixes: {error}"))?
+        .unwrap_or_else(|| "._, ~$".into());
+
+    Ok(ScanFilterConfig {
+        ignore_dotfiles,
+        min_file_size_mb,
+        ignored_name_prefixes,
     })
 }
 
@@ -1371,20 +1519,91 @@ fn is_video_file(path: &Path) -> bool {
             .and_then(|value| value.to_str())
             .map(|value| value.to_ascii_lowercase())
             .as_deref(),
-        Some("mp4" | "mov" | "mxf" | "mkv" | "avi" | "wmv" | "mts" | "m2ts" | "webm")
+        Some(
+            "mp4"
+                | "m4v"
+                | "mp4v"
+                | "mov"
+                | "qt"
+                | "mxf"
+                | "mkv"
+                | "avi"
+                | "wmv"
+                | "asf"
+                | "mts"
+                | "m2ts"
+                | "ts"
+                | "mpeg"
+                | "mpg"
+                | "mpe"
+                | "m1v"
+                | "m2v"
+                | "mpv"
+                | "mpv2"
+                | "3gp"
+                | "3gpp"
+                | "3g2"
+                | "3gp2"
+                | "webm"
+                | "flv"
+                | "f4v"
+        )
     )
 }
 
-fn collect_video_files(root: &Path, files: &mut Vec<PathBuf>) -> Result<(), String> {
+fn should_skip_video_file(
+    path: &Path,
+    file_size_bytes: u64,
+    config: &ScanFilterConfig,
+) -> bool {
+    let file_name = path.file_name().and_then(|value| value.to_str()).unwrap_or_default();
+    if config.ignore_dotfiles && file_name.starts_with('.') {
+        return true;
+    }
+
+    let ignored_prefixes = config
+        .ignored_name_prefixes
+        .split(',')
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .collect::<Vec<_>>();
+    if ignored_prefixes
+        .iter()
+        .any(|prefix| file_name.starts_with(prefix))
+    {
+        return true;
+    }
+
+    let min_size_bytes = config.min_file_size_mb.saturating_mul(1024 * 1024);
+    file_size_bytes < min_size_bytes
+}
+
+fn collect_video_files(
+    root: &Path,
+    files: &mut Vec<PathBuf>,
+    config: &ScanFilterConfig,
+) -> Result<(), String> {
     let entries = fs::read_dir(root)
         .map_err(|error| format!("failed to read directory {}: {error}", root.display()))?;
 
     for entry in entries {
         let entry = entry.map_err(|error| format!("failed to read directory entry: {error}"))?;
         let path = entry.path();
-        if path.is_dir() {
-            collect_video_files(&path, files)?;
-        } else if is_video_file(&path) {
+        let file_type = entry
+            .file_type()
+            .map_err(|error| format!("failed to inspect directory entry {}: {error}", path.display()))?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
+            collect_video_files(&path, files, config)?;
+        } else if file_type.is_file() && is_video_file(&path) {
+            let metadata = entry
+                .metadata()
+                .map_err(|error| format!("failed to inspect file {}: {error}", path.display()))?;
+            if should_skip_video_file(&path, metadata.len(), config) {
+                continue;
+            }
             files.push(path);
         }
     }
@@ -1793,6 +2012,7 @@ fn scan_all_watch_folders_internal(
     database: &SqliteDatabase,
     _app_data_dir: &Path,
 ) -> Result<OperationResult, String> {
+    let scan_filter_config = read_scan_filter_config(database)?;
     let scan_session_id = ScanSessionId(format!("scan-{}", now_epoch_ms()));
     let mut session = ScanSession {
         id: scan_session_id.clone(),
@@ -1852,7 +2072,7 @@ fn scan_all_watch_folders_internal(
             continue;
         }
         let mut files = Vec::new();
-        collect_video_files(&watch_folder.path, &mut files)?;
+        collect_video_files(&watch_folder.path, &mut files, &scan_filter_config)?;
         session.files_scanned += files.len() as u64;
         for file_path in files {
             seen_paths.insert(file_path.clone());
@@ -3159,15 +3379,30 @@ fn collect_directory_tree(
 
     directories
         .into_iter()
-        .map(|path| FolderTreeNode {
-            name: path
-                .file_name()
-                .and_then(|value| value.to_str())
-                .unwrap_or("folder")
-                .to_string(),
-            full_path: path.display().to_string(),
-            relative_path: relative_label_from_root(root_path, &path),
-            children: collect_directory_tree(root_path, &path, depth + 1, max_depth),
+        .map(|path| {
+            let has_children = fs::read_dir(&path)
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter_map(|entry| entry.ok())
+                .any(|entry| entry.path().is_dir());
+            let children_loaded = depth < max_depth || !has_children;
+            FolderTreeNode {
+                name: path
+                    .file_name()
+                    .and_then(|value| value.to_str())
+                    .unwrap_or("folder")
+                    .to_string(),
+                full_path: path.display().to_string(),
+                relative_path: relative_label_from_root(root_path, &path),
+                has_children,
+                children_loaded,
+                children: if depth < max_depth {
+                    collect_directory_tree(root_path, &path, depth + 1, max_depth)
+                } else {
+                    Vec::new()
+                },
+            }
         })
         .collect()
 }
@@ -3466,6 +3701,12 @@ fn media_tools_configuration(app: tauri::AppHandle) -> Result<MediaToolsConfig, 
 }
 
 #[tauri::command]
+fn scan_filter_configuration(app: tauri::AppHandle) -> Result<ScanFilterConfig, String> {
+    let context = ensure_ready(&app)?;
+    read_scan_filter_config(&context.database)
+}
+
+#[tauri::command]
 fn inbox_overview(app: tauri::AppHandle) -> Result<InboxOverviewData, String> {
     let context = ensure_ready(&app)?;
     load_inbox_overview(&context.database)
@@ -3674,14 +3915,23 @@ fn storage_root_folder_tree(
 ) -> Result<Vec<FolderTreeNode>, String> {
     let context = ensure_ready(&app)?;
     let storage_root = find_storage_root(&context.database, &input.storage_root_id)?;
-    if !storage_root.root_path.exists() {
+    let relative_path = input
+        .relative_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && *value != ".");
+    let start_path = relative_path
+        .map(|value| storage_root.root_path.join(value))
+        .unwrap_or_else(|| storage_root.root_path.clone());
+    if !start_path.exists() {
         return Ok(Vec::new());
     }
+    let max_depth = input.max_depth.unwrap_or(2).max(1);
     Ok(collect_directory_tree(
         &storage_root.root_path,
-        &storage_root.root_path,
+        &start_path,
         1,
-        3,
+        max_depth,
     ))
 }
 
@@ -3724,7 +3974,10 @@ fn save_storage_root_folder_selection(
 
     for path in desired_paths {
         let relative_label = relative_label_from_root(&storage_root.root_path, &path);
-        let existing = managed_watch_folders.iter().find(|folder| folder.path == path);
+        let existing = existing_watch_folders
+            .iter()
+            .find(|folder| folder.path == path)
+            .or_else(|| managed_watch_folders.iter().find(|folder| folder.path == path));
         let watch_folder = WatchFolder {
             id: existing
                 .map(|folder| folder.id.clone())
@@ -3811,6 +4064,39 @@ fn save_media_tools_configuration(
 }
 
 #[tauri::command]
+fn save_scan_filter_configuration(
+    app: tauri::AppHandle,
+    input: SaveScanFilterInput,
+) -> Result<OperationResult, String> {
+    let context = ensure_ready(&app)?;
+    context
+        .database
+        .upsert_setting(
+            "scan.ignore_dotfiles",
+            Some(if input.ignore_dotfiles { "true" } else { "false" }),
+        )
+        .map_err(|error| format!("failed to save scan.ignore_dotfiles: {error}"))?;
+    context
+        .database
+        .upsert_setting(
+            "scan.min_file_size_mb",
+            Some(&input.min_file_size_mb.to_string()),
+        )
+        .map_err(|error| format!("failed to save scan.min_file_size_mb: {error}"))?;
+    context
+        .database
+        .upsert_setting(
+            "scan.ignored_name_prefixes",
+            Some(input.ignored_name_prefixes.trim()),
+        )
+        .map_err(|error| format!("failed to save scan.ignored_name_prefixes: {error}"))?;
+
+    Ok(OperationResult {
+        message: "Saved scan filters".into(),
+    })
+}
+
+#[tauri::command]
 async fn download_media_tools(app: tauri::AppHandle) -> Result<OperationResult, String> {
     let state = app.state::<DownloadState>();
     if state.media_tools_active.swap(true, Ordering::SeqCst) {
@@ -3883,17 +4169,45 @@ async fn regenerate_missing_media(app: tauri::AppHandle) -> Result<OperationResu
 
 #[tauri::command]
 async fn process_media_enrichment_queue(app: tauri::AppHandle) -> Result<OperationResult, String> {
-    let app_data_dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|error| format!("failed to resolve app data dir: {error}"))?;
+    let state = app.state::<DownloadState>();
+    if state.media_queue_active.swap(true, Ordering::SeqCst) {
+        return Ok(OperationResult {
+            message: "Media processing is already running".into(),
+        });
+    }
 
-    tauri::async_runtime::spawn_blocking(move || {
-        let context = ensure_ready_from_dir(app_data_dir)?;
-        process_media_enrichment_queue_internal(&context.database, &context.app_data_dir)
-    })
-    .await
-    .map_err(|error| format!("media enrichment task failed: {error}"))?
+    let context = ensure_ready(&app).map_err(|error| {
+        state.media_queue_active.store(false, Ordering::SeqCst);
+        error
+    })?;
+    let pending_jobs = context
+        .database
+        .list_pending_media_enrichment_jobs()
+        .map_err(|error| format!("failed to load media enrichment queue: {error}"))?;
+    if pending_jobs
+        .iter()
+        .any(|job| job.status == MediaEnrichmentJobStatus::Running)
+    {
+        state.media_queue_active.store(false, Ordering::SeqCst);
+        return Ok(OperationResult {
+            message: "Media processing is already running".into(),
+        });
+    }
+    if pending_jobs.is_empty() {
+        state.media_queue_active.store(false, Ordering::SeqCst);
+        return Ok(OperationResult {
+            message: "No queued media jobs".into(),
+        });
+    }
+    drop(context);
+
+    match spawn_worker_process(&app, WorkerMode::Media, "media") {
+        Ok(result) => Ok(result),
+        Err(error) => {
+            state.media_queue_active.store(false, Ordering::SeqCst);
+            Err(error)
+        }
+    }
 }
 
 #[tauri::command]
@@ -3979,17 +4293,37 @@ fn toggle_thumbnail_pin(
 
 #[tauri::command]
 async fn scan_all_watch_folders(app: tauri::AppHandle) -> Result<OperationResult, String> {
-    let app_data_dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|error| format!("failed to resolve app data dir: {error}"))?;
+    let state = app.state::<DownloadState>();
+    if state.scan_active.swap(true, Ordering::SeqCst) {
+        return Ok(OperationResult {
+            message: "Scan is already running".into(),
+        });
+    }
+    let context = ensure_ready(&app).map_err(|error| {
+        state.scan_active.store(false, Ordering::SeqCst);
+        error
+    })?;
+    if matches!(
+        context
+            .database
+            .latest_scan_session()
+            .map_err(|error| format!("failed to load latest scan session: {error}"))?,
+            Some(session) if session.status == ScanSessionStatus::Running
+    ) {
+        state.scan_active.store(false, Ordering::SeqCst);
+        return Ok(OperationResult {
+            message: "Scan is already running".into(),
+        });
+    }
+    drop(context);
 
-    tauri::async_runtime::spawn_blocking(move || {
-        let context = ensure_ready_from_dir(app_data_dir)?;
-        scan_all_watch_folders_internal(&context.database, &context.app_data_dir)
-    })
-    .await
-    .map_err(|error| format!("scan task failed: {error}"))?
+    match spawn_worker_process(&app, WorkerMode::Scan, "scan") {
+        Ok(result) => Ok(result),
+        Err(error) => {
+            state.scan_active.store(false, Ordering::SeqCst);
+            Err(error)
+        }
+    }
 }
 
 #[tauri::command]
@@ -4039,6 +4373,24 @@ async fn run_pending_jobs(app: tauri::AppHandle) -> Result<JobExecutionResult, S
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    match parse_worker_mode_args() {
+        Ok(Some((mode, app_data_dir))) => {
+            let exit_code = match run_worker_mode(mode, app_data_dir) {
+                Ok(()) => 0,
+                Err(error) => {
+                    eprintln!("{error}");
+                    1
+                }
+            };
+            std::process::exit(exit_code);
+        }
+        Ok(None) => {}
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+    }
+
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             app_summary,
@@ -4046,6 +4398,7 @@ pub fn run() {
             dashboard_data,
             storage_configuration,
             media_tools_configuration,
+            scan_filter_configuration,
             inbox_overview,
             review_queue_data,
             inbox_assets_page,
@@ -4059,6 +4412,7 @@ pub fn run() {
             save_storage_root_folder_selection,
             add_preset,
             save_media_tools_configuration,
+            save_scan_filter_configuration,
             download_media_tools,
             cancel_media_tools_download,
             regenerate_asset_media,

@@ -100,6 +100,8 @@ export type FolderTreeNode = {
   name: string
   fullPath: string
   relativePath: string
+  hasChildren: boolean
+  childrenLoaded: boolean
   children: FolderTreeNode[]
 }
 
@@ -108,6 +110,12 @@ export type MediaToolsConfig = {
   ffprobePath: string
   ffmpegVersion?: string | null
   ffprobeVersion?: string | null
+}
+
+export type ScanFilterConfig = {
+  ignoreDotfiles: boolean
+  minFileSizeMb: number
+  ignoredNamePrefixes: string
 }
 
 export type InboxAssetRow = {
@@ -235,4 +243,10 @@ export const initialMediaToolsForm: MediaToolsConfig = {
   ffprobePath: '',
   ffmpegVersion: null,
   ffprobeVersion: null,
+}
+
+export const initialScanFilterForm: ScanFilterConfig = {
+  ignoreDotfiles: true,
+  minFileSizeMb: 0,
+  ignoredNamePrefixes: '._, ~$',
 }

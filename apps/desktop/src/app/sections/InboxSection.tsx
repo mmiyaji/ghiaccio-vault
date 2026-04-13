@@ -550,14 +550,21 @@ export function InboxSection({
 
               <div className="scene-thumb-grid">
                 {orderedThumbnails.map((thumbnail) => (
-                  <button
+                  <div
                     key={thumbnail.id}
-                    type="button"
                     className={`scene-thumb-card ${
                       previewThumbnail?.id === thumbnail.id ? 'previewed' : ''
                     } ${thumbnail.isPrimary ? 'selected' : ''}`}
                     aria-label={`thumbnail-${thumbnail.id}`}
+                    role="button"
+                    tabIndex={0}
                     onClick={() => setPreviewThumbnailId(thumbnail.id)}
+                    onKeyDown={(event) => {
+                      if (event.key === 'Enter' || event.key === ' ') {
+                        event.preventDefault()
+                        setPreviewThumbnailId(thumbnail.id)
+                      }
+                    }}
                   >
                     <div className="scene-thumb-media">
                       {!thumbnail.isPrimary ? (
@@ -588,7 +595,7 @@ export function InboxSection({
                       <strong>{formatMillisecondsAsTimestamp(thumbnail.timeMs)}</strong>
                       <span>{thumbnail.pinned ? `${thumbnailLabel(thumbnail)} / pinned` : thumbnailLabel(thumbnail)}</span>
                     </div>
-                  </button>
+                  </div>
                 ))}
               </div>
 

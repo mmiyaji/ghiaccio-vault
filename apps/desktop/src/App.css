@@ -200,6 +200,80 @@
   gap: 14px;
 }
 
+.storage-root-editor {
+  margin-top: 20px;
+  display: grid;
+  gap: 16px;
+}
+
+.storage-root-editor__checkbox {
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.storage-root-card-list {
+  margin-top: 20px;
+  display: grid;
+  gap: 16px;
+}
+
+.storage-root-card {
+  display: grid;
+  gap: 14px;
+}
+
+.storage-root-card--active {
+  border-color: #bfd4f6;
+  box-shadow: 0 0 0 1px #d7e5fb;
+}
+
+.storage-root-card__header {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  align-items: flex-start;
+  flex-wrap: wrap;
+}
+
+.storage-root-card__title {
+  display: grid;
+  gap: 6px;
+}
+
+.storage-root-card__title > div {
+  display: inline-flex;
+  gap: 12px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.storage-root-card__actions {
+  display: inline-flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.storage-root-card__summary {
+  display: grid;
+  gap: 6px;
+  color: var(--muted-strong);
+}
+
+.storage-advanced summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--text-h);
+}
+
+.storage-advanced__content {
+  margin-top: 20px;
+  display: grid;
+  gap: 24px;
+}
+
 .folder-tree {
   display: grid;
   gap: 8px;

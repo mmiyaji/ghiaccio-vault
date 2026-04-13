@@ -22,12 +22,13 @@ import {
   type MediaToolsConfig,
   type OperationResult,
   type ReviewQueueData,
+  type ScanFilterConfig,
   type Section,
   type StorageConfigurationData,
   initialMediaToolsForm,
   initialPresetForm,
+  initialScanFilterForm,
   initialStorageRootForm,
-  initialWatchFolderForm,
 } from './app/types'
 import { invokeCommand } from './desktopApi'
 
@@ -104,6 +105,40 @@ function workflowTitle(section: Section) {
 
 void sectionTitle
 
+function mergeFolderTreeChildren(
+  nodes: FolderTreeNode[],
+  targetRelativePath: string,
+  children: FolderTreeNode[],
+): FolderTreeNode[] {
+  return nodes.map((node) => {
+    if (node.relativePath === targetRelativePath) {
+      return { ...node, children, childrenLoaded: true }
+    }
+    if (node.children.length === 0) {
+      return node
+    }
+    const nextChildren = mergeFolderTreeChildren(node.children, targetRelativePath, children)
+    return nextChildren === node.children ? node : { ...node, children: nextChildren }
+  })
+}
+
+function selectedFolderState(
+  configuration: StorageConfigurationData | null,
+  storageRootId: string,
+): { includeEntireRoot: boolean; selectedFolderPaths: string[] } {
+  const selected = (configuration?.watchFolders ?? [])
+    .filter((folder) => folder.storageRootId === storageRootId && folder.area === 'Inbox')
+    .map((folder) => folder.path)
+  const root = configuration?.storageRoots.find((item) => item.id === storageRootId)
+  const includeEntireRoot = !!root && selected.some((path) => path === root.path)
+  const selectedFolderPaths = !root
+    ? []
+    : selected
+        .filter((path) => path !== root.path)
+        .map((path) => path.replace(`${root.path}\\`, '').replace(`${root.path}/`, ''))
+  return { includeEntireRoot, selectedFolderPaths }
+}
+
 function App() {
   const [summary, setSummary] = useState('Connecting to desktop shell...')
   const [bootstrap, setBootstrap] = useState<BootstrapState | null>(null)
@@ -125,25 +160,27 @@ function App() {
     null,
   )
   const [mediaTools, setMediaTools] = useState<MediaToolsConfig>(initialMediaToolsForm)
+  const [scanFilters, setScanFilters] = useState<ScanFilterConfig>(initialScanFilterForm)
   const [section, setSection] = useState<Section>('dashboard')
   const [selectedAssetId, setSelectedAssetId] = useState<string | null>(null)
   const [selectedAssetIds, setSelectedAssetIds] = useState<string[]>([])
   const [isSidebarPinned, setIsSidebarPinned] = useState(true)
   const [isSidebarDrawerOpen, setIsSidebarDrawerOpen] = useState(false)
   const [storageRootForm, setStorageRootForm] = useState(initialStorageRootForm)
-  const [watchFolderForm, setWatchFolderForm] = useState(initialWatchFolderForm)
   const [editingStorageRootId, setEditingStorageRootId] = useState<string | null>(null)
-  const [editingWatchFolderId, setEditingWatchFolderId] = useState<string | null>(null)
   const [folderPickerRootId, setFolderPickerRootId] = useState<string | null>(null)
   const [folderTree, setFolderTree] = useState<FolderTreeNode[]>([])
   const [selectedFolderPaths, setSelectedFolderPaths] = useState<string[]>([])
   const [includeEntireRoot, setIncludeEntireRoot] = useState(false)
   const [isLoadingFolderTree, setIsLoadingFolderTree] = useState(false)
+  const [loadingFolderBranchPaths, setLoadingFolderBranchPaths] = useState<string[]>([])
   const [presetForm, setPresetForm] = useState(initialPresetForm)
   const [message, setMessage] = useState('')
   const [isScanning, setIsScanning] = useState(false)
+  const [scanSeenRunning, setScanSeenRunning] = useState(false)
   const [isRunningJobs, setIsRunningJobs] = useState(false)
   const [isProcessingMediaQueue, setIsProcessingMediaQueue] = useState(false)
+  const [mediaQueueSeenActive, setMediaQueueSeenActive] = useState(false)
   const [isDownloadingMediaTools, setIsDownloadingMediaTools] = useState(false)
   const [downloadOverlayMessage, setDownloadOverlayMessage] = useState(
     'FFmpeg をダウンロードしています。',
@@ -169,6 +206,7 @@ function App() {
       invokeCommand<DashboardData>('dashboard_data'),
       invokeCommand<StorageConfigurationData>('storage_configuration'),
       invokeCommand<MediaToolsConfig>('media_tools_configuration'),
+      invokeCommand<ScanFilterConfig>('scan_filter_configuration'),
     ])
 
     const errors: string[] = []
@@ -207,12 +245,16 @@ function App() {
       errors.push(`media_tools_configuration: ${String(results[4].reason)}`)
     }
 
+    if (results[5].status === 'fulfilled') {
+      setScanFilters(results[5].value)
+    } else {
+      setScanFilters(initialScanFilterForm)
+      errors.push(`scan_filter_configuration: ${String(results[5].reason)}`)
+    }
+
     setLoadError(errors.length > 0 ? errors.join('\n') : null)
 
     const firstStorageRootId = nextConfiguration?.storageRoots[0]?.id ?? ''
-    if (!watchFolderForm.storageRootId && firstStorageRootId) {
-      setWatchFolderForm((current) => ({ ...current, storageRootId: firstStorageRootId }))
-    }
     if (!presetForm.targetStorageRootId && firstStorageRootId) {
       setPresetForm((current) => ({ ...current, targetStorageRootId: firstStorageRootId }))
     }
@@ -337,6 +379,39 @@ function App() {
     return () => window.clearInterval(interval)
   }, [isScanning, isRunningJobs, isProcessingMediaQueue, section, inboxSortKey, selectedReviewAssetId])
 
+  useEffect(() => {
+    if (!isScanning) return
+    const status = dashboard?.scanSummary.status
+    if (!status) return
+    if (status === 'Running') {
+      setScanSeenRunning(true)
+      return
+    }
+    if (!scanSeenRunning) return
+
+    setIsScanning(false)
+    setScanSeenRunning(false)
+    setMessage(
+      `Scanned ${dashboard.scanSummary.filesScanned} files / new ${dashboard.scanSummary.discoveredAssets} / changed ${dashboard.scanSummary.changedAssets} / unchanged ${dashboard.scanSummary.unchangedAssets} / missing ${dashboard.scanSummary.missingAssets} / queued ${dashboard.scanSummary.enqueuedMediaJobs} media job(s)`,
+    )
+  }, [dashboard, isScanning, scanSeenRunning])
+
+  useEffect(() => {
+    if (!isProcessingMediaQueue) return
+    const mediaSummary = dashboard?.mediaSummary
+    if (!mediaSummary) return
+
+    if (mediaSummary.running > 0 || mediaSummary.queued > 0) {
+      setMediaQueueSeenActive(true)
+      return
+    }
+    if (!mediaQueueSeenActive) return
+
+    setIsProcessingMediaQueue(false)
+    setMediaQueueSeenActive(false)
+    setMessage('Media processing completed')
+  }, [dashboard, isProcessingMediaQueue, mediaQueueSeenActive])
+
   const storageRoots = configuration?.storageRoots ?? []
   const selectedAsset =
     inboxAssets.find((asset) => asset.id === selectedAssetId) ?? inboxAssets[0] ?? null
@@ -406,26 +481,28 @@ function App() {
   }, [selectedReviewAssetId, reviewAssets])
 
   async function submitStorageRoot() {
+    const shouldOpenPicker = storageRootForm.role === 'InboxSource'
+    const rootName = storageRootForm.name
     const result = await invokeCommand<OperationResult>('add_storage_root', {
       input: { ...storageRootForm, id: editingStorageRootId ?? undefined },
     })
     setMessage(result.message)
+    const editedRootId = editingStorageRootId
     setEditingStorageRootId(null)
     setStorageRootForm(initialStorageRootForm)
     await refreshAll()
-  }
-
-  async function submitWatchFolder() {
-    const result = await invokeCommand<OperationResult>('add_watch_folder', {
-      input: { ...watchFolderForm, id: editingWatchFolderId ?? undefined },
-    })
-    setMessage(result.message)
-    setEditingWatchFolderId(null)
-    setWatchFolderForm((current) => ({
-      ...initialWatchFolderForm,
-      storageRootId: current.storageRootId,
-    }))
-    await refreshAll()
+    if (shouldOpenPicker) {
+      const refreshedConfiguration = await invokeCommand<StorageConfigurationData>(
+        'storage_configuration',
+      ).catch(() => null)
+      const refreshedId =
+        editedRootId ??
+        refreshedConfiguration?.storageRoots.find(
+          (root) => root.name === rootName && root.roleKey === 'InboxSource',
+        )?.id
+      if (!refreshedId) return
+      await openFolderPicker(refreshedId)
+    }
   }
 
   function editStorageRoot(id: string) {
@@ -440,6 +517,9 @@ function App() {
       availability: root.availability,
       writable: root.writable,
     })
+    if (root.roleKey === 'InboxSource') {
+      void openFolderPicker(id)
+    }
   }
 
   function cancelStorageRootEdit() {
@@ -456,53 +536,26 @@ function App() {
       if (editingStorageRootId === id) {
         cancelStorageRootEdit()
       }
+      if (folderPickerRootId === id) {
+        closeFolderPicker()
+      }
       await refreshAll()
     } catch (error) {
       setMessage(error instanceof Error ? error.message : String(error))
     }
   }
 
-  function editWatchFolder(id: string) {
-    const folder = configuration?.watchFolders.find((item) => item.id === id)
-    if (!folder) return
-    setEditingWatchFolderId(id)
-    setWatchFolderForm({
-      name: folder.id.replace(/^watch-/, ''),
-      storageRootId: folder.storageRootId,
-      path: folder.path,
-      area: folder.area,
-      scanMode: folder.scanMode,
-      enabled: folder.enabled,
-    })
-  }
-
-  function cancelWatchFolderEdit() {
-    setEditingWatchFolderId(null)
-    setWatchFolderForm((current) => ({
-      ...initialWatchFolderForm,
-      storageRootId: current.storageRootId,
-    }))
-  }
-
-  async function openFolderPicker(storageRootId: string) {
-    setFolderPickerRootId(storageRootId)
-    const selected = (configuration?.watchFolders ?? [])
-      .filter((folder) => folder.storageRootId === storageRootId && folder.area === 'Inbox')
-      .map((folder) => folder.path)
-    const root = configuration?.storageRoots.find((item) => item.id === storageRootId)
-    const includesRoot = !!root && selected.some((path) => path === root.path)
-    setIncludeEntireRoot(includesRoot)
-    setSelectedFolderPaths(
-      !root
-        ? []
-        : selected
-            .filter((path) => path !== root.path)
-            .map((path) => path.replace(`${root.path}\\`, '').replace(`${root.path}/`, '')),
-    )
+  async function loadFolderPickerRoot(
+    storageRootId: string,
+    sourceConfiguration: StorageConfigurationData | null = configuration,
+  ) {
+    const nextState = selectedFolderState(sourceConfiguration, storageRootId)
+    setIncludeEntireRoot(nextState.includeEntireRoot)
+    setSelectedFolderPaths(nextState.selectedFolderPaths)
     setIsLoadingFolderTree(true)
     try {
       const result = await invokeCommand<FolderTreeNode[]>('storage_root_folder_tree', {
-        input: { storageRootId },
+        input: { storageRootId, maxDepth: 2 },
       })
       setFolderTree(result)
     } finally {
@@ -510,11 +563,21 @@ function App() {
     }
   }
 
+  async function openFolderPicker(storageRootId: string) {
+    if (folderPickerRootId === storageRootId) {
+      closeFolderPicker()
+      return
+    }
+    setFolderPickerRootId(storageRootId)
+    await loadFolderPickerRoot(storageRootId)
+  }
+
   function closeFolderPicker() {
     setFolderPickerRootId(null)
     setFolderTree([])
     setSelectedFolderPaths([])
     setIncludeEntireRoot(false)
+    setLoadingFolderBranchPaths([])
   }
 
   function toggleFolderSelection(relativePath: string) {
@@ -525,34 +588,38 @@ function App() {
     )
   }
 
+  async function loadFolderBranch(relativePath: string) {
+    if (!folderPickerRootId) return
+    setLoadingFolderBranchPaths((current) =>
+      current.includes(relativePath) ? current : [...current, relativePath],
+    )
+    try {
+      const result = await invokeCommand<FolderTreeNode[]>('storage_root_folder_tree', {
+        input: { storageRootId: folderPickerRootId, relativePath, maxDepth: 1 },
+      })
+      setFolderTree((current) => mergeFolderTreeChildren(current, relativePath, result))
+    } finally {
+      setLoadingFolderBranchPaths((current) => current.filter((value) => value !== relativePath))
+    }
+  }
+
   async function saveFolderPicker() {
     if (!folderPickerRootId) return
     try {
+      const targetRootId = folderPickerRootId
       const result = await invokeCommand<OperationResult>('save_storage_root_folder_selection', {
         input: {
-          storageRootId: folderPickerRootId,
+          storageRootId: targetRootId,
           includeRoot: includeEntireRoot,
           selectedRelativePaths: selectedFolderPaths,
         },
       })
       setMessage(result.message)
       await refreshAll()
-      closeFolderPicker()
-    } catch (error) {
-      setMessage(error instanceof Error ? error.message : String(error))
-    }
-  }
-
-  async function removeWatchFolder(id: string) {
-    try {
-      const result = await invokeCommand<OperationResult>('delete_watch_folder', {
-        input: { id },
-      })
-      setMessage(result.message)
-      if (editingWatchFolderId === id) {
-        cancelWatchFolderEdit()
-      }
-      await refreshAll()
+      const refreshedConfiguration = await invokeCommand<StorageConfigurationData>(
+        'storage_configuration',
+      ).catch(() => null)
+      await loadFolderPickerRoot(targetRootId, refreshedConfiguration)
     } catch (error) {
       setMessage(error instanceof Error ? error.message : String(error))
     }
@@ -580,6 +647,14 @@ function App() {
   async function saveMediaTools() {
     const result = await invokeCommand<OperationResult>('save_media_tools_configuration', {
       input: mediaTools,
+    })
+    setMessage(result.message)
+    await refreshShellState()
+  }
+
+  async function saveScanFilters() {
+    const result = await invokeCommand<OperationResult>('save_scan_filter_configuration', {
+      input: scanFilters,
     })
     setMessage(result.message)
     await refreshShellState()
@@ -754,27 +829,56 @@ function App() {
 
   async function processMediaQueue() {
     setIsProcessingMediaQueue(true)
+    setMediaQueueSeenActive(false)
     setMessage('メディア処理を実行しています。')
 
     try {
       const result = await invokeCommand<OperationResult>('process_media_enrichment_queue')
       setMessage(result.message)
-      await refreshAll()
-    } finally {
+      await refreshShellState()
+      const latestDashboard = await invokeCommand<DashboardData>('dashboard_data').catch(() => null)
+      if (
+        result.message !== 'Started media processing' &&
+        result.message !== 'Media processing is already running'
+      ) {
+        setIsProcessingMediaQueue(false)
+      } else if (
+        latestDashboard &&
+        latestDashboard.mediaSummary.running === 0 &&
+        latestDashboard.mediaSummary.queued === 0
+      ) {
+        setIsProcessingMediaQueue(false)
+        setMediaQueueSeenActive(false)
+        setMessage('Media processing completed')
+      }
+    } catch (error) {
       setIsProcessingMediaQueue(false)
+      setMediaQueueSeenActive(false)
+      setMessage(error instanceof Error ? error.message : String(error))
     }
   }
 
   async function scanWatchSources() {
     setIsScanning(true)
+    setScanSeenRunning(false)
     setMessage('取り込み元をスキャンしています。')
 
     try {
       const result = await invokeCommand<OperationResult>('scan_all_watch_folders')
       setMessage(result.message)
-      await refreshAll()
-    } finally {
+      await refreshShellState()
+      const latestDashboard = await invokeCommand<DashboardData>('dashboard_data').catch(() => null)
+      if (latestDashboard && latestDashboard.scanSummary.status !== 'Running') {
+        setIsScanning(false)
+        setScanSeenRunning(false)
+        setMessage(
+          `Scanned ${latestDashboard.scanSummary.filesScanned} files / new ${latestDashboard.scanSummary.discoveredAssets} / changed ${latestDashboard.scanSummary.changedAssets} / unchanged ${latestDashboard.scanSummary.unchangedAssets} / missing ${latestDashboard.scanSummary.missingAssets} / queued ${latestDashboard.scanSummary.enqueuedMediaJobs} media job(s)`,
+        )
+      }
+    } catch (error) {
       setIsScanning(false)
+      setScanSeenRunning(false)
+      setMessage(error instanceof Error ? error.message : String(error))
     }
   }
 
@@ -1149,33 +1253,31 @@ function App() {
               <StorageSection
                 configuration={configuration}
                 storageRootForm={storageRootForm}
-                watchFolderForm={watchFolderForm}
                 mediaTools={mediaTools}
+                scanFilters={scanFilters}
                 folderPickerRootId={folderPickerRootId}
                 folderTree={folderTree}
                 selectedFolderPaths={selectedFolderPaths}
                 includeEntireRoot={includeEntireRoot}
                 isLoadingFolderTree={isLoadingFolderTree}
+                loadingFolderBranchPaths={loadingFolderBranchPaths}
                 editingStorageRootId={editingStorageRootId}
-                editingWatchFolderId={editingWatchFolderId}
                 onStorageRootFormChange={setStorageRootForm}
-                onWatchFolderFormChange={setWatchFolderForm}
                 onMediaToolsChange={setMediaTools}
+                onScanFiltersChange={setScanFilters}
                 onSubmitStorageRoot={submitStorageRoot}
-                onSubmitWatchFolder={submitWatchFolder}
                 onEditStorageRoot={editStorageRoot}
                 onDeleteStorageRoot={removeStorageRoot}
                 onCancelStorageRootEdit={cancelStorageRootEdit}
-                onEditWatchFolder={editWatchFolder}
-                onDeleteWatchFolder={removeWatchFolder}
-                onCancelWatchFolderEdit={cancelWatchFolderEdit}
                 onSaveMediaTools={saveMediaTools}
+                onSaveScanFilters={saveScanFilters}
                 onDownloadMediaTools={downloadMediaTools}
                 onOpenFolderPicker={openFolderPicker}
                 onCloseFolderPicker={closeFolderPicker}
                 onToggleFolderSelection={toggleFolderSelection}
                 onIncludeEntireRootChange={setIncludeEntireRoot}
                 onSaveFolderPicker={saveFolderPicker}
+                onLoadFolderBranch={loadFolderBranch}
               />
             )
             : renderSectionFallback('保管場所と取り込み設定を読み込めません')
