@@ -83,6 +83,65 @@ export type JobsResponse = {
   }>
 }
 
+export type StorageRoot = {
+  id: string
+  name: string
+  role: string
+  storageType: string
+  availability: string
+  writable: boolean
+  path: string
+}
+
+export type WatchFolder = {
+  id: string
+  storageRootId: string
+  storageRootName: string | null
+  area: string
+  scanMode: string
+  enabled: boolean
+  path: string
+}
+
+export type Preset = {
+  id: string
+  name: string
+  action: string
+  targetStorageRootId: string
+  targetStorageRootName: string | null
+  favoriteTargetStorageRootId: string | null
+  favoriteTargetStorageRootName: string | null
+  pathTemplate: string
+  tags: string[]
+  favoriteCopyEnabled: boolean
+}
+
+export type StorageConfigurationResponse = {
+  storageRoots: StorageRoot[]
+  watchFolders: WatchFolder[]
+  presets: Preset[]
+}
+
+export type ReviewQueueResponse = {
+  total: number
+  assets: InboxAsset[]
+}
+
+export type SceneThumbnail = {
+  id: string
+  imageUrl: string
+  timeMs: number | null
+  isPrimary: boolean
+  pinned: boolean
+  source: string
+  generatedAtEpochMs: number
+}
+
+export type AssetDetailResponse = {
+  assetId: string
+  sceneThumbnails: SceneThumbnail[]
+}
+
 export type OperationResponse = {
   accepted: boolean
   message: string
@@ -120,6 +179,9 @@ export const api = {
   dashboard: () => request<DashboardResponse>('/api/v1/dashboard'),
   inbox: () => request<InboxResponse>('/api/v1/inbox'),
   jobs: () => request<JobsResponse>('/api/v1/jobs'),
+  storage: () => request<StorageConfigurationResponse>('/api/v1/storage'),
+  reviewQueue: () => request<ReviewQueueResponse>('/api/v1/review-queue'),
+  assetDetail: (assetId: string) => request<AssetDetailResponse>(`/api/v1/assets/${assetId}`),
   startScan: () => request<OperationResponse>('/api/v1/scan-jobs', { method: 'POST' }),
   startMediaQueue: () =>
     request<OperationResponse>('/api/v1/media-jobs/process-queue', { method: 'POST' }),

@@ -16,12 +16,12 @@ use axum::{Json, Router};
 use chrono::{Local, TimeZone};
 use ghiaccio_core::domain::{
     AssetInstance, AssetInstanceStatus, MediaEnrichmentJobStatus, ReviewStatus, ScanSessionStatus,
-    VideoAsset, VideoMetadata,
+    ThumbnailKind, ThumbnailSource, VideoAsset, VideoMetadata,
 };
 use ghiaccio_db::{
     AssetInstanceRepository, AssetRepository, DatabaseLocation, JobRepository,
-    MediaEnrichmentRepository, ScanSessionRepository, SqliteDatabase, StorageRepository,
-    ThumbnailRepository,
+    MediaEnrichmentRepository, PresetRepository, ScanSessionRepository, SqliteDatabase,
+    StorageRepository, ThumbnailRepository,
 };
 use serde::Serialize;
 
@@ -129,6 +129,79 @@ pub struct JobsResponse {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct StorageConfigurationResponse {
+    storage_roots: Vec<StorageRootResponse>,
+    watch_folders: Vec<WatchFolderResponse>,
+    presets: Vec<PresetResponse>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageRootResponse {
+    id: String,
+    name: String,
+    role: String,
+    storage_type: String,
+    availability: String,
+    writable: bool,
+    path: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WatchFolderResponse {
+    id: String,
+    storage_root_id: String,
+    storage_root_name: Option<String>,
+    area: String,
+    scan_mode: String,
+    enabled: bool,
+    path: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresetResponse {
+    id: String,
+    name: String,
+    action: String,
+    target_storage_root_id: String,
+    target_storage_root_name: Option<String>,
+    favorite_target_storage_root_id: Option<String>,
+    favorite_target_storage_root_name: Option<String>,
+    path_template: String,
+    tags: Vec<String>,
+    favorite_copy_enabled: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewQueueResponse {
+    total: usize,
+    assets: Vec<InboxAssetResponse>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetDetailResponse {
+    asset_id: String,
+    scene_thumbnails: Vec<SceneThumbnailResponse>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SceneThumbnailResponse {
+    id: String,
+    image_url: String,
+    time_ms: Option<u64>,
+    is_primary: bool,
+    pinned: bool,
+    source: String,
+    generated_at_epoch_ms: u64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct JobSummaryResponse {
     id: String,
     asset_id: Option<String>,
@@ -196,7 +269,11 @@ pub async fn run_server(config: ApiServerConfig) -> anyhow::Result<()> {
         .route("/api/v1/dashboard", get(dashboard))
         .route("/api/v1/inbox", get(inbox))
         .route("/api/v1/jobs", get(jobs))
+        .route("/api/v1/storage", get(storage_configuration))
+        .route("/api/v1/review-queue", get(review_queue))
+        .route("/api/v1/assets/{asset_id}", get(asset_detail))
         .route("/api/v1/assets/{asset_id}/primary-thumbnail", get(primary_thumbnail))
+        .route("/api/v1/assets/{asset_id}/thumbnails/{thumbnail_id}", get(asset_thumbnail))
         .route("/api/v1/scan-jobs", post(start_scan_job))
         .route("/api/v1/media-jobs/process-queue", post(start_media_job))
         .with_state(state);
@@ -451,6 +528,140 @@ async fn jobs(State(state): State<ApiState>) -> Result<Json<JobsResponse>, ApiEr
     }))
 }
 
+async fn storage_configuration(
+    State(state): State<ApiState>,
+) -> Result<Json<StorageConfigurationResponse>, ApiError> {
+    let database = open_database(&state.app_data_dir)?;
+    let storage_roots = database
+        .list_storage_roots()
+        .map_err(|error| ApiError::internal(format!("failed to load storage roots: {error}")))?;
+    let watch_folders = database
+        .list_watch_folders()
+        .map_err(|error| ApiError::internal(format!("failed to load watch folders: {error}")))?;
+    let presets = database
+        .list_presets()
+        .map_err(|error| ApiError::internal(format!("failed to load presets: {error}")))?;
+
+    Ok(Json(StorageConfigurationResponse {
+        storage_roots: storage_roots
+            .iter()
+            .map(|root| StorageRootResponse {
+                id: root.id.0.clone(),
+                name: root.name.clone(),
+                role: format!("{:?}", root.role),
+                storage_type: format!("{:?}", root.storage_type),
+                availability: format!("{:?}", root.availability),
+                writable: root.writable,
+                path: root.root_path.to_string_lossy().to_string(),
+            })
+            .collect(),
+        watch_folders: watch_folders
+            .iter()
+            .map(|folder| WatchFolderResponse {
+                id: folder.id.0.clone(),
+                storage_root_id: folder.storage_root_id.0.clone(),
+                storage_root_name: storage_roots
+                    .iter()
+                    .find(|root| root.id == folder.storage_root_id)
+                    .map(|root| root.name.clone()),
+                area: format!("{:?}", folder.area),
+                scan_mode: format!("{:?}", folder.scan_mode),
+                enabled: folder.enabled,
+                path: folder.path.to_string_lossy().to_string(),
+            })
+            .collect(),
+        presets: presets
+            .iter()
+            .map(|preset| PresetResponse {
+                id: preset.id.0.clone(),
+                name: preset.name.clone(),
+                action: format!("{:?}", preset.action),
+                target_storage_root_id: preset.target_storage_root_id.0.clone(),
+                target_storage_root_name: storage_roots
+                    .iter()
+                    .find(|root| root.id == preset.target_storage_root_id)
+                    .map(|root| root.name.clone()),
+                favorite_target_storage_root_id: preset
+                    .favorite_target_storage_root_id
+                    .as_ref()
+                    .map(|id| id.0.clone()),
+                favorite_target_storage_root_name: preset.favorite_target_storage_root_id.as_ref().and_then(
+                    |target_id| {
+                        storage_roots
+                            .iter()
+                            .find(|root| root.id == *target_id)
+                            .map(|root| root.name.clone())
+                    },
+                ),
+                path_template: preset.target_path_template.clone(),
+                tags: preset.default_tags.clone(),
+                favorite_copy_enabled: preset.favorite_copy_enabled,
+            })
+            .collect(),
+    }))
+}
+
+async fn review_queue(State(state): State<ApiState>) -> Result<Json<ReviewQueueResponse>, ApiError> {
+    let database = open_database(&state.app_data_dir)?;
+    let storage_roots = database
+        .list_storage_roots()
+        .map_err(|error| ApiError::internal(format!("failed to load storage roots: {error}")))?;
+    let assets = database
+        .list_inbox_assets()
+        .map_err(|error| ApiError::internal(format!("failed to load inbox assets: {error}")))?;
+    let mut rows = Vec::new();
+    for asset in assets {
+        if asset.review_status != ReviewStatus::New {
+            continue;
+        }
+        if !matches!(asset.media_health_status, ghiaccio_core::domain::MediaHealthStatus::Healthy) {
+            continue;
+        }
+        let instances = database
+            .list_instances_for_asset(&asset.id)
+            .map_err(|error| ApiError::internal(format!("failed to load instances: {error}")))?;
+        let row = map_inbox_asset(asset, &instances, &storage_roots);
+        rows.push(row);
+    }
+    rows.sort_by(|left, right| right.imported_at.cmp(&left.imported_at));
+    let total = rows.len();
+    Ok(Json(ReviewQueueResponse { total, assets: rows }))
+}
+
+async fn asset_detail(
+    State(state): State<ApiState>,
+    AxumPath(asset_id): AxumPath<String>,
+) -> Result<Json<AssetDetailResponse>, ApiError> {
+    let database = open_database(&state.app_data_dir)?;
+    let asset_key = ghiaccio_core::domain::VideoAssetId(asset_id.clone());
+    database
+        .get_asset(&asset_key)
+        .map_err(|error| ApiError::internal(format!("failed to load asset: {error}")))?
+        .ok_or_else(|| ApiError {
+            status: StatusCode::NOT_FOUND,
+            message: format!("asset was not found: {asset_id}"),
+        })?;
+
+    let thumbnails = database
+        .list_thumbnails_for_asset(&asset_key)
+        .map_err(|error| ApiError::internal(format!("failed to load thumbnails: {error}")))?;
+    Ok(Json(AssetDetailResponse {
+        asset_id: asset_id.clone(),
+        scene_thumbnails: thumbnails
+            .into_iter()
+            .map(|thumbnail| SceneThumbnailResponse {
+                id: thumbnail.id.clone(),
+                image_url: format!("/api/v1/assets/{asset_id}/thumbnails/{}", thumbnail.id),
+                time_ms: thumbnail.time_ms,
+                is_primary: thumbnail.kind == ThumbnailKind::Primary,
+                pinned: thumbnail.pinned,
+                source: thumbnail_source_label(thumbnail.source).into(),
+                generated_at_epoch_ms: thumbnail.generated_at_epoch_ms,
+            })
+            .collect(),
+    }))
+}
+
 async fn primary_thumbnail(
     State(state): State<ApiState>,
     AxumPath(asset_id): AxumPath<String>,
@@ -492,6 +703,32 @@ async fn primary_thumbnail(
     headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static(content_type_for_path(&thumbnail_path)),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok((headers, Body::from(bytes)).into_response())
+}
+
+async fn asset_thumbnail(
+    State(state): State<ApiState>,
+    AxumPath((asset_id, thumbnail_id)): AxumPath<(String, String)>,
+) -> Result<Response, ApiError> {
+    let database = open_database(&state.app_data_dir)?;
+    let thumbnails = database
+        .list_thumbnails_for_asset(&ghiaccio_core::domain::VideoAssetId(asset_id.clone()))
+        .map_err(|error| ApiError::internal(format!("failed to load thumbnails: {error}")))?;
+    let thumbnail = thumbnails
+        .into_iter()
+        .find(|item| item.id == thumbnail_id)
+        .ok_or_else(|| ApiError {
+            status: StatusCode::NOT_FOUND,
+            message: format!("thumbnail was not found: {thumbnail_id}"),
+        })?;
+    let bytes = std::fs::read(&thumbnail.path)
+        .map_err(|error| ApiError::internal(format!("failed to read thumbnail: {error}")))?;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(content_type_for_path(&thumbnail.path)),
     );
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok((headers, Body::from(bytes)).into_response())
@@ -642,6 +879,13 @@ fn map_inbox_asset(
         metadata_status: format!("{:?}", asset.metadata_status),
         thumbnail_status: format!("{:?}", asset.thumbnail_status),
         media_health_status: format!("{:?}", asset.media_health_status),
+    }
+}
+
+fn thumbnail_source_label(source: ThumbnailSource) -> &'static str {
+    match source {
+        ThumbnailSource::Auto => "Auto",
+        ThumbnailSource::UserSelected => "UserSelected",
     }
 }
 
