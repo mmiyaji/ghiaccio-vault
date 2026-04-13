@@ -16,15 +16,19 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{Local, TimeZone};
 use ghiaccio_core::domain::{
-    AssetInstance, AssetInstanceStatus, MediaEnrichmentJobStatus, ReviewStatus, ScanSessionStatus,
-    ThumbnailKind, ThumbnailSource, VideoAsset, VideoMetadata,
+    AssetInstance, AssetInstanceKind, AssetInstanceStatus, MediaEnrichmentJobStatus,
+    OrganizationJob, OrganizationJobId, OrganizationJobStatus, OrganizationPreset, RetentionClass,
+    ReviewStatus, ScanSessionStatus, ThumbnailKind, ThumbnailSource, VideoAsset, VideoAssetId,
+    VideoMetadata,
 };
 use ghiaccio_db::{
     AssetInstanceRepository, AssetRepository, DatabaseLocation, JobRepository,
     MediaEnrichmentRepository, PresetRepository, ScanSessionRepository, SqliteDatabase,
     StorageRepository, ThumbnailRepository,
 };
-use serde::Serialize;
+use ghiaccio_organizer::{plan_destination_relative_path, plan_organization};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
 use tower_http::cors::{Any, CorsLayer};
 
 const API_VERSION: &str = "v1";
@@ -222,6 +226,15 @@ pub struct OperationResponse {
     message: String,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApplyReviewDecisionRequest {
+    preset_id: String,
+    primary_thumbnail_id: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+}
+
 #[derive(Debug)]
 struct ApiError {
     status: StatusCode,
@@ -278,6 +291,16 @@ pub async fn run_server(config: ApiServerConfig) -> anyhow::Result<()> {
         .route("/api/v1/assets/{asset_id}/video", get(asset_video))
         .route("/api/v1/assets/{asset_id}/primary-thumbnail", get(primary_thumbnail))
         .route("/api/v1/assets/{asset_id}/thumbnails/{thumbnail_id}", get(asset_thumbnail))
+        .route(
+            "/api/v1/assets/{asset_id}/thumbnails/{thumbnail_id}/primary",
+            post(select_primary_thumbnail),
+        )
+        .route(
+            "/api/v1/assets/{asset_id}/thumbnails/{thumbnail_id}/pin",
+            post(toggle_thumbnail_pin),
+        )
+        .route("/api/v1/review-queue/{asset_id}/apply", post(apply_review_decision))
+        .route("/api/v1/review-queue/{asset_id}/defer", post(defer_review_asset))
         .route("/api/v1/scan-jobs", post(start_scan_job))
         .route("/api/v1/media-jobs/process-queue", post(start_media_job))
         .layer(CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any))
@@ -812,6 +835,43 @@ async fn asset_thumbnail(
     Ok((headers, Body::from(bytes)).into_response())
 }
 
+async fn select_primary_thumbnail(
+    State(state): State<ApiState>,
+    AxumPath((asset_id, thumbnail_id)): AxumPath<(String, String)>,
+) -> Result<(StatusCode, Json<OperationResponse>), ApiError> {
+    let database = open_database(&state.app_data_dir)?;
+    let result = select_primary_thumbnail_internal(&database, &asset_id, &thumbnail_id)?;
+    Ok((StatusCode::OK, Json(result)))
+}
+
+async fn toggle_thumbnail_pin(
+    State(state): State<ApiState>,
+    AxumPath((asset_id, thumbnail_id)): AxumPath<(String, String)>,
+) -> Result<(StatusCode, Json<OperationResponse>), ApiError> {
+    let database = open_database(&state.app_data_dir)?;
+    let result = toggle_thumbnail_pin_internal(&database, &asset_id, &thumbnail_id)?;
+    Ok((StatusCode::OK, Json(result)))
+}
+
+async fn apply_review_decision(
+    State(state): State<ApiState>,
+    AxumPath(asset_id): AxumPath<String>,
+    Json(input): Json<ApplyReviewDecisionRequest>,
+) -> Result<(StatusCode, Json<OperationResponse>), ApiError> {
+    let database = open_database(&state.app_data_dir)?;
+    let result = apply_review_decision_internal(&database, &asset_id, input)?;
+    Ok((StatusCode::OK, Json(result)))
+}
+
+async fn defer_review_asset(
+    State(state): State<ApiState>,
+    AxumPath(asset_id): AxumPath<String>,
+) -> Result<(StatusCode, Json<OperationResponse>), ApiError> {
+    let database = open_database(&state.app_data_dir)?;
+    let result = defer_review_asset_internal(&database, &asset_id)?;
+    Ok((StatusCode::OK, Json(result)))
+}
+
 async fn start_scan_job(
     State(state): State<ApiState>,
 ) -> Result<(StatusCode, Json<OperationResponse>), ApiError> {
@@ -909,6 +969,259 @@ fn spawn_worker(
     });
 
     Ok(())
+}
+
+fn find_asset(database: &SqliteDatabase, asset_id: &str) -> Result<VideoAsset, ApiError> {
+    database
+        .get_asset(&VideoAssetId(asset_id.into()))
+        .map_err(|error| ApiError::internal(format!("failed to load asset {asset_id}: {error}")))?
+        .ok_or_else(|| ApiError::bad_request(format!("asset not found: {asset_id}")))
+}
+
+fn find_preset(database: &SqliteDatabase, preset_id: &str) -> Result<OrganizationPreset, ApiError> {
+    database
+        .list_presets()
+        .map_err(|error| ApiError::internal(format!("failed to load presets: {error}")))?
+        .into_iter()
+        .find(|preset| preset.id.0 == preset_id)
+        .ok_or_else(|| ApiError::bad_request(format!("preset not found: {preset_id}")))
+}
+
+fn find_storage_root(
+    database: &SqliteDatabase,
+    storage_root_id: &str,
+) -> Result<ghiaccio_core::domain::StorageRoot, ApiError> {
+    database
+        .list_storage_roots()
+        .map_err(|error| ApiError::internal(format!("failed to load storage roots: {error}")))?
+        .into_iter()
+        .find(|root| root.id.0 == storage_root_id)
+        .ok_or_else(|| ApiError::bad_request(format!("storage root not found: {storage_root_id}")))
+}
+
+fn select_primary_thumbnail_internal(
+    database: &SqliteDatabase,
+    asset_id: &str,
+    thumbnail_id: &str,
+) -> Result<OperationResponse, ApiError> {
+    let mut asset = find_asset(database, asset_id)?;
+    let mut thumbnails = database
+        .list_thumbnails_for_asset(&asset.id)
+        .map_err(|error| ApiError::internal(format!("failed to load thumbnails: {error}")))?;
+
+    let mut selected_path = None;
+    for thumbnail in &mut thumbnails {
+        if thumbnail.id == thumbnail_id {
+            thumbnail.kind = ThumbnailKind::Primary;
+            thumbnail.source = ThumbnailSource::UserSelected;
+            selected_path = Some(thumbnail.path.to_string_lossy().to_string());
+        } else {
+            thumbnail.kind = ThumbnailKind::Scene;
+        }
+    }
+
+    let Some(selected_path) = selected_path else {
+        return Err(ApiError::bad_request(format!("thumbnail not found: {thumbnail_id}")));
+    };
+
+    database
+        .replace_thumbnails(&asset.id, &thumbnails)
+        .map_err(|error| ApiError::internal(format!("failed to update thumbnails: {error}")))?;
+    asset.primary_thumbnail_id = Some(selected_path);
+    asset.thumbnail_status = ghiaccio_core::domain::ThumbnailStatus::Ready;
+    database
+        .upsert_asset(&asset)
+        .map_err(|error| ApiError::internal(format!("failed to update asset primary thumbnail: {error}")))?;
+
+    Ok(OperationResponse {
+        accepted: true,
+        message: "Updated primary thumbnail".into(),
+    })
+}
+
+fn toggle_thumbnail_pin_internal(
+    database: &SqliteDatabase,
+    asset_id: &str,
+    thumbnail_id: &str,
+) -> Result<OperationResponse, ApiError> {
+    let asset = find_asset(database, asset_id)?;
+    let mut thumbnails = database
+        .list_thumbnails_for_asset(&asset.id)
+        .map_err(|error| ApiError::internal(format!("failed to load thumbnails: {error}")))?;
+
+    let target = thumbnails
+        .iter_mut()
+        .find(|thumbnail| thumbnail.id == thumbnail_id)
+        .ok_or_else(|| ApiError::bad_request(format!("thumbnail not found: {thumbnail_id}")))?;
+
+    if target.kind == ThumbnailKind::Primary {
+        return Err(ApiError::bad_request("primary thumbnail cannot be pinned"));
+    }
+
+    target.pinned = !target.pinned;
+    let pinned = target.pinned;
+
+    database
+        .replace_thumbnails(&asset.id, &thumbnails)
+        .map_err(|error| ApiError::internal(format!("failed to save thumbnail pins: {error}")))?;
+
+    Ok(OperationResponse {
+        accepted: true,
+        message: if pinned {
+            "Pinned thumbnail".into()
+        } else {
+            "Unpinned thumbnail".into()
+        },
+    })
+}
+
+fn queue_jobs_for_asset(
+    database: &SqliteDatabase,
+    asset_id: &str,
+    preset_id: &str,
+) -> Result<usize, ApiError> {
+    let mut asset = find_asset(database, asset_id)?;
+    let preset = find_preset(database, preset_id)?;
+    let instances = database
+        .list_instances_for_asset(&asset.id)
+        .map_err(|error| ApiError::internal(format!("failed to load asset instances: {error}")))?;
+    let source_instance = instances
+        .iter()
+        .find(|instance| instance.kind == AssetInstanceKind::Primary)
+        .or_else(|| instances.first())
+        .cloned()
+        .ok_or_else(|| ApiError::bad_request(format!("no source instance found for asset: {asset_id}")))?;
+
+    let requested_at = now_epoch_ms();
+    let target_root = find_storage_root(database, &preset.target_storage_root_id.0)?;
+    let primary_job = plan_organization(
+        &asset,
+        &source_instance,
+        &preset,
+        target_root.root_path.clone(),
+        requested_at,
+    )
+    .map_err(|error| ApiError::internal(format!("failed to plan organization job: {error}")))?;
+
+    database
+        .enqueue_job(&primary_job)
+        .map_err(|error| ApiError::internal(format!("failed to enqueue organization job: {error}")))?;
+    database
+        .record_history_event(
+            &asset.id,
+            "job_queued",
+            Some(&json!({ "jobId": primary_job.id.0, "presetId": preset.id.0 }).to_string()),
+        )
+        .map_err(|error| ApiError::internal(format!("failed to record asset history: {error}")))?;
+
+    let mut enqueued = 1;
+
+    if preset.favorite_copy_enabled {
+        if let Some(favorite_root_id) = &preset.favorite_target_storage_root_id {
+            let favorite_root = find_storage_root(database, &favorite_root_id.0)?;
+            let relative_path = plan_destination_relative_path(&asset, &source_instance, &preset)
+                .map_err(|error| ApiError::internal(format!("failed to build favorite relative path: {error}")))?;
+            let favorite_job = OrganizationJob {
+                id: OrganizationJobId(format!("job-{}-favorite", requested_at)),
+                asset_id: asset.id.clone(),
+                preset_id: Some(preset.id.clone()),
+                status: OrganizationJobStatus::Queued,
+                action: ghiaccio_core::domain::OrganizationActionKind::Copy,
+                source_path: source_instance.path.clone(),
+                destination_path: favorite_root.root_path.join(relative_path),
+                source_storage_root_id: Some(source_instance.storage_root_id.clone()),
+                destination_storage_root_id: Some(favorite_root.id.clone()),
+                requested_at_epoch_ms: requested_at + 1,
+                completed_at_epoch_ms: None,
+                error_message: None,
+            };
+            database
+                .enqueue_job(&favorite_job)
+                .map_err(|error| ApiError::internal(format!("failed to enqueue favorite copy job: {error}")))?;
+            enqueued += 1;
+            asset.retention_class = RetentionClass::Favorite;
+        }
+    }
+
+    for tag in &preset.default_tags {
+        if !asset.tags.contains(tag) {
+            asset.tags.push(tag.clone());
+        }
+    }
+    asset.review_status = ReviewStatus::Triaged;
+    database
+        .upsert_asset(&asset)
+        .map_err(|error| ApiError::internal(format!("failed to update asset after queueing: {error}")))?;
+
+    Ok(enqueued)
+}
+
+fn apply_review_decision_internal(
+    database: &SqliteDatabase,
+    asset_id: &str,
+    input: ApplyReviewDecisionRequest,
+) -> Result<OperationResponse, ApiError> {
+    if let Some(primary_thumbnail_id) = input.primary_thumbnail_id.as_deref() {
+        select_primary_thumbnail_internal(database, asset_id, primary_thumbnail_id)?;
+    }
+
+    let mut asset = find_asset(database, asset_id)?;
+    for tag in input.tags {
+        let tag = tag.trim();
+        if tag.is_empty() {
+            continue;
+        }
+        if !asset.tags.iter().any(|existing| existing == tag) {
+            asset.tags.push(tag.to_string());
+        }
+    }
+    database
+        .upsert_asset(&asset)
+        .map_err(|error| ApiError::internal(format!("failed to update asset tags before queueing: {error}")))?;
+
+    let queued = queue_jobs_for_asset(database, asset_id, &input.preset_id)?;
+    database
+        .record_history_event(
+            &asset.id,
+            "review_decision_applied",
+            Some(
+                &json!({
+                    "presetId": input.preset_id,
+                    "tagCount": asset.tags.len(),
+                    "primaryThumbnailId": input.primary_thumbnail_id,
+                })
+                .to_string(),
+            ),
+        )
+        .map_err(|error| ApiError::internal(format!("failed to record review history: {error}")))?;
+
+    Ok(OperationResponse {
+        accepted: true,
+        message: format!("Queued {queued} job(s) from review mode"),
+    })
+}
+
+fn defer_review_asset_internal(
+    database: &SqliteDatabase,
+    asset_id: &str,
+) -> Result<OperationResponse, ApiError> {
+    let mut asset = find_asset(database, asset_id)?;
+    asset.review_status = ReviewStatus::Deferred;
+    database
+        .upsert_asset(&asset)
+        .map_err(|error| ApiError::internal(format!("failed to defer asset review: {error}")))?;
+    database
+        .record_history_event(
+            &asset.id,
+            "review_deferred",
+            Some(&json!({ "assetId": asset_id }).to_string()),
+        )
+        .map_err(|error| ApiError::internal(format!("failed to record deferred review history: {error}")))?;
+
+    Ok(OperationResponse {
+        accepted: true,
+        message: "Deferred review item".into(),
+    })
 }
 
 fn map_inbox_asset(

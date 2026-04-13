@@ -1298,6 +1298,7 @@ dependencies = [
  "chrono",
  "ghiaccio-core",
  "ghiaccio-db",
+ "ghiaccio-organizer",
  "serde",
  "serde_json",
  "tokio",

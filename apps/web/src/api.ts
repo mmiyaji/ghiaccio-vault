@@ -183,6 +183,23 @@ export const api = {
   storage: () => request<StorageConfigurationResponse>('/api/v1/storage'),
   reviewQueue: () => request<ReviewQueueResponse>('/api/v1/review-queue'),
   assetDetail: (assetId: string) => request<AssetDetailResponse>(`/api/v1/assets/${assetId}`),
+  selectPrimaryThumbnail: (assetId: string, thumbnailId: string) =>
+    request<OperationResponse>(`/api/v1/assets/${assetId}/thumbnails/${thumbnailId}/primary`, {
+      method: 'POST',
+    }),
+  toggleThumbnailPin: (assetId: string, thumbnailId: string) =>
+    request<OperationResponse>(`/api/v1/assets/${assetId}/thumbnails/${thumbnailId}/pin`, {
+      method: 'POST',
+    }),
+  applyReviewDecision: (assetId: string, input: { presetId: string; primaryThumbnailId: string | null; tags?: string[] }) =>
+    request<OperationResponse>(`/api/v1/review-queue/${assetId}/apply`, {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  deferReviewAsset: (assetId: string) =>
+    request<OperationResponse>(`/api/v1/review-queue/${assetId}/defer`, {
+      method: 'POST',
+    }),
   startScan: () => request<OperationResponse>('/api/v1/scan-jobs', { method: 'POST' }),
   startMediaQueue: () =>
     request<OperationResponse>('/api/v1/media-jobs/process-queue', { method: 'POST' }),

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import {
   api,
+  type Preset,
   resolveApiUrl,
   type AssetDetailResponse,
   type DashboardResponse,
@@ -109,9 +110,11 @@ function AssetVideoPreview({ asset }: { asset: InboxAsset }) {
         )}
         <span className="video-launcher__overlay">
           <span className="video-launcher__play" aria-hidden="true">
-            ▶
+            <svg viewBox="0 0 48 48" className="video-launcher__play-icon" focusable="false">
+              <circle cx="24" cy="24" r="23" />
+              <path d="M19 15.5L33 24L19 32.5V15.5Z" />
+            </svg>
           </span>
-          <span>Load preview</span>
         </span>
       </button>
     )
@@ -166,9 +169,11 @@ export function App() {
   const [isRefreshing, setIsRefreshing] = useState(false)
   const [isStartingScan, setIsStartingScan] = useState(false)
   const [isStartingMedia, setIsStartingMedia] = useState(false)
+  const [isReviewSubmitting, setIsReviewSubmitting] = useState(false)
   const [search, setSearch] = useState('')
   const [selectedInboxAssetId, setSelectedInboxAssetId] = useState<string | null>(null)
   const [selectedReviewAssetId, setSelectedReviewAssetId] = useState<string | null>(null)
+  const [selectedReviewPresetId, setSelectedReviewPresetId] = useState<string | null>(null)
   const [selectedAssetDetail, setSelectedAssetDetail] = useState<AssetDetailResponse | null>(null)
   const [selectedReviewAssetDetail, setSelectedReviewAssetDetail] = useState<AssetDetailResponse | null>(
     null,
@@ -292,6 +297,31 @@ export function App() {
 
   const selectedReviewAsset =
     state.review.find((asset) => asset.id === selectedReviewAssetId) ?? state.review[0] ?? null
+  const reviewPresets = state.storage?.presets ?? []
+  const selectedReviewPreset =
+    reviewPresets.find((preset) => preset.id === selectedReviewPresetId) ?? reviewPresets[0] ?? null
+
+  useEffect(() => {
+    if (!reviewPresets.length) {
+      setSelectedReviewPresetId(null)
+      return
+    }
+    setSelectedReviewPresetId((current) =>
+      current && reviewPresets.some((preset) => preset.id === current) ? current : reviewPresets[0].id,
+    )
+  }, [reviewPresets])
+
+  async function reloadReviewSelection(assetId: string | null) {
+    if (!assetId) {
+      setSelectedReviewAssetDetail(null)
+      return
+    }
+    try {
+      setSelectedReviewAssetDetail(await api.assetDetail(assetId))
+    } catch {
+      setSelectedReviewAssetDetail(null)
+    }
+  }
 
   async function startScan() {
     setIsStartingScan(true)
@@ -316,6 +346,72 @@ export function App() {
       setError(nextError instanceof Error ? nextError.message : String(nextError))
     } finally {
       setIsStartingMedia(false)
+    }
+  }
+
+  async function applyReviewDecision() {
+    if (!selectedReviewAsset || !selectedReviewPreset) return
+    setIsReviewSubmitting(true)
+    setError(null)
+    try {
+      const result = await api.applyReviewDecision(selectedReviewAsset.id, {
+        presetId: selectedReviewPreset.id,
+        primaryThumbnailId:
+          selectedReviewAssetDetail?.sceneThumbnails.find((thumbnail) => thumbnail.isPrimary)?.id ?? null,
+      })
+      setMessage(result.message)
+      await refreshAll()
+    } catch (nextError) {
+      setError(nextError instanceof Error ? nextError.message : String(nextError))
+    } finally {
+      setIsReviewSubmitting(false)
+    }
+  }
+
+  async function deferReviewAsset() {
+    if (!selectedReviewAsset) return
+    setIsReviewSubmitting(true)
+    setError(null)
+    try {
+      const result = await api.deferReviewAsset(selectedReviewAsset.id)
+      setMessage(result.message)
+      await refreshAll()
+    } catch (nextError) {
+      setError(nextError instanceof Error ? nextError.message : String(nextError))
+    } finally {
+      setIsReviewSubmitting(false)
+    }
+  }
+
+  async function makePrimaryThumbnail(thumbnailId: string) {
+    if (!selectedReviewAsset) return
+    setIsReviewSubmitting(true)
+    setError(null)
+    try {
+      const result = await api.selectPrimaryThumbnail(selectedReviewAsset.id, thumbnailId)
+      setMessage(result.message)
+      await reloadReviewSelection(selectedReviewAsset.id)
+      await refreshAll()
+    } catch (nextError) {
+      setError(nextError instanceof Error ? nextError.message : String(nextError))
+    } finally {
+      setIsReviewSubmitting(false)
+    }
+  }
+
+  async function toggleReviewThumbnailPin(thumbnailId: string) {
+    if (!selectedReviewAsset) return
+    setIsReviewSubmitting(true)
+    setError(null)
+    try {
+      const result = await api.toggleThumbnailPin(selectedReviewAsset.id, thumbnailId)
+      setMessage(result.message)
+      await reloadReviewSelection(selectedReviewAsset.id)
+      await refreshAll()
+    } catch (nextError) {
+      setError(nextError instanceof Error ? nextError.message : String(nextError))
+    } finally {
+      setIsReviewSubmitting(false)
     }
   }
 
@@ -586,8 +682,8 @@ export function App() {
               </div>
               <span className="pill">{formatCount(state.review.length)} items</span>
             </div>
-            <div className="split-view">
-              <div className="asset-list">
+              <div className="split-view">
+                <div className="asset-list">
                 {state.review.slice(0, 100).map((asset) => (
                   <AssetRow
                     key={asset.id}
@@ -596,55 +692,120 @@ export function App() {
                     onSelect={() => setSelectedReviewAssetId(asset.id)}
                   />
                 ))}
-              </div>
-              <div className="asset-detail-panel">
-                {selectedReviewAsset ? (
+                </div>
+                <div className="asset-detail-panel">
+                  {selectedReviewAsset ? (
                     <>
                       <div className="asset-detail-header">
                         <AssetVideoPreview asset={selectedReviewAsset} />
                         <div>
                           <h3>{selectedReviewAsset.title}</h3>
-                        <p className="asset-path">{selectedReviewAsset.path}</p>
-                        <p className="muted">{selectedReviewAsset.sourceName ?? '-'}</p>
+                          <p className="asset-path">{selectedReviewAsset.path}</p>
+                          <p className="muted">{selectedReviewAsset.sourceName ?? '-'}</p>
+                        </div>
                       </div>
-                    </div>
-                    <dl className="stat-list">
-                      <div>
-                        <dt>Review status</dt>
-                        <dd>{selectedReviewAsset.reviewStatus}</dd>
+                      <dl className="stat-list">
+                        <div>
+                          <dt>Review status</dt>
+                          <dd>{selectedReviewAsset.reviewStatus}</dd>
+                        </div>
+                        <div>
+                          <dt>Metadata</dt>
+                          <dd>{selectedReviewAsset.metadataStatus}</dd>
+                        </div>
+                        <div>
+                          <dt>Thumbnails</dt>
+                          <dd>{selectedReviewAsset.thumbnailStatus}</dd>
+                        </div>
+                        <div>
+                          <dt>Health</dt>
+                          <dd>{selectedReviewAsset.mediaHealthStatus}</dd>
+                        </div>
+                      </dl>
+                      <div className="review-action-bar">
+                        <div className="review-preset-group">
+                          <span className="panel-kicker">PRESET</span>
+                          <div className="review-preset-list">
+                            {reviewPresets.map((preset: Preset) => (
+                              <button
+                                key={preset.id}
+                                type="button"
+                                className={`preset-chip ${selectedReviewPreset?.id === preset.id ? 'active' : ''}`}
+                                onClick={() => setSelectedReviewPresetId(preset.id)}
+                              >
+                                <strong>{preset.name}</strong>
+                                <span>{preset.action}</span>
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                        <div className="review-command-group">
+                          <button
+                            type="button"
+                            onClick={() => void deferReviewAsset()}
+                            disabled={isReviewSubmitting}
+                            className="secondary-button"
+                          >
+                            Defer
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void applyReviewDecision()}
+                            disabled={isReviewSubmitting || !selectedReviewPreset}
+                          >
+                            {isReviewSubmitting ? 'Applying...' : 'Apply preset'}
+                          </button>
+                        </div>
                       </div>
-                      <div>
-                        <dt>Metadata</dt>
-                        <dd>{selectedReviewAsset.metadataStatus}</dd>
+                      <div className="thumbnail-strip">
+                        {selectedReviewAssetDetail?.sceneThumbnails.map((thumbnail) => (
+                          <figure
+                            key={thumbnail.id}
+                            className={`scene-thumb ${thumbnail.isPrimary ? 'scene-thumb--primary' : ''}`}
+                          >
+                            <button
+                              type="button"
+                              className="scene-thumb__button"
+                              onClick={() => void makePrimaryThumbnail(thumbnail.id)}
+                              disabled={isReviewSubmitting}
+                            >
+                              <img
+                                src={resolveApiUrl(thumbnail.imageUrl) ?? undefined}
+                                alt={thumbnail.id}
+                                loading="lazy"
+                              />
+                            </button>
+                            <figcaption>
+                              <strong>{formatTimecode(thumbnail.timeMs)}</strong>
+                              <span>
+                                {thumbnail.source}
+                                {thumbnail.pinned ? ' / pinned' : ''}
+                              </span>
+                              <div className="scene-thumb__actions">
+                                <button
+                                  type="button"
+                                  className="ghost-button"
+                                  onClick={() => void makePrimaryThumbnail(thumbnail.id)}
+                                  disabled={isReviewSubmitting || thumbnail.isPrimary}
+                                >
+                                  {thumbnail.isPrimary ? 'Primary' : 'Make primary'}
+                                </button>
+                                {!thumbnail.isPrimary ? (
+                                  <button
+                                    type="button"
+                                    className={`ghost-button ${thumbnail.pinned ? 'active' : ''}`}
+                                    onClick={() => void toggleReviewThumbnailPin(thumbnail.id)}
+                                    disabled={isReviewSubmitting}
+                                  >
+                                    {thumbnail.pinned ? 'Unpin' : 'Pin'}
+                                  </button>
+                                ) : null}
+                              </div>
+                            </figcaption>
+                          </figure>
+                        ))}
                       </div>
-                      <div>
-                        <dt>Thumbnails</dt>
-                        <dd>{selectedReviewAsset.thumbnailStatus}</dd>
-                      </div>
-                      <div>
-                        <dt>Health</dt>
-                        <dd>{selectedReviewAsset.mediaHealthStatus}</dd>
-                      </div>
-                    </dl>
-                    <div className="thumbnail-strip">
-                      {selectedReviewAssetDetail?.sceneThumbnails.map((thumbnail) => (
-                        <figure
-                          key={thumbnail.id}
-                          className={`scene-thumb ${thumbnail.isPrimary ? 'scene-thumb--primary' : ''}`}
-                        >
-                          <img
-                            src={resolveApiUrl(thumbnail.imageUrl) ?? undefined}
-                            alt={thumbnail.id}
-                            loading="lazy"
-                          />
-                          <figcaption>
-                            <strong>{formatTimecode(thumbnail.timeMs)}</strong>
-                            <span>{thumbnail.source}</span>
-                          </figcaption>
-                        </figure>
-                      ))}
-                    </div>
-                  </>
+                    </>
                 ) : (
                   <p className="muted">No review asset selected.</p>
                 )}
