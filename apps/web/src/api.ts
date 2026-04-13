@@ -61,6 +61,17 @@ export type PagedAssetResponse = {
   assets: InboxAsset[]
 }
 
+export type AssetListQuery = {
+  limit?: number
+  offset?: number
+  search?: string
+  sort?: string
+  reviewStatus?: string
+  metadataStatus?: string
+  thumbnailStatus?: string
+  mediaHealthStatus?: string
+}
+
 export type JobsResponse = {
   organizationJobs: Array<{
     id: string
@@ -217,11 +228,16 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return (await response.json()) as T
 }
 
-function withPaging(path: string, input?: { limit?: number; offset?: number; search?: string }) {
+function withPaging(path: string, input?: AssetListQuery) {
   const url = new URL(`${apiBaseUrl}${path}`)
   if (input?.limit != null) url.searchParams.set('limit', String(input.limit))
   if (input?.offset != null) url.searchParams.set('offset', String(input.offset))
   if (input?.search) url.searchParams.set('search', input.search)
+  if (input?.sort) url.searchParams.set('sort', input.sort)
+  if (input?.reviewStatus) url.searchParams.set('reviewStatus', input.reviewStatus)
+  if (input?.metadataStatus) url.searchParams.set('metadataStatus', input.metadataStatus)
+  if (input?.thumbnailStatus) url.searchParams.set('thumbnailStatus', input.thumbnailStatus)
+  if (input?.mediaHealthStatus) url.searchParams.set('mediaHealthStatus', input.mediaHealthStatus)
   return `${url.pathname}${url.search}`
 }
 
@@ -240,13 +256,11 @@ export const api = {
   health: () => request<HealthResponse>('/health'),
   version: () => request<VersionResponse>('/version'),
   dashboard: () => request<DashboardResponse>('/api/v1/dashboard'),
-  inbox: (
-    input?: { limit?: number; offset?: number; search?: string },
-    init?: RequestInit,
-  ) => request<PagedAssetResponse>(withPaging('/api/v1/inbox', input), init),
+  inbox: (input?: AssetListQuery, init?: RequestInit) =>
+    request<PagedAssetResponse>(withPaging('/api/v1/inbox', input), init),
   jobs: () => request<JobsResponse>('/api/v1/jobs'),
   storage: () => request<StorageConfigurationResponse>('/api/v1/storage'),
-  reviewQueue: (input?: { limit?: number; offset?: number }) =>
+  reviewQueue: (input?: AssetListQuery) =>
     request<PagedAssetResponse>(withPaging('/api/v1/review-queue', input)),
   assetDetail: (assetId: string) => request<AssetDetailResponse>(`/api/v1/assets/${assetId}`),
   selectPrimaryThumbnail: (assetId: string, thumbnailId: string) =>

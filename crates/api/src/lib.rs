@@ -271,6 +271,11 @@ struct ListQuery {
     limit: Option<usize>,
     offset: Option<usize>,
     search: Option<String>,
+    sort: Option<String>,
+    review_status: Option<String>,
+    metadata_status: Option<String>,
+    thumbnail_status: Option<String>,
+    media_health_status: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -619,7 +624,8 @@ async fn inbox(
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
     let offset = query.offset.unwrap_or(0);
     let search = query.search.as_deref().map(str::trim).filter(|value| !value.is_empty());
-    let (total, assets) = query_asset_list_rows(&database, AssetListScope::Inbox, limit, offset, search)?;
+    let (total, assets) =
+        query_asset_list_rows(&database, AssetListScope::Inbox, limit, offset, &query, search)?;
 
     Ok(Json(InboxResponse {
         total,
@@ -1019,7 +1025,9 @@ async fn review_queue(
     let database = open_database(&state.app_data_dir)?;
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
     let offset = query.offset.unwrap_or(0);
-    let (total, assets) = query_asset_list_rows(&database, AssetListScope::ReviewQueue, limit, offset, None)?;
+    let search = query.search.as_deref().map(str::trim).filter(|value| !value.is_empty());
+    let (total, assets) =
+        query_asset_list_rows(&database, AssetListScope::ReviewQueue, limit, offset, &query, search)?;
     Ok(Json(ReviewQueueResponse {
         total,
         limit,
@@ -1778,6 +1786,7 @@ fn query_asset_list_rows(
     scope: AssetListScope,
     limit: usize,
     offset: usize,
+    query: &ListQuery,
     search: Option<&str>,
 ) -> Result<(usize, Vec<AssetListItemResponse>), ApiError> {
     let mut where_clauses = vec!["a.area = ?1".to_string()];
@@ -1801,7 +1810,52 @@ fn query_asset_list_rows(
         params.push(placeholder);
     }
 
+    if let Some(review_status) = query.review_status.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
+        let next_index = params.len() + 1;
+        where_clauses.push(format!("a.review_status = ?{next_index}"));
+        params.push(review_status.to_string());
+    }
+
+    if let Some(metadata_status) = query
+        .metadata_status
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let next_index = params.len() + 1;
+        where_clauses.push(format!("a.metadata_status = ?{next_index}"));
+        params.push(metadata_status.to_string());
+    }
+
+    if let Some(thumbnail_status) = query
+        .thumbnail_status
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let next_index = params.len() + 1;
+        where_clauses.push(format!("a.thumbnail_status = ?{next_index}"));
+        params.push(thumbnail_status.to_string());
+    }
+
+    if let Some(media_health_status) = query
+        .media_health_status
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let next_index = params.len() + 1;
+        where_clauses.push(format!("a.media_health_status = ?{next_index}"));
+        params.push(media_health_status.to_string());
+    }
+
     let where_sql = where_clauses.join(" AND ");
+    let order_sql = match query.sort.as_deref() {
+        Some("importedAtAsc") => "a.imported_at_epoch_ms ASC, a.id ASC",
+        Some("titleAsc") => "LOWER(COALESCE(pi.path, '')) ASC, a.id ASC",
+        Some("titleDesc") => "LOWER(COALESCE(pi.path, '')) DESC, a.id DESC",
+        _ => "a.imported_at_epoch_ms DESC, a.id DESC",
+    };
     let preferred_instance_cte = "
         WITH preferred_instances AS (
             SELECT * FROM (
@@ -1854,7 +1908,7 @@ fn query_asset_list_rows(
         LEFT JOIN preferred_instances pi ON pi.asset_id = a.id
         LEFT JOIN storage_roots sr ON sr.id = pi.storage_root_id
         WHERE {where_sql}
-        ORDER BY a.imported_at_epoch_ms DESC
+        ORDER BY {order_sql}
         LIMIT ?{limit_index} OFFSET ?{offset_index}"
     );
 

@@ -500,6 +500,31 @@ code {
   justify-content: end;
 }
 
+.view-options {
+  position: relative;
+}
+
+.view-options__toggle {
+  min-width: 148px;
+}
+
+.view-options__panel {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 8px);
+  z-index: 10;
+  width: min(720px, calc(100vw - 72px));
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--panel);
+  box-shadow: var(--shadow);
+}
+
+.form-grid--compact {
+  margin-bottom: 0;
+}
+
 .search {
   min-width: 280px;
   border: 1px solid var(--border-strong);
@@ -781,23 +806,6 @@ thead th {
   opacity: 1;
 }
 
-.drawer-toolbar {
-  display: flex;
-  justify-content: space-between;
-  gap: 16px;
-  align-items: center;
-  padding-bottom: 14px;
-  margin-bottom: 16px;
-  border-bottom: 1px solid var(--border);
-}
-
-.drawer-toolbar__group {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-
 .asset-detail-header {
   display: grid;
   grid-template-columns: minmax(260px, 360px) minmax(0, 1fr);
@@ -808,6 +816,13 @@ thead th {
 
 .asset-detail-header > div:last-child {
   min-width: 0;
+}
+
+.asset-detail-heading-row {
+  display: flex;
+  align-items: start;
+  justify-content: space-between;
+  gap: 12px;
 }
 
 .thumbnail-strip {
@@ -1067,11 +1082,6 @@ thead th {
     padding: 14px;
   }
 
-  .drawer-toolbar {
-    align-items: start;
-    flex-direction: column;
-  }
-
   .thumbnail-strip {
     grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
   }
@@ -1094,6 +1104,17 @@ thead th {
   gap: 8px;
 }
 
+.pagination-button {
+  min-width: 104px;
+}
+
+.pagination-button--icon,
+.icon-only-button {
+  min-width: 40px;
+  width: 40px;
+  padding-inline: 0;
+}
+
 .table-actions {
   display: flex;
   gap: 8px;
@@ -1104,6 +1125,10 @@ thead th {
   display: grid;
   gap: 8px;
   margin: 14px 0;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel-muted);
 }
 
 .folder-tree__children {
@@ -1112,10 +1137,113 @@ thead th {
   margin-left: 8px;
 }
 
+.folder-tree__row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .folder-tree__label {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex: 1;
+}
+
+.folder-tree__toggle {
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--border);
+}
+
+.folder-tree__toggle svg {
+  width: 16px;
+  height: 16px;
+}
+
+.folder-tree__toggle--placeholder {
+  opacity: 0.35;
+}
+
+.folder-tree__loading {
+  color: var(--muted);
+  font-size: 0.82rem;
+}
+
+.storage-root-grid {
+  display: grid;
+  gap: 16px;
+}
+
+.storage-root-card {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--panel);
+  padding: 18px;
+  box-shadow: var(--shadow);
+  display: grid;
+  gap: 12px;
+}
+
+.storage-root-card--active {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  box-shadow:
+    rgba(15, 23, 42, 0.05) 0 1px 2px 0,
+    rgba(0, 90, 194, 0.12) 0 0 0 3px;
+}
+
+.storage-root-card__header {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  align-items: start;
+}
+
+.storage-root-card__meta {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.storage-root-card__editor {
+  display: grid;
+  gap: 12px;
+  padding-top: 4px;
+}
+
+.advanced-panel {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--panel);
+}
+
+.advanced-panel summary {
+  list-style: none;
+  cursor: pointer;
+  padding: 14px 16px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.advanced-panel summary::-webkit-details-marker {
+  display: none;
+}
+
+.advanced-panel__body {
+  display: grid;
+  gap: 16px;
+  padding: 0 16px 16px;
+}
+
+.advanced-panel--section {
+  margin-top: 2px;
 }
 
 .section-loading {
@@ -1222,5 +1350,13 @@ thead th {
 
   .asset-list-row__meta {
     grid-column: 2;
+  }
+
+  .storage-root-card__header {
+    flex-direction: column;
+  }
+
+  .storage-root-card__meta {
+    justify-content: flex-start;
   }
 }

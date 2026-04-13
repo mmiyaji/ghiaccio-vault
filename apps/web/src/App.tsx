@@ -1,7 +1,9 @@
 import { useDeferredValue, useEffect, useRef, useState, type CSSProperties } from 'react'
 import flvjs from 'flv.js'
 import {
+  Funnel,
   CalendarRange,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   FolderKanban,
@@ -9,6 +11,9 @@ import {
   LayoutDashboard,
   ListChecks,
   Moon,
+  PanelRightClose,
+  PanelRightOpen,
+  X,
   RefreshCw,
   Search,
   Sun,
@@ -30,6 +35,15 @@ import {
 } from './api'
 
 type Section = 'overview' | 'inbox' | 'review' | 'storage' | 'jobs'
+
+type AssetListViewOptions = {
+  search: string
+  sort: string
+  reviewStatus: string
+  metadataStatus: string
+  thumbnailStatus: string
+  mediaHealthStatus: string
+}
 
 type LoadState = {
   health: HealthResponse | null
@@ -107,6 +121,26 @@ function formatDateTime(value: string | null) {
 function formatEpochMs(value: number | null) {
   if (value == null || value <= 0) return '-'
   return new Date(value).toLocaleString('ja-JP')
+}
+
+function normalizePath(value: string) {
+  return value.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase()
+}
+
+function normalizeRelativePath(value: string) {
+  return value.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
+}
+
+function relativePathFromRoot(rootPath: string, fullPath: string) {
+  const normalizedRoot = normalizePath(rootPath)
+  const normalizedFull = normalizePath(fullPath)
+  if (normalizedFull === normalizedRoot) {
+    return ''
+  }
+  if (!normalizedFull.startsWith(`${normalizedRoot}\\`)) {
+    return null
+  }
+  return normalizeRelativePath(fullPath.slice(rootPath.length + 1))
 }
 
 function formatEta(seconds: number | null) {
@@ -349,11 +383,29 @@ function PaginationControls({
         {formatCount(start)}-{formatCount(end)} / {formatCount(total)}
       </span>
       <div className="pagination-actions">
-        <button type="button" className="secondary-button" onClick={onPrevious} disabled={loading || !canPrevious}>
-          Previous
+        <button
+          type="button"
+          className="secondary-button pagination-button pagination-button--icon"
+          onClick={onPrevious}
+          disabled={loading || !canPrevious}
+          aria-label="Previous page"
+          title="Previous page"
+        >
+          <span className="button-icon">
+            <ChevronLeft aria-hidden="true" />
+          </span>
         </button>
-        <button type="button" className="secondary-button" onClick={onNext} disabled={loading || !canNext}>
-          Next
+        <button
+          type="button"
+          className="secondary-button pagination-button pagination-button--icon"
+          onClick={onNext}
+          disabled={loading || !canNext}
+          aria-label="Next page"
+          title="Next page"
+        >
+          <span className="button-icon">
+            <ChevronRight aria-hidden="true" />
+          </span>
         </button>
       </div>
     </div>
@@ -416,36 +468,156 @@ function SidebarIcon({ name }: { name: 'overview' | 'inbox' | 'review' | 'storag
   }
 }
 
+function ViewOptionsPanel({
+  title,
+  open,
+  onToggle,
+  value,
+  onChange,
+}: {
+  title: string
+  open: boolean
+  onToggle: () => void
+  value: AssetListViewOptions
+  onChange: (key: keyof AssetListViewOptions, nextValue: string) => void
+}) {
+  return (
+    <div className="view-options">
+      <button type="button" className="secondary-button view-options__toggle" onClick={onToggle}>
+        <span className="button-with-icon">
+          <span className="button-icon">
+            <Funnel aria-hidden="true" />
+          </span>
+          <span>{title}</span>
+        </span>
+      </button>
+      {open ? (
+        <div className="view-options__panel">
+          <div className="form-grid form-grid--compact">
+            <input
+              value={value.search}
+              onChange={(event) => onChange('search', event.target.value)}
+              placeholder="Search title, path, or source"
+            />
+            <select value={value.sort} onChange={(event) => onChange('sort', event.target.value)}>
+              <option value="importedAtDesc">Newest first</option>
+              <option value="importedAtAsc">Oldest first</option>
+              <option value="titleAsc">Title A-Z</option>
+              <option value="titleDesc">Title Z-A</option>
+            </select>
+            <select value={value.reviewStatus} onChange={(event) => onChange('reviewStatus', event.target.value)}>
+              <option value="">Any review status</option>
+              <option value="New">New</option>
+              <option value="Deferred">Deferred</option>
+              <option value="Triaged">Triaged</option>
+            </select>
+            <select value={value.metadataStatus} onChange={(event) => onChange('metadataStatus', event.target.value)}>
+              <option value="">Any metadata status</option>
+              <option value="Queued">Queued</option>
+              <option value="Succeeded">Succeeded</option>
+              <option value="Failed">Failed</option>
+            </select>
+            <select value={value.thumbnailStatus} onChange={(event) => onChange('thumbnailStatus', event.target.value)}>
+              <option value="">Any thumbnail status</option>
+              <option value="Queued">Queued</option>
+              <option value="Succeeded">Succeeded</option>
+              <option value="Failed">Failed</option>
+            </select>
+            <select
+              value={value.mediaHealthStatus}
+              onChange={(event) => onChange('mediaHealthStatus', event.target.value)}
+            >
+              <option value="">Any media health</option>
+              <option value="Healthy">Healthy</option>
+              <option value="Unavailable">Unavailable</option>
+              <option value="Unknown">Unknown</option>
+            </select>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  )
+}
+
 function FolderTreeChecklist({
   nodes,
   selected,
   onToggle,
+  expanded,
+  loading,
+  onExpandToggle,
 }: {
   nodes: FolderTreeNode[]
   selected: Set<string>
   onToggle: (relativePath: string, checked: boolean) => void
+  expanded: Set<string>
+  loading: Set<string>
+  onExpandToggle: (node: FolderTreeNode) => void
 }) {
   return (
     <div className="folder-tree">
       {nodes.map((node) => (
         <div key={node.relativePath || node.fullPath} className="folder-tree__node">
-          <label className="folder-tree__label">
-            <input
-              type="checkbox"
-              checked={selected.has(node.relativePath)}
-              onChange={(event) => onToggle(node.relativePath, event.target.checked)}
-            />
-            <span>{node.relativePath || node.name}</span>
-          </label>
-          {node.children.length > 0 ? (
+          <div className="folder-tree__row">
+            <button
+              type="button"
+              className={`folder-tree__toggle ${!node.hasChildren ? 'folder-tree__toggle--placeholder' : ''}`}
+              onClick={() => onExpandToggle(node)}
+              disabled={!node.hasChildren}
+              aria-label={expanded.has(node.relativePath) ? 'Collapse folder' : 'Expand folder'}
+            >
+              {node.hasChildren ? (
+                expanded.has(node.relativePath) ? <ChevronDown aria-hidden="true" /> : <ChevronRight aria-hidden="true" />
+              ) : null}
+            </button>
+            <label className="folder-tree__label">
+              <input
+                type="checkbox"
+                checked={selected.has(node.relativePath)}
+                onChange={(event) => onToggle(node.relativePath, event.target.checked)}
+              />
+              <span>{node.relativePath || node.name}</span>
+            </label>
+            {loading.has(node.relativePath) ? <span className="folder-tree__loading">Loading…</span> : null}
+          </div>
+          {expanded.has(node.relativePath) && node.children.length > 0 ? (
             <div className="folder-tree__children">
-              <FolderTreeChecklist nodes={node.children} selected={selected} onToggle={onToggle} />
+              <FolderTreeChecklist
+                nodes={node.children}
+                selected={selected}
+                onToggle={onToggle}
+                expanded={expanded}
+                loading={loading}
+                onExpandToggle={onExpandToggle}
+              />
             </div>
           ) : null}
         </div>
       ))}
     </div>
   )
+}
+
+function replaceFolderTreeBranch(
+  nodes: FolderTreeNode[],
+  targetRelativePath: string,
+  children: FolderTreeNode[],
+): FolderTreeNode[] {
+  return nodes.map((node) => {
+    if (node.relativePath === targetRelativePath) {
+      return {
+        ...node,
+        children,
+      }
+    }
+    if (node.children.length === 0) {
+      return node
+    }
+    return {
+      ...node,
+      children: replaceFolderTreeBranch(node.children, targetRelativePath, children),
+    }
+  })
 }
 
 export function App() {
@@ -475,8 +647,26 @@ export function App() {
   const [isStartingMedia, setIsStartingMedia] = useState(false)
   const [isInboxSubmitting, setIsInboxSubmitting] = useState(false)
   const [isReviewSubmitting, setIsReviewSubmitting] = useState(false)
-  const [search, setSearch] = useState('')
-  const deferredSearch = useDeferredValue(search)
+  const [inboxViewOptions, setInboxViewOptions] = useState<AssetListViewOptions>({
+    search: '',
+    sort: 'importedAtDesc',
+    reviewStatus: '',
+    metadataStatus: '',
+    thumbnailStatus: '',
+    mediaHealthStatus: '',
+  })
+  const [reviewViewOptions, setReviewViewOptions] = useState<AssetListViewOptions>({
+    search: '',
+    sort: 'importedAtDesc',
+    reviewStatus: '',
+    metadataStatus: '',
+    thumbnailStatus: '',
+    mediaHealthStatus: '',
+  })
+  const deferredInboxSearch = useDeferredValue(inboxViewOptions.search)
+  const deferredReviewSearch = useDeferredValue(reviewViewOptions.search)
+  const [isInboxViewOptionsOpen, setIsInboxViewOptionsOpen] = useState(false)
+  const [isReviewViewOptionsOpen, setIsReviewViewOptionsOpen] = useState(false)
   const [selectedInboxAssetId, setSelectedInboxAssetId] = useState<string | null>(null)
   const [selectedReviewAssetId, setSelectedReviewAssetId] = useState<string | null>(null)
   const [isInboxDetailOpen, setIsInboxDetailOpen] = useState(true)
@@ -514,6 +704,8 @@ export function App() {
   const [folderSelectionRootId, setFolderSelectionRootId] = useState<string | null>(null)
   const [folderTree, setFolderTree] = useState<FolderTreeNode[]>([])
   const [folderSelection, setFolderSelection] = useState<Set<string>>(new Set())
+  const [expandedFolderNodes, setExpandedFolderNodes] = useState<Set<string>>(new Set())
+  const [loadingFolderNodes, setLoadingFolderNodes] = useState<Set<string>>(new Set())
   const [includeRootSelection, setIncludeRootSelection] = useState(false)
   const [isSavingStorage, setIsSavingStorage] = useState(false)
   const refreshInFlightRef = useRef(false)
@@ -559,11 +751,15 @@ export function App() {
     }
   }
 
-  async function loadInbox(offset = state.inbox.offset, limit = state.inbox.limit, nextSearch = deferredSearch) {
+  async function loadInbox(
+    offset = state.inbox.offset,
+    limit = state.inbox.limit,
+    options: AssetListViewOptions = { ...inboxViewOptions, search: deferredInboxSearch },
+  ) {
     const requestKey = JSON.stringify({
       offset,
       limit,
-      search: nextSearch.trim() || '',
+      ...options,
     })
     if (inboxRequestKeyRef.current === requestKey) {
       return
@@ -576,7 +772,16 @@ export function App() {
     setSectionLoading((current) => ({ ...current, inbox: true }))
     try {
       const inbox = await api.inbox(
-        { offset, limit, search: nextSearch.trim() || undefined },
+        {
+          offset,
+          limit,
+          search: options.search.trim() || undefined,
+          sort: options.sort,
+          reviewStatus: options.reviewStatus || undefined,
+          metadataStatus: options.metadataStatus || undefined,
+          thumbnailStatus: options.thumbnailStatus || undefined,
+          mediaHealthStatus: options.mediaHealthStatus || undefined,
+        },
         { signal: controller.signal },
       )
       if (requestId !== inboxRequestIdRef.current) {
@@ -597,10 +802,23 @@ export function App() {
     }
   }
 
-  async function loadReview(offset = state.review.offset, limit = state.review.limit) {
+  async function loadReview(
+    offset = state.review.offset,
+    limit = state.review.limit,
+    options: AssetListViewOptions = { ...reviewViewOptions, search: deferredReviewSearch },
+  ) {
     setSectionLoading((current) => ({ ...current, review: true }))
     try {
-      const review = await api.reviewQueue({ offset, limit })
+      const review = await api.reviewQueue({
+        offset,
+        limit,
+        search: options.search.trim() || undefined,
+        sort: options.sort,
+        reviewStatus: options.reviewStatus || undefined,
+        metadataStatus: options.metadataStatus || undefined,
+        thumbnailStatus: options.thumbnailStatus || undefined,
+        mediaHealthStatus: options.mediaHealthStatus || undefined,
+      })
       setState((current) => ({ ...current, review }))
       setLoadedSections((current) => ({ ...current, review: true }))
     } catch (nextError) {
@@ -651,6 +869,8 @@ export function App() {
   const reviewPresets = state.storage?.presets ?? []
   const selectedReviewPreset =
     reviewPresets.find((preset) => preset.id === selectedReviewPresetId) ?? reviewPresets[0] ?? null
+  const inputRoots = (state.storage?.storageRoots ?? []).filter((root) => root.role === 'InboxSource')
+  const activeFolderSelectionCount = includeRootSelection ? 1 : folderSelection.size
   const scanStatus = state.dashboard?.scanSummary.status ?? 'Idle'
   const isScanRunning = scanStatus === 'Running'
   const mediaRunningCount = state.dashboard?.mediaSummary.running ?? 0
@@ -722,7 +942,7 @@ export function App() {
       return
     }
     if (section === 'inbox' && !loadedSections.inbox) {
-      void loadInbox(0, state.inbox.limit, deferredSearch)
+      void loadInbox(0, state.inbox.limit)
       return
     }
     if (section === 'review') {
@@ -737,7 +957,7 @@ export function App() {
     if (section === 'jobs' && !loadedSections.jobs) {
       void loadJobs()
     }
-  }, [deferredSearch, loadedSections, section, state.inbox.limit])
+  }, [deferredInboxSearch, deferredReviewSearch, inboxViewOptions, reviewViewOptions, loadedSections, section, state.inbox.limit, state.review.limit])
 
   useEffect(() => {
     if (section !== 'inbox' || !loadedSections.inbox) {
@@ -746,10 +966,42 @@ export function App() {
     const timeout = window.setTimeout(() => {
       setSelectedInboxAssetId(null)
       setSelectedAssetDetail(null)
-      void loadInbox(0, state.inbox.limit, deferredSearch)
+      void loadInbox(0, state.inbox.limit)
     }, 250)
     return () => window.clearTimeout(timeout)
-  }, [deferredSearch, loadedSections.inbox, section, state.inbox.limit])
+  }, [
+    deferredInboxSearch,
+    inboxViewOptions.sort,
+    inboxViewOptions.reviewStatus,
+    inboxViewOptions.metadataStatus,
+    inboxViewOptions.thumbnailStatus,
+    inboxViewOptions.mediaHealthStatus,
+    loadedSections.inbox,
+    section,
+    state.inbox.limit,
+  ])
+
+  useEffect(() => {
+    if (section !== 'review' || !loadedSections.review) {
+      return
+    }
+    const timeout = window.setTimeout(() => {
+      setSelectedReviewAssetId(null)
+      setSelectedReviewAssetDetail(null)
+      void loadReview(0, state.review.limit)
+    }, 250)
+    return () => window.clearTimeout(timeout)
+  }, [
+    deferredReviewSearch,
+    reviewViewOptions.sort,
+    reviewViewOptions.reviewStatus,
+    reviewViewOptions.metadataStatus,
+    reviewViewOptions.thumbnailStatus,
+    reviewViewOptions.mediaHealthStatus,
+    loadedSections.review,
+    section,
+    state.review.limit,
+  ])
 
   useEffect(() => {
     if (selectedInboxAssetId && !state.inbox.assets.some((asset) => asset.id === selectedInboxAssetId)) {
@@ -1068,11 +1320,11 @@ export function App() {
   }
 
   function loadPreviousInboxPage() {
-    void loadInbox(Math.max(0, state.inbox.offset - state.inbox.limit), state.inbox.limit, deferredSearch)
+    void loadInbox(Math.max(0, state.inbox.offset - state.inbox.limit), state.inbox.limit)
   }
 
   function loadNextInboxPage() {
-    void loadInbox(state.inbox.offset + state.inbox.limit, state.inbox.limit, deferredSearch)
+    void loadInbox(state.inbox.offset + state.inbox.limit, state.inbox.limit)
   }
 
   function loadPreviousReviewPage() {
@@ -1081,6 +1333,14 @@ export function App() {
 
   function loadNextReviewPage() {
     void loadReview(state.review.offset + state.review.limit, state.review.limit)
+  }
+
+  function updateInboxViewOptions(key: keyof AssetListViewOptions, nextValue: string) {
+    setInboxViewOptions((current) => ({ ...current, [key]: nextValue }))
+  }
+
+  function updateReviewViewOptions(key: keyof AssetListViewOptions, nextValue: string) {
+    setReviewViewOptions((current) => ({ ...current, [key]: nextValue }))
   }
 
   function beginCreateStorageRoot() {
@@ -1145,9 +1405,18 @@ export function App() {
   }
 
   async function openFolderSelection(storageRootId: string) {
+    const root = state.storage?.storageRoots.find((item) => item.id === storageRootId)
+    if (!root) return
+    const watchFolders = (state.storage?.watchFolders ?? []).filter((folder) => folder.storageRootId === storageRootId)
+    const includeRoot = watchFolders.some((folder) => normalizePath(folder.path) === normalizePath(root.path))
+    const selectedRelativePaths = watchFolders
+      .map((folder) => relativePathFromRoot(root.path, folder.path))
+      .filter((value): value is string => value != null && value.length > 0)
     setFolderSelectionRootId(storageRootId)
-    setIncludeRootSelection(false)
-    setFolderSelection(new Set())
+    setIncludeRootSelection(includeRoot)
+    setFolderSelection(new Set(selectedRelativePaths))
+    setExpandedFolderNodes(new Set())
+    setLoadingFolderNodes(new Set())
     setError(null)
     try {
       const nodes = await api.storageRootFolderTree(storageRootId, { maxDepth: 2 })
@@ -1159,15 +1428,51 @@ export function App() {
   }
 
   function toggleFolderSelection(relativePath: string, checked: boolean) {
+    const normalizedRelativePath = normalizeRelativePath(relativePath)
     setFolderSelection((current) => {
       const next = new Set(current)
       if (checked) {
-        next.add(relativePath)
+        next.add(normalizedRelativePath)
       } else {
-        next.delete(relativePath)
+        next.delete(normalizedRelativePath)
       }
       return next
     })
+  }
+
+  async function toggleFolderNodeExpansion(node: FolderTreeNode) {
+    if (!node.hasChildren) {
+      return
+    }
+    if (expandedFolderNodes.has(node.relativePath)) {
+      setExpandedFolderNodes((current) => {
+        const next = new Set(current)
+        next.delete(node.relativePath)
+        return next
+      })
+      return
+    }
+
+    if (folderSelectionRootId && node.children.length === 0) {
+      setLoadingFolderNodes((current) => new Set(current).add(node.relativePath))
+      try {
+        const children = await api.storageRootFolderTree(folderSelectionRootId, {
+          relativePath: node.relativePath,
+          maxDepth: 2,
+        })
+        setFolderTree((current) => replaceFolderTreeBranch(current, node.relativePath, children))
+      } catch (nextError) {
+        setError(nextError instanceof Error ? nextError.message : String(nextError))
+      } finally {
+        setLoadingFolderNodes((current) => {
+          const next = new Set(current)
+          next.delete(node.relativePath)
+          return next
+        })
+      }
+    }
+
+    setExpandedFolderNodes((current) => new Set(current).add(node.relativePath))
   }
 
   async function saveFolderSelection() {
@@ -1615,20 +1920,24 @@ export function App() {
                   <h3>Indexed assets</h3>
                 </div>
                 <div className="panel-heading-actions">
-                  <input
-                    type="search"
-                    className="search"
-                    value={search}
-                    onChange={(event) => setSearch(event.target.value)}
-                    placeholder="Search title, path, or source"
+                  <ViewOptionsPanel
+                    title="View options"
+                    open={isInboxViewOptionsOpen}
+                    onToggle={() => setIsInboxViewOptionsOpen((current) => !current)}
+                    value={inboxViewOptions}
+                    onChange={updateInboxViewOptions}
                   />
                   <button
                     type="button"
-                    className="secondary-button"
+                    className="secondary-button icon-only-button"
                     onClick={() => setIsInboxDetailOpen((current) => !current)}
                     disabled={!selectedInboxAsset}
+                    aria-label={isInboxDetailOpen ? 'Hide detail' : 'Open detail'}
+                    title={isInboxDetailOpen ? 'Hide detail' : 'Open detail'}
                   >
-                    {isInboxDetailOpen ? 'Hide detail' : 'Open detail'}
+                    <span className="button-icon">
+                      {isInboxDetailOpen ? <PanelRightClose aria-hidden="true" /> : <PanelRightOpen aria-hidden="true" />}
+                    </span>
                   </button>
                   <PaginationControls
                     total={state.inbox.total}
@@ -1676,16 +1985,6 @@ export function App() {
                 <div className="asset-detail-panel asset-detail-panel--drawer">
                   {selectedInboxAsset && selectedAssetDetail ? (
                     <>
-                      <div className="drawer-toolbar">
-                        <span className="pill">{inboxDetailWidth}px</span>
-                        <button
-                          type="button"
-                          className="secondary-button"
-                          onClick={() => setIsInboxDetailOpen(false)}
-                        >
-                          Close
-                        </button>
-                      </div>
                       <div className="asset-detail-header">
                         {selectedAssetDetail.mediaAvailable ? (
                           <AssetVideoPreview
@@ -1708,7 +2007,20 @@ export function App() {
                           </div>
                         )}
                         <div>
-                          <h3>{selectedAssetDetail.title}</h3>
+                          <div className="asset-detail-heading-row">
+                            <h3>{selectedAssetDetail.title}</h3>
+                            <button
+                              type="button"
+                              className="secondary-button icon-only-button"
+                              onClick={() => setIsInboxDetailOpen(false)}
+                              aria-label="Collapse detail drawer"
+                              title="Collapse detail drawer"
+                            >
+                              <span className="button-icon">
+                                <PanelRightClose aria-hidden="true" />
+                              </span>
+                            </button>
+                          </div>
                           <p className="asset-path">{selectedAssetDetail.path}</p>
                           <p className="muted">
                             {selectedAssetDetail.sourceName ?? '-'} / {formatBytes(selectedAssetDetail.fileSizeBytes)}
@@ -1731,6 +2043,10 @@ export function App() {
                         <div>
                           <dt>Review</dt>
                           <dd>{selectedAssetDetail.reviewStatus}</dd>
+                        </div>
+                        <div>
+                          <dt>Detail pane</dt>
+                          <dd>{inboxDetailWidth}px</dd>
                         </div>
                       </dl>
                       <div className="review-action-bar review-action-bar--compact">
@@ -1810,19 +2126,30 @@ export function App() {
 
         {section === 'review' ? (
           <section className="panel">
-            <div className="panel-heading">
-              <div>
-                <span className="panel-kicker">REVIEW</span>
-                <h3>Healthy new assets</h3>
-              </div>
+              <div className="panel-heading">
+                <div>
+                  <span className="panel-kicker">REVIEW</span>
+                  <h3>Healthy new assets</h3>
+                </div>
               <div className="panel-heading-actions">
+                <ViewOptionsPanel
+                  title="View options"
+                  open={isReviewViewOptionsOpen}
+                  onToggle={() => setIsReviewViewOptionsOpen((current) => !current)}
+                  value={reviewViewOptions}
+                  onChange={updateReviewViewOptions}
+                />
                 <button
                   type="button"
-                  className="secondary-button"
+                  className="secondary-button icon-only-button"
                   onClick={() => setIsReviewDetailOpen((current) => !current)}
                   disabled={!selectedReviewAsset}
+                  aria-label={isReviewDetailOpen ? 'Hide detail' : 'Open detail'}
+                  title={isReviewDetailOpen ? 'Hide detail' : 'Open detail'}
                 >
-                  {isReviewDetailOpen ? 'Hide detail' : 'Open detail'}
+                  <span className="button-icon">
+                    {isReviewDetailOpen ? <PanelRightClose aria-hidden="true" /> : <PanelRightOpen aria-hidden="true" />}
+                  </span>
                 </button>
                 <span className="pill">{formatCount(state.review.total)} items</span>
                 <PaginationControls
@@ -1871,16 +2198,6 @@ export function App() {
                 <div className="asset-detail-panel asset-detail-panel--drawer">
                   {selectedReviewAsset && selectedReviewAssetDetail ? (
                     <>
-                      <div className="drawer-toolbar">
-                        <span className="pill">{reviewDetailWidth}px</span>
-                        <button
-                          type="button"
-                          className="secondary-button"
-                          onClick={() => setIsReviewDetailOpen(false)}
-                        >
-                          Close
-                        </button>
-                      </div>
                       <div className="asset-detail-header">
                         {selectedReviewAssetDetail.mediaAvailable ? (
                           <AssetVideoPreview
@@ -1903,7 +2220,20 @@ export function App() {
                           </div>
                         )}
                         <div>
-                          <h3>{selectedReviewAssetDetail.title}</h3>
+                          <div className="asset-detail-heading-row">
+                            <h3>{selectedReviewAssetDetail.title}</h3>
+                            <button
+                              type="button"
+                              className="secondary-button icon-only-button"
+                              onClick={() => setIsReviewDetailOpen(false)}
+                              aria-label="Collapse detail drawer"
+                              title="Collapse detail drawer"
+                            >
+                              <span className="button-icon">
+                                <PanelRightClose aria-hidden="true" />
+                              </span>
+                            </button>
+                          </div>
                           <p className="asset-path">{selectedReviewAssetDetail.path}</p>
                           <p className="muted">{selectedReviewAssetDetail.sourceName ?? '-'}</p>
                         </div>
@@ -1924,6 +2254,10 @@ export function App() {
                         <div>
                           <dt>Health</dt>
                           <dd>{selectedReviewAssetDetail.mediaHealthStatus}</dd>
+                        </div>
+                        <div>
+                          <dt>Detail pane</dt>
+                          <dd>{reviewDetailWidth}px</dd>
                         </div>
                       </dl>
                       <div className="review-action-bar">
@@ -2045,16 +2379,134 @@ export function App() {
               </article>
             </section>
 
-            <section className="panel-grid panel-grid--dual">
+            <section className="panel">
+              <div className="panel-heading">
+                <div>
+                  <span className="panel-kicker">INPUT ROOTS</span>
+                  <h3>Choose scan folders per root</h3>
+                </div>
+                <button type="button" className="secondary-button" onClick={beginCreateStorageRoot}>
+                  New root
+                </button>
+              </div>
+              <p className="muted section-note">
+                Open one root, choose the folders you actually want to scan, then save. Selection changes stay local until you press save.
+              </p>
+              <div className="storage-root-grid">
+                {inputRoots.map((root) => {
+                  const rootWatchFolders = (state.storage?.watchFolders ?? []).filter((folder) => folder.storageRootId === root.id)
+                  const isRootOpen = folderSelectionRootId === root.id
+                  const useEntireRoot = rootWatchFolders.some((folder) => normalizePath(folder.path) === normalizePath(root.path))
+                  return (
+                    <article key={root.id} className={`storage-root-card ${isRootOpen ? 'storage-root-card--active' : ''}`}>
+                      <div className="storage-root-card__header">
+                        <div>
+                          <span className="panel-kicker">{root.storageType}</span>
+                          <h3>{root.name}</h3>
+                        </div>
+                        <div className="storage-root-card__meta">
+                          <span className="pill">{root.availability}</span>
+                          <span className="pill">{formatCount(rootWatchFolders.length)} watched</span>
+                        </div>
+                      </div>
+                      <p className="asset-path">{root.path}</p>
+                      <p className="muted">
+                        {useEntireRoot
+                          ? 'Entire root is selected.'
+                          : rootWatchFolders.length
+                            ? `${rootWatchFolders.length} specific folders selected.`
+                            : 'No watch folders selected yet.'}
+                      </p>
+                      <div className="review-command-group">
+                        <button
+                          type="button"
+                          className={isRootOpen ? '' : 'secondary-button'}
+                          onClick={() => void openFolderSelection(root.id)}
+                          disabled={isSavingStorage}
+                        >
+                          {isRootOpen ? 'Refreshing tree...' : 'Select folders'}
+                        </button>
+                      </div>
+                      {isRootOpen ? (
+                        <div className="storage-root-card__editor">
+                          <label className="checkbox-row">
+                            <input
+                              type="checkbox"
+                              checked={includeRootSelection}
+                              onChange={(event) => setIncludeRootSelection(event.target.checked)}
+                            />
+                            <span>Use entire root</span>
+                          </label>
+                          <p className="muted section-note">
+                            Current selection: {activeFolderSelectionCount} {activeFolderSelectionCount === 1 ? 'entry' : 'entries'}
+                          </p>
+                          {!includeRootSelection ? (
+                            <FolderTreeChecklist
+                              nodes={folderTree}
+                              selected={folderSelection}
+                              onToggle={toggleFolderSelection}
+                              expanded={expandedFolderNodes}
+                              loading={loadingFolderNodes}
+                              onExpandToggle={(node) => void toggleFolderNodeExpansion(node)}
+                            />
+                          ) : null}
+                          <div className="review-command-group">
+                            <button type="button" onClick={() => void saveFolderSelection()} disabled={isSavingStorage}>
+                              {isSavingStorage ? 'Saving...' : 'Save selection'}
+                            </button>
+                            <button
+                              type="button"
+                              className="secondary-button icon-only-button"
+                              onClick={() => setFolderSelectionRootId(null)}
+                              disabled={isSavingStorage}
+                              aria-label="Close folder selection"
+                              title="Close folder selection"
+                            >
+                              <span className="button-icon">
+                                <X aria-hidden="true" />
+                              </span>
+                            </button>
+                          </div>
+                        </div>
+                      ) : null}
+                      <details className="advanced-panel">
+                        <summary>Advanced</summary>
+                        <div className="advanced-panel__body">
+                          <dl className="stat-list">
+                            <div><dt>Role</dt><dd>{root.role}</dd></div>
+                            <div><dt>Writable</dt><dd>{root.writable ? 'Yes' : 'No'}</dd></div>
+                          </dl>
+                          <div className="table-actions">
+                            <button type="button" className="secondary-button" onClick={() => beginEditStorageRoot(root.id)}>
+                              Edit root
+                            </button>
+                            <button
+                              type="button"
+                              className="secondary-button"
+                              onClick={() => void removeStorageRoot(root.id)}
+                              disabled={isSavingStorage}
+                            >
+                              Delete root
+                            </button>
+                          </div>
+                        </div>
+                      </details>
+                    </article>
+                  )
+                })}
+              </div>
+            </section>
+
+            <details className="advanced-panel advanced-panel--section">
+              <summary>Advanced storage maintenance</summary>
+              <div className="advanced-panel__body">
+                <section className="panel-grid panel-grid--dual">
               <article className="panel">
                 <div className="panel-heading">
                   <div>
                     <span className="panel-kicker">STORAGE ROOTS</span>
                     <h3>Edit storage roots</h3>
                   </div>
-                  <button type="button" className="secondary-button" onClick={beginCreateStorageRoot}>
-                    New root
-                  </button>
                 </div>
                 <div className="form-grid">
                   <input
@@ -2295,80 +2747,40 @@ export function App() {
                   </table>
                 </div>
               </article>
-
-              <article className="panel">
-                <div className="panel-heading">
-                  <div>
-                    <span className="panel-kicker">WATCH FOLDERS</span>
-                    <h3>Current watch scope</h3>
+                <section className="panel">
+                  <div className="panel-heading">
+                    <div>
+                      <span className="panel-kicker">WATCH FOLDERS</span>
+                      <h3>Current watch scope</h3>
+                    </div>
+                    <span className="pill">{formatCount(state.storage?.watchFolders.length ?? 0)} active</span>
                   </div>
-                  <span className="pill">{formatCount(state.storage?.watchFolders.length ?? 0)} active</span>
-                </div>
-                <div className="table-wrap">
-                  <table className="compact-table">
-                    <thead>
-                      <tr>
-                        <th>Name</th>
-                        <th>Root</th>
-                        <th>Path</th>
-                        <th>Mode</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {state.storage?.watchFolders.map((folder) => (
-                        <tr key={folder.id}>
-                          <td>{folder.area}</td>
-                          <td>{folder.storageRootName ?? folder.storageRootId}</td>
-                          <td className="asset-path">{folder.path}</td>
-                          <td>{folder.enabled ? folder.scanMode : 'Disabled'}</td>
+                  <div className="table-wrap">
+                    <table className="compact-table">
+                      <thead>
+                        <tr>
+                          <th>Area</th>
+                          <th>Root</th>
+                          <th>Path</th>
+                          <th>Mode</th>
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </article>
-            </section>
-
-            {folderSelectionRootId ? (
-              <section className="panel">
-                <div className="panel-heading">
-                  <div>
-                    <span className="panel-kicker">FOLDER SELECTION</span>
-                    <h3>Select watch folders under root</h3>
+                      </thead>
+                      <tbody>
+                        {state.storage?.watchFolders.map((folder) => (
+                          <tr key={folder.id}>
+                            <td>{folder.area}</td>
+                            <td>{folder.storageRootName ?? folder.storageRootId}</td>
+                            <td className="asset-path">{folder.path}</td>
+                            <td>{folder.enabled ? folder.scanMode : 'Disabled'}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
                   </div>
-                  <button
-                    type="button"
-                    className="secondary-button"
-                    onClick={() => setFolderSelectionRootId(null)}
-                  >
-                    Close
-                  </button>
-                </div>
-                <p className="muted section-note">
-                  Select specific folders for this input root, or use the whole root when the structure is stable.
-                </p>
-                <label className="checkbox-row">
-                  <input
-                    type="checkbox"
-                    checked={includeRootSelection}
-                    onChange={(event) => setIncludeRootSelection(event.target.checked)}
-                  />
-                  <span>Use entire root</span>
-                </label>
-                {!includeRootSelection ? (
-                  <FolderTreeChecklist
-                    nodes={folderTree}
-                    selected={folderSelection}
-                    onToggle={toggleFolderSelection}
-                  />
-                ) : null}
-                <div className="review-command-group">
-                  <button type="button" onClick={() => void saveFolderSelection()} disabled={isSavingStorage}>
-                    Save folder selection
-                  </button>
-                </div>
-              </section>
-            ) : null}
+                </section>
+                </section>
+              </div>
+            </details>
           </>
         ) : null}
 
