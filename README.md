@@ -76,7 +76,7 @@ In a second terminal:
 
 ```powershell
 $env:VITE_API_BASE_URL = "http://127.0.0.1:43121"
-pnpm.cmd --dir apps/web dev --host 0.0.0.0 --port 1423 --strictPort
+pnpm.cmd --dir apps/web dev -- --host 0.0.0.0 --port 1423 --strictPort
 ```
 
 Open:
@@ -109,7 +109,7 @@ Then point the Web UI at that port:
 
 ```powershell
 $env:VITE_API_BASE_URL = "http://127.0.0.1:43123"
-pnpm.cmd --dir apps/web dev --host 0.0.0.0 --port 1424 --strictPort
+pnpm.cmd --dir apps/web dev -- --host 0.0.0.0 --port 1424 --strictPort
 ```
 
 If an older `cargo` is present earlier on `PATH`, the desktop app scripts force `C:\Users\mail\.cargo\bin` to the front so Tauri uses the `rustup`-managed toolchain.

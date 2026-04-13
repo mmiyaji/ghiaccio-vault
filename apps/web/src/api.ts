@@ -115,6 +115,14 @@ export type Preset = {
   favoriteCopyEnabled: boolean
 }
 
+export type FolderTreeNode = {
+  name: string
+  fullPath: string
+  relativePath: string
+  hasChildren: boolean
+  children: FolderTreeNode[]
+}
+
 export type StorageConfigurationResponse = {
   storageRoots: StorageRoot[]
   watchFolders: WatchFolder[]
@@ -181,10 +189,21 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return (await response.json()) as T
 }
 
-function withPaging(path: string, input?: { limit?: number; offset?: number }) {
+function withPaging(path: string, input?: { limit?: number; offset?: number; search?: string }) {
   const url = new URL(`${apiBaseUrl}${path}`)
   if (input?.limit != null) url.searchParams.set('limit', String(input.limit))
   if (input?.offset != null) url.searchParams.set('offset', String(input.offset))
+  if (input?.search) url.searchParams.set('search', input.search)
+  return `${url.pathname}${url.search}`
+}
+
+function withQuery(path: string, input?: Record<string, string | undefined>) {
+  const url = new URL(`${apiBaseUrl}${path}`)
+  Object.entries(input ?? {}).forEach(([key, value]) => {
+    if (value != null && value !== '') {
+      url.searchParams.set(key, value)
+    }
+  })
   return `${url.pathname}${url.search}`
 }
 
@@ -193,8 +212,10 @@ export const api = {
   health: () => request<HealthResponse>('/health'),
   version: () => request<VersionResponse>('/version'),
   dashboard: () => request<DashboardResponse>('/api/v1/dashboard'),
-  inbox: (input?: { limit?: number; offset?: number }) =>
-    request<PagedAssetResponse>(withPaging('/api/v1/inbox', input)),
+  inbox: (
+    input?: { limit?: number; offset?: number; search?: string },
+    init?: RequestInit,
+  ) => request<PagedAssetResponse>(withPaging('/api/v1/inbox', input), init),
   jobs: () => request<JobsResponse>('/api/v1/jobs'),
   storage: () => request<StorageConfigurationResponse>('/api/v1/storage'),
   reviewQueue: (input?: { limit?: number; offset?: number }) =>
@@ -220,6 +241,56 @@ export const api = {
   startScan: () => request<OperationResponse>('/api/v1/scan-jobs', { method: 'POST' }),
   startMediaQueue: () =>
     request<OperationResponse>('/api/v1/media-jobs/process-queue', { method: 'POST' }),
+  saveStorageRoot: (input: {
+    id?: string
+    name: string
+    path: string
+    storageType: string
+    role: string
+    availability: string
+    writable: boolean
+  }) =>
+    request<OperationResponse>('/api/v1/storage-roots', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  deleteStorageRoot: (storageRootId: string) =>
+    request<OperationResponse>(`/api/v1/storage-roots/${storageRootId}`, {
+      method: 'DELETE',
+    }),
+  storageRootFolderTree: (storageRootId: string, input?: { relativePath?: string; maxDepth?: number }) =>
+    request<FolderTreeNode[]>(
+      withQuery(`/api/v1/storage-roots/${storageRootId}/folder-tree`, {
+        relativePath: input?.relativePath,
+        maxDepth: input?.maxDepth != null ? String(input.maxDepth) : undefined,
+      }),
+    ),
+  saveFolderSelection: (
+    storageRootId: string,
+    input: { includeRoot: boolean; selectedRelativePaths: string[] },
+  ) =>
+    request<OperationResponse>(`/api/v1/storage-roots/${storageRootId}/folder-selection`, {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  savePreset: (input: {
+    id?: string
+    name: string
+    action: string
+    targetStorageRootId: string
+    favoriteTargetStorageRootId: string | null
+    favoriteCopyEnabled: boolean
+    pathTemplate: string
+    tags: string[]
+  }) =>
+    request<OperationResponse>(`/api/v1/${input.id ? `presets/${input.id}` : 'presets'}`, {
+      method: input.id ? 'PUT' : 'POST',
+      body: JSON.stringify(input),
+    }),
+  deletePreset: (presetId: string) =>
+    request<OperationResponse>(`/api/v1/presets/${presetId}`, {
+      method: 'DELETE',
+    }),
 }
 
 export function resolveApiUrl(path: string | null | undefined) {

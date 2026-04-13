@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::env;
 use std::io::SeekFrom;
 use std::net::SocketAddr;
@@ -12,14 +13,16 @@ use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use chrono::{Local, TimeZone};
 use ghiaccio_core::domain::{
-    AssetInstance, AssetInstanceKind, AssetInstanceStatus, MediaEnrichmentJobStatus,
-    OrganizationJob, OrganizationJobId, OrganizationJobStatus, OrganizationPreset, RetentionClass,
-    ReviewStatus, ScanSessionStatus, ThumbnailKind, ThumbnailSource, VideoAsset, VideoAssetId,
-    VideoMetadata,
+    AssetArea, AssetInstance, AssetInstanceKind, AssetInstanceStatus, MediaEnrichmentJobStatus,
+    OrganizationActionKind, OrganizationJob, OrganizationJobId, OrganizationJobStatus,
+    OrganizationPreset, OrganizationPresetId, RetentionClass, ReviewStatus, ScanMode,
+    ScanSessionStatus, StorageAvailability, StorageRole, StorageRootId, StorageType,
+    ThumbnailKind, ThumbnailSource, VideoAsset, VideoAssetId, VideoMetadata, WatchFolder,
+    WatchFolderId,
 };
 use ghiaccio_db::{
     AssetInstanceRepository, AssetRepository, DatabaseLocation, JobRepository,
@@ -168,6 +171,16 @@ pub struct WatchFolderResponse {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct FolderTreeNodeResponse {
+    name: String,
+    full_path: String,
+    relative_path: String,
+    has_children: bool,
+    children: Vec<FolderTreeNodeResponse>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PresetResponse {
     id: String,
     name: String,
@@ -257,6 +270,46 @@ struct ApplyReviewDecisionRequest {
 struct ListQuery {
     limit: Option<usize>,
     offset: Option<usize>,
+    search: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveStorageRootRequest {
+    id: Option<String>,
+    name: String,
+    path: String,
+    storage_type: String,
+    role: String,
+    availability: String,
+    writable: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FolderTreeQuery {
+    relative_path: Option<String>,
+    max_depth: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveFolderSelectionRequest {
+    include_root: bool,
+    selected_relative_paths: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SavePresetRequest {
+    id: Option<String>,
+    name: String,
+    action: String,
+    target_storage_root_id: String,
+    favorite_target_storage_root_id: Option<String>,
+    favorite_copy_enabled: bool,
+    path_template: String,
+    tags: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -310,6 +363,15 @@ pub async fn run_server(config: ApiServerConfig) -> anyhow::Result<()> {
         .route("/api/v1/inbox", get(inbox))
         .route("/api/v1/jobs", get(jobs))
         .route("/api/v1/storage", get(storage_configuration))
+        .route("/api/v1/storage-roots", post(save_storage_root))
+        .route("/api/v1/storage-roots/{storage_root_id}", delete(delete_storage_root))
+        .route("/api/v1/storage-roots/{storage_root_id}/folder-tree", get(storage_root_folder_tree))
+        .route(
+            "/api/v1/storage-roots/{storage_root_id}/folder-selection",
+            post(save_storage_root_folder_selection),
+        )
+        .route("/api/v1/presets", post(save_preset))
+        .route("/api/v1/presets/{preset_id}", put(update_preset).delete(delete_preset))
         .route("/api/v1/review-queue", get(review_queue))
         .route("/api/v1/assets/{asset_id}", get(asset_detail))
         .route("/api/v1/assets/{asset_id}/video", get(asset_video))
@@ -556,23 +618,36 @@ async fn inbox(
     let mut assets = database
         .list_inbox_assets()
         .map_err(|error| ApiError::internal(format!("failed to load inbox assets: {error}")))?;
+    let instance_map = load_instance_map(&database)?;
     assets.sort_by(|left, right| right.imported_at_epoch_ms.cmp(&left.imported_at_epoch_ms));
+    let search = query.search.as_deref().map(str::trim).filter(|value| !value.is_empty());
+    let mut rows = Vec::with_capacity(assets.len());
+    for asset in assets {
+        let instances = instance_map
+            .get(&asset.id.0)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let row = map_asset_list_item(asset, instances, &storage_roots);
+        if let Some(search) = search {
+            let needle = search.to_ascii_lowercase();
+            if ![
+                row.title.to_ascii_lowercase(),
+                row.path.to_ascii_lowercase(),
+                row.source_name.clone().unwrap_or_default().to_ascii_lowercase(),
+            ]
+            .iter()
+            .any(|value| value.contains(&needle))
+            {
+                continue;
+            }
+        }
+        rows.push(row);
+    }
 
-    let total = assets.len();
+    let total = rows.len();
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
     let offset = query.offset.unwrap_or(0).min(total);
-
-    let assets = assets
-        .into_iter()
-        .skip(offset)
-        .take(limit)
-        .map(|asset| {
-            let instances = database
-                .list_instances_for_asset(&asset.id)
-                .map_err(|error| ApiError::internal(format!("failed to load instances: {error}")))?;
-            Ok(map_asset_list_item(asset, &instances, &storage_roots))
-        })
-        .collect::<Result<Vec<_>, ApiError>>()?;
+    let assets = rows.into_iter().skip(offset).take(limit).collect::<Vec<_>>();
 
     Ok(Json(InboxResponse {
         total,
@@ -692,6 +767,279 @@ async fn storage_configuration(
     }))
 }
 
+async fn save_storage_root(
+    State(state): State<ApiState>,
+    Json(input): Json<SaveStorageRootRequest>,
+) -> Result<(StatusCode, Json<OperationResponse>), ApiError> {
+    let database = open_database(&state.app_data_dir)?;
+    let existing = input
+        .id
+        .as_deref()
+        .and_then(|id| find_storage_root(&database, id).ok());
+    let storage_root = ghiaccio_core::domain::StorageRoot {
+        id: StorageRootId(input.id.unwrap_or_else(|| make_id("root", &input.name))),
+        name: input.name,
+        root_path: PathBuf::from(input.path),
+        storage_type: parse_storage_type(&input.storage_type)?,
+        role: parse_storage_role(&input.role)?,
+        availability: parse_storage_availability(&input.availability)?,
+        writable: input.writable,
+    };
+    database
+        .save_storage_root(&storage_root)
+        .map_err(|error| ApiError::internal(format!("failed to save storage root: {error}")))?;
+
+    if let Some(previous) = existing {
+        if previous.root_path != storage_root.root_path {
+            let watch_folders = database
+                .list_watch_folders()
+                .map_err(|error| ApiError::internal(format!("failed to load watch folders: {error}")))?;
+            for mut watch_folder in watch_folders
+                .into_iter()
+                .filter(|folder| folder.storage_root_id == storage_root.id)
+            {
+                let next_path = watch_folder
+                    .path
+                    .strip_prefix(&previous.root_path)
+                    .ok()
+                    .map(|relative| storage_root.root_path.join(relative))
+                    .unwrap_or_else(|| storage_root.root_path.clone());
+                watch_folder.path = next_path;
+                database
+                    .save_watch_folder(&watch_folder)
+                    .map_err(|error| ApiError::internal(format!("failed to update watch folder path: {error}")))?;
+            }
+        }
+    }
+
+    Ok((
+        StatusCode::OK,
+        Json(OperationResponse {
+            accepted: true,
+            message: format!("Saved storage root {}", storage_root.name),
+        }),
+    ))
+}
+
+async fn delete_storage_root(
+    State(state): State<ApiState>,
+    AxumPath(storage_root_id): AxumPath<String>,
+) -> Result<(StatusCode, Json<OperationResponse>), ApiError> {
+    let database = open_database(&state.app_data_dir)?;
+    let storage_root = find_storage_root(&database, &storage_root_id)?;
+
+    let dependent_watch_folders = database
+        .list_watch_folders()
+        .map_err(|error| ApiError::internal(format!("failed to load watch folders: {error}")))?
+        .into_iter()
+        .filter(|folder| folder.storage_root_id == storage_root.id)
+        .count();
+    if dependent_watch_folders > 0 {
+        return Err(ApiError::bad_request(format!(
+            "storage root {} is still used by {} watch folder(s)",
+            storage_root.name, dependent_watch_folders
+        )));
+    }
+
+    let dependent_presets = database
+        .list_presets()
+        .map_err(|error| ApiError::internal(format!("failed to load presets: {error}")))?
+        .into_iter()
+        .filter(|preset| {
+            preset.target_storage_root_id == storage_root.id
+                || preset.favorite_target_storage_root_id.as_ref() == Some(&storage_root.id)
+        })
+        .count();
+    if dependent_presets > 0 {
+        return Err(ApiError::bad_request(format!(
+            "storage root {} is still used by {} preset(s)",
+            storage_root.name, dependent_presets
+        )));
+    }
+
+    let dependent_instances = database
+        .list_all_instances()
+        .map_err(|error| ApiError::internal(format!("failed to load asset instances: {error}")))?
+        .into_iter()
+        .filter(|instance| instance.storage_root_id == storage_root.id)
+        .count();
+    if dependent_instances > 0 {
+        return Err(ApiError::bad_request(format!(
+            "storage root {} is still referenced by {} asset instance(s)",
+            storage_root.name, dependent_instances
+        )));
+    }
+
+    database
+        .delete_storage_root(&storage_root.id)
+        .map_err(|error| ApiError::internal(format!("failed to delete storage root: {error}")))?;
+    Ok((
+        StatusCode::OK,
+        Json(OperationResponse {
+            accepted: true,
+            message: format!("Deleted storage root {}", storage_root.name),
+        }),
+    ))
+}
+
+async fn storage_root_folder_tree(
+    State(state): State<ApiState>,
+    AxumPath(storage_root_id): AxumPath<String>,
+    Query(query): Query<FolderTreeQuery>,
+) -> Result<Json<Vec<FolderTreeNodeResponse>>, ApiError> {
+    let database = open_database(&state.app_data_dir)?;
+    let storage_root = find_storage_root(&database, &storage_root_id)?;
+    let relative_path = query
+        .relative_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && *value != ".");
+    let start_path = relative_path
+        .map(|value| storage_root.root_path.join(value))
+        .unwrap_or_else(|| storage_root.root_path.clone());
+    if !start_path.exists() {
+        return Ok(Json(Vec::new()));
+    }
+    let max_depth = query.max_depth.unwrap_or(2).max(1);
+    Ok(Json(collect_directory_tree(
+        &storage_root.root_path,
+        &start_path,
+        1,
+        max_depth,
+    )))
+}
+
+async fn save_storage_root_folder_selection(
+    State(state): State<ApiState>,
+    AxumPath(storage_root_id): AxumPath<String>,
+    Json(input): Json<SaveFolderSelectionRequest>,
+) -> Result<(StatusCode, Json<OperationResponse>), ApiError> {
+    let database = open_database(&state.app_data_dir)?;
+    let storage_root = find_storage_root(&database, &storage_root_id)?;
+    let existing_watch_folders = database
+        .list_watch_folders()
+        .map_err(|error| ApiError::internal(format!("failed to load watch folders: {error}")))?;
+
+    let managed_watch_folders = existing_watch_folders
+        .iter()
+        .filter(|folder| folder.storage_root_id == storage_root.id && folder.area == AssetArea::Inbox)
+        .cloned()
+        .collect::<Vec<_>>();
+
+    let desired_paths = if input.include_root {
+        vec![storage_root.root_path.clone()]
+    } else {
+        input
+            .selected_relative_paths
+            .iter()
+            .map(|relative| storage_root.root_path.join(relative))
+            .collect::<Vec<_>>()
+    };
+
+    for folder in &managed_watch_folders {
+        if !desired_paths.iter().any(|path| path == &folder.path) {
+            database
+                .delete_watch_folder(&folder.id)
+                .map_err(|error| ApiError::internal(format!("failed to delete watch folder: {error}")))?;
+        }
+    }
+
+    for path in desired_paths {
+        let relative_label = relative_label_from_root(&storage_root.root_path, &path);
+        let existing = existing_watch_folders
+            .iter()
+            .find(|folder| folder.path == path)
+            .or_else(|| managed_watch_folders.iter().find(|folder| folder.path == path));
+        let watch_folder = WatchFolder {
+            id: existing
+                .map(|folder| folder.id.clone())
+                .unwrap_or_else(|| WatchFolderId(make_id("watch", &format!("{}-{relative_label}", storage_root.name)))),
+            storage_root_id: storage_root.id.clone(),
+            path,
+            area: AssetArea::Inbox,
+            scan_mode: ScanMode::Watch,
+            enabled: true,
+        };
+        database
+            .save_watch_folder(&watch_folder)
+            .map_err(|error| ApiError::internal(format!("failed to save watch folder selection: {error}")))?;
+    }
+
+    Ok((
+        StatusCode::OK,
+        Json(OperationResponse {
+            accepted: true,
+            message: format!("Saved folder selection for {}", storage_root.name),
+        }),
+    ))
+}
+
+async fn save_preset(
+    State(state): State<ApiState>,
+    Json(input): Json<SavePresetRequest>,
+) -> Result<(StatusCode, Json<OperationResponse>), ApiError> {
+    save_preset_internal(state, None, input)
+}
+
+async fn update_preset(
+    State(state): State<ApiState>,
+    AxumPath(preset_id): AxumPath<String>,
+    Json(input): Json<SavePresetRequest>,
+) -> Result<(StatusCode, Json<OperationResponse>), ApiError> {
+    save_preset_internal(state, Some(preset_id), input)
+}
+
+fn save_preset_internal(
+    state: ApiState,
+    preset_id: Option<String>,
+    input: SavePresetRequest,
+) -> Result<(StatusCode, Json<OperationResponse>), ApiError> {
+    let database = open_database(&state.app_data_dir)?;
+    let preset = OrganizationPreset {
+        id: OrganizationPresetId(
+            preset_id
+                .or(input.id)
+                .unwrap_or_else(|| make_id("preset", &input.name)),
+        ),
+        name: input.name,
+        target_storage_root_id: StorageRootId(input.target_storage_root_id),
+        target_path_template: input.path_template,
+        default_tags: input.tags,
+        naming_pattern: None,
+        action: parse_action(&input.action)?,
+        favorite_target_storage_root_id: input.favorite_target_storage_root_id.map(StorageRootId),
+        favorite_copy_enabled: input.favorite_copy_enabled,
+    };
+    database
+        .save_preset(&preset)
+        .map_err(|error| ApiError::internal(format!("failed to save preset: {error}")))?;
+    Ok((
+        StatusCode::OK,
+        Json(OperationResponse {
+            accepted: true,
+            message: format!("Saved preset {}", preset.name),
+        }),
+    ))
+}
+
+async fn delete_preset(
+    State(state): State<ApiState>,
+    AxumPath(preset_id): AxumPath<String>,
+) -> Result<(StatusCode, Json<OperationResponse>), ApiError> {
+    let database = open_database(&state.app_data_dir)?;
+    let preset = find_preset(&database, &preset_id)?;
+    database
+        .delete_preset(&preset.id)
+        .map_err(|error| ApiError::internal(format!("failed to delete preset: {error}")))?;
+    Ok((
+        StatusCode::OK,
+        Json(OperationResponse {
+            accepted: true,
+            message: format!("Deleted preset {}", preset.name),
+        }),
+    ))
+}
+
 async fn review_queue(
     State(state): State<ApiState>,
     Query(query): Query<ListQuery>,
@@ -703,6 +1051,7 @@ async fn review_queue(
     let assets = database
         .list_inbox_assets()
         .map_err(|error| ApiError::internal(format!("failed to load inbox assets: {error}")))?;
+    let instance_map = load_instance_map(&database)?;
     let mut rows = Vec::new();
     for asset in assets {
         if asset.review_status != ReviewStatus::New {
@@ -711,10 +1060,11 @@ async fn review_queue(
         if !matches!(asset.media_health_status, ghiaccio_core::domain::MediaHealthStatus::Healthy) {
             continue;
         }
-        let instances = database
-            .list_instances_for_asset(&asset.id)
-            .map_err(|error| ApiError::internal(format!("failed to load instances: {error}")))?;
-        let row = map_asset_list_item(asset, &instances, &storage_roots);
+        let instances = instance_map
+            .get(&asset.id.0)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let row = map_asset_list_item(asset, instances, &storage_roots);
         rows.push(row);
     }
     rows.sort_by(|left, right| right.imported_at.cmp(&left.imported_at));
@@ -1418,6 +1768,19 @@ fn map_asset_list_item(
     }
 }
 
+fn load_instance_map(
+    database: &SqliteDatabase,
+) -> Result<HashMap<String, Vec<AssetInstance>>, ApiError> {
+    let instances = database
+        .list_all_instances()
+        .map_err(|error| ApiError::internal(format!("failed to load asset instances: {error}")))?;
+    let mut map: HashMap<String, Vec<AssetInstance>> = HashMap::new();
+    for instance in instances {
+        map.entry(instance.asset_id.0.clone()).or_default().push(instance);
+    }
+    Ok(map)
+}
+
 fn preferred_instance(instances: &[AssetInstance]) -> Option<&AssetInstance> {
     instances
         .iter()
@@ -1452,6 +1815,127 @@ fn content_type_for_path(path: &Path) -> &'static str {
         Some("flv") => "video/x-flv",
         Some("mpeg" | "mpg" | "mpe" | "m1v" | "m2v" | "mpv" | "mpv2" | "ts" | "mts" | "m2ts") => "video/mpeg",
         _ => "application/octet-stream",
+    }
+}
+
+fn slugify(value: &str) -> String {
+    let mut slug = String::with_capacity(value.len());
+    let mut previous_was_dash = false;
+    for ch in value.chars() {
+        let lowered = ch.to_ascii_lowercase();
+        if lowered.is_ascii_alphanumeric() {
+            slug.push(lowered);
+            previous_was_dash = false;
+            continue;
+        }
+        if !previous_was_dash {
+            slug.push('-');
+            previous_was_dash = true;
+        }
+    }
+    slug.trim_matches('-').to_string()
+}
+
+fn make_id(prefix: &str, value: &str) -> String {
+    let slug = slugify(value);
+    let suffix = if slug.is_empty() {
+        now_epoch_ms().to_string()
+    } else {
+        slug
+    };
+    format!("{prefix}-{suffix}")
+}
+
+fn relative_label_from_root(root_path: &Path, target_path: &Path) -> String {
+    target_path
+        .strip_prefix(root_path)
+        .ok()
+        .map(|value| value.to_string_lossy().replace('\\', "/"))
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| ".".into())
+}
+
+fn collect_directory_tree(
+    root_path: &Path,
+    current_path: &Path,
+    depth: usize,
+    max_depth: usize,
+) -> Vec<FolderTreeNodeResponse> {
+    let entries = match std::fs::read_dir(current_path) {
+        Ok(entries) => entries,
+        Err(_) => return Vec::new(),
+    };
+
+    let mut nodes = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let path = entry.path();
+            let metadata = entry.metadata().ok()?;
+            if !metadata.is_dir() {
+                return None;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            let relative_path = path
+                .strip_prefix(root_path)
+                .ok()
+                .map(|value| value.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            let children = if depth < max_depth {
+                collect_directory_tree(root_path, &path, depth + 1, max_depth)
+            } else {
+                Vec::new()
+            };
+            let has_children = !children.is_empty()
+                || std::fs::read_dir(&path)
+                    .ok()
+                    .map(|inner| inner.filter_map(Result::ok).any(|child| child.path().is_dir()))
+                    .unwrap_or(false);
+            Some(FolderTreeNodeResponse {
+                name,
+                full_path: path.to_string_lossy().to_string(),
+                relative_path,
+                has_children,
+                children,
+            })
+        })
+        .collect::<Vec<_>>();
+    nodes.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
+    nodes
+}
+
+fn parse_storage_type(value: &str) -> Result<StorageType, ApiError> {
+    match value {
+        "Local" => Ok(StorageType::Local),
+        "External" => Ok(StorageType::External),
+        "Network" => Ok(StorageType::Network),
+        other => Err(ApiError::bad_request(format!("unsupported storage type: {other}"))),
+    }
+}
+
+fn parse_storage_role(value: &str) -> Result<StorageRole, ApiError> {
+    match value {
+        "InboxSource" => Ok(StorageRole::InboxSource),
+        "Library" => Ok(StorageRole::Library),
+        "FavoritesBackup" => Ok(StorageRole::FavoritesBackup),
+        "Archive" => Ok(StorageRole::Archive),
+        other => Err(ApiError::bad_request(format!("unsupported storage role: {other}"))),
+    }
+}
+
+fn parse_storage_availability(value: &str) -> Result<StorageAvailability, ApiError> {
+    match value {
+        "Online" => Ok(StorageAvailability::Online),
+        "Offline" => Ok(StorageAvailability::Offline),
+        "Unknown" => Ok(StorageAvailability::Unknown),
+        other => Err(ApiError::bad_request(format!("unsupported storage availability: {other}"))),
+    }
+}
+
+fn parse_action(value: &str) -> Result<OrganizationActionKind, ApiError> {
+    match value {
+        "Move" => Ok(OrganizationActionKind::Move),
+        "Copy" => Ok(OrganizationActionKind::Copy),
+        other => Err(ApiError::bad_request(format!("unsupported action: {other}"))),
     }
 }
 

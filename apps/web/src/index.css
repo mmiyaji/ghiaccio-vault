@@ -39,7 +39,8 @@ body {
 }
 
 button,
-input {
+input,
+select {
   font: inherit;
 }
 
@@ -342,6 +343,29 @@ code {
   border-radius: 6px;
   padding: 10px 12px;
   background: #fff;
+}
+
+.form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.form-grid input,
+.form-grid select {
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  padding: 10px 12px;
+  background: #fff;
+  width: 100%;
+}
+
+.checkbox-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text);
 }
 
 .stat-list {
@@ -751,6 +775,30 @@ thead th {
   gap: 8px;
 }
 
+.table-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.folder-tree {
+  display: grid;
+  gap: 8px;
+  margin: 14px 0;
+}
+
+.folder-tree__children {
+  padding-left: 18px;
+  border-left: 1px solid var(--border);
+  margin-left: 8px;
+}
+
+.folder-tree__label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .section-loading {
   display: flex;
   align-items: center;
@@ -824,6 +872,10 @@ thead th {
   .review-action-bar {
     grid-template-columns: 1fr;
     align-items: stretch;
+  }
+
+  .form-grid {
+    grid-template-columns: 1fr;
   }
 
   .search {

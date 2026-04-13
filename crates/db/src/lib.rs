@@ -282,6 +282,7 @@ pub trait StorageRepository {
 pub trait PresetRepository {
     fn list_presets(&self) -> anyhow::Result<Vec<OrganizationPreset>>;
     fn save_preset(&self, preset: &OrganizationPreset) -> anyhow::Result<()>;
+    fn delete_preset(&self, preset_id: &OrganizationPresetId) -> anyhow::Result<()>;
 }
 
 pub trait JobRepository {
@@ -989,6 +990,16 @@ impl PresetRepository for SqliteDatabase {
                 ],
             )
             .context("failed to save preset")?;
+        Ok(())
+    }
+
+    fn delete_preset(&self, preset_id: &OrganizationPresetId) -> anyhow::Result<()> {
+        self.connection
+            .execute(
+                "DELETE FROM organization_presets WHERE id = ?1",
+                [preset_id.0.clone()],
+            )
+            .context("failed to delete preset")?;
         Ok(())
     }
 }

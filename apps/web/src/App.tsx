@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useDeferredValue, useEffect, useRef, useState } from 'react'
 import flvjs from 'flv.js'
 import {
   api,
@@ -6,6 +6,7 @@ import {
   resolveApiUrl,
   type AssetDetailResponse,
   type DashboardResponse,
+  type FolderTreeNode,
   type HealthResponse,
   type InboxAsset,
   type JobsResponse,
@@ -327,6 +328,38 @@ function AssetRow({
   )
 }
 
+function FolderTreeChecklist({
+  nodes,
+  selected,
+  onToggle,
+}: {
+  nodes: FolderTreeNode[]
+  selected: Set<string>
+  onToggle: (relativePath: string, checked: boolean) => void
+}) {
+  return (
+    <div className="folder-tree">
+      {nodes.map((node) => (
+        <div key={node.relativePath || node.fullPath} className="folder-tree__node">
+          <label className="folder-tree__label">
+            <input
+              type="checkbox"
+              checked={selected.has(node.relativePath)}
+              onChange={(event) => onToggle(node.relativePath, event.target.checked)}
+            />
+            <span>{node.relativePath || node.name}</span>
+          </label>
+          {node.children.length > 0 ? (
+            <div className="folder-tree__children">
+              <FolderTreeChecklist nodes={node.children} selected={selected} onToggle={onToggle} />
+            </div>
+          ) : null}
+        </div>
+      ))}
+    </div>
+  )
+}
+
 export function App() {
   const [section, setSection] = useState<Section>('overview')
   const [state, setState] = useState<LoadState>(initialState)
@@ -349,6 +382,7 @@ export function App() {
   const [isStartingMedia, setIsStartingMedia] = useState(false)
   const [isReviewSubmitting, setIsReviewSubmitting] = useState(false)
   const [search, setSearch] = useState('')
+  const deferredSearch = useDeferredValue(search)
   const [selectedInboxAssetId, setSelectedInboxAssetId] = useState<string | null>(null)
   const [selectedReviewAssetId, setSelectedReviewAssetId] = useState<string | null>(null)
   const [selectedReviewPresetId, setSelectedReviewPresetId] = useState<string | null>(null)
@@ -356,7 +390,34 @@ export function App() {
   const [selectedReviewAssetDetail, setSelectedReviewAssetDetail] = useState<AssetDetailResponse | null>(
     null,
   )
+  const [editingStorageRootId, setEditingStorageRootId] = useState<string | null>(null)
+  const [storageRootForm, setStorageRootForm] = useState({
+    name: '',
+    path: '',
+    storageType: 'Local',
+    role: 'InboxSource',
+    availability: 'Unknown',
+    writable: true,
+  })
+  const [editingPresetId, setEditingPresetId] = useState<string | null>(null)
+  const [presetForm, setPresetForm] = useState({
+    name: '',
+    action: 'Move',
+    targetStorageRootId: '',
+    favoriteTargetStorageRootId: '',
+    favoriteCopyEnabled: false,
+    pathTemplate: '',
+    tags: '',
+  })
+  const [folderSelectionRootId, setFolderSelectionRootId] = useState<string | null>(null)
+  const [folderTree, setFolderTree] = useState<FolderTreeNode[]>([])
+  const [folderSelection, setFolderSelection] = useState<Set<string>>(new Set())
+  const [includeRootSelection, setIncludeRootSelection] = useState(false)
+  const [isSavingStorage, setIsSavingStorage] = useState(false)
   const refreshInFlightRef = useRef(false)
+  const inboxAbortControllerRef = useRef<AbortController | null>(null)
+  const inboxRequestIdRef = useRef(0)
+  const inboxRequestKeyRef = useRef<string | null>(null)
 
   async function refreshCore() {
     if (refreshInFlightRef.current) {
@@ -394,16 +455,41 @@ export function App() {
     }
   }
 
-  async function loadInbox(offset = state.inbox.offset, limit = state.inbox.limit) {
+  async function loadInbox(offset = state.inbox.offset, limit = state.inbox.limit, nextSearch = deferredSearch) {
+    const requestKey = JSON.stringify({
+      offset,
+      limit,
+      search: nextSearch.trim() || '',
+    })
+    if (inboxRequestKeyRef.current === requestKey) {
+      return
+    }
+    inboxRequestKeyRef.current = requestKey
+    inboxAbortControllerRef.current?.abort()
+    const controller = new AbortController()
+    inboxAbortControllerRef.current = controller
+    const requestId = ++inboxRequestIdRef.current
     setSectionLoading((current) => ({ ...current, inbox: true }))
     try {
-      const inbox = await api.inbox({ offset, limit })
+      const inbox = await api.inbox(
+        { offset, limit, search: nextSearch.trim() || undefined },
+        { signal: controller.signal },
+      )
+      if (requestId !== inboxRequestIdRef.current) {
+        return
+      }
       setState((current) => ({ ...current, inbox }))
       setLoadedSections((current) => ({ ...current, inbox: true }))
     } catch (nextError) {
+      if (controller.signal.aborted) {
+        return
+      }
       setError(nextError instanceof Error ? nextError.message : String(nextError))
     } finally {
-      setSectionLoading((current) => ({ ...current, inbox: false }))
+      if (requestId === inboxRequestIdRef.current) {
+        inboxRequestKeyRef.current = null
+        setSectionLoading((current) => ({ ...current, inbox: false }))
+      }
     }
   }
 
@@ -452,25 +538,12 @@ export function App() {
     }
   }
 
-  const filteredInbox = useMemo(() => {
-    const query = search.trim().toLowerCase()
-    if (!query) return state.inbox.assets
-    return state.inbox.assets.filter((asset) =>
-      [asset.title, asset.path, asset.sourceName ?? ''].some((value) =>
-        value.toLowerCase().includes(query),
-      ),
-    )
-  }, [search, state.inbox.assets])
-
   const selectedInboxAsset =
-    filteredInbox.find((asset) => asset.id === selectedInboxAssetId) ??
     state.inbox.assets.find((asset) => asset.id === selectedInboxAssetId) ??
-    filteredInbox[0] ??
-    state.inbox.assets[0] ??
     null
 
   const selectedReviewAsset =
-    state.review.assets.find((asset) => asset.id === selectedReviewAssetId) ?? state.review.assets[0] ?? null
+    state.review.assets.find((asset) => asset.id === selectedReviewAssetId) ?? null
   const reviewPresets = state.storage?.presets ?? []
   const selectedReviewPreset =
     reviewPresets.find((preset) => preset.id === selectedReviewPresetId) ?? reviewPresets[0] ?? null
@@ -485,11 +558,8 @@ export function App() {
   }, [])
 
   useEffect(() => {
-    const interval = window.setInterval(() => {
-      void refreshCurrentSection()
-    }, hasActiveWork ? 3000 : 15000)
-    return () => window.clearInterval(interval)
-  }, [hasActiveWork, section, loadedSections.storage])
+    return () => inboxAbortControllerRef.current?.abort()
+  }, [])
 
   useEffect(() => {
     if (section === 'storage' && !loadedSections.storage) {
@@ -497,7 +567,7 @@ export function App() {
       return
     }
     if (section === 'inbox' && !loadedSections.inbox) {
-      void loadInbox()
+      void loadInbox(0, state.inbox.limit, deferredSearch)
       return
     }
     if (section === 'review') {
@@ -512,24 +582,31 @@ export function App() {
     if (section === 'jobs' && !loadedSections.jobs) {
       void loadJobs()
     }
-  }, [section, loadedSections])
+  }, [deferredSearch, loadedSections, section, state.inbox.limit])
 
   useEffect(() => {
-    if (!selectedInboxAssetId && state.inbox.assets[0]) {
-      setSelectedInboxAssetId(state.inbox.assets[0].id)
+    if (section !== 'inbox' || !loadedSections.inbox) {
+      return
+    }
+    const timeout = window.setTimeout(() => {
+      setSelectedInboxAssetId(null)
+      setSelectedAssetDetail(null)
+      void loadInbox(0, state.inbox.limit, deferredSearch)
+    }, 250)
+    return () => window.clearTimeout(timeout)
+  }, [deferredSearch, loadedSections.inbox, section, state.inbox.limit])
+
+  useEffect(() => {
+    if (selectedInboxAssetId && !state.inbox.assets.some((asset) => asset.id === selectedInboxAssetId)) {
+      setSelectedInboxAssetId(null)
     }
   }, [selectedInboxAssetId, state.inbox.assets])
 
   useEffect(() => {
-    if (!selectedReviewAssetId && state.review.assets[0]) {
-      setSelectedReviewAssetId(state.review.assets[0].id)
+    if (selectedInboxAssetId || state.inbox.assets.length === 0) {
+      return
     }
-  }, [selectedReviewAssetId, state.review.assets])
-
-  useEffect(() => {
-    if (selectedInboxAssetId && !state.inbox.assets.some((asset) => asset.id === selectedInboxAssetId)) {
-      setSelectedInboxAssetId(state.inbox.assets[0]?.id ?? null)
-    }
+    setSelectedInboxAssetId(state.inbox.assets[0].id)
   }, [selectedInboxAssetId, state.inbox.assets])
 
   useEffect(() => {
@@ -537,8 +614,15 @@ export function App() {
       selectedReviewAssetId &&
       !state.review.assets.some((asset) => asset.id === selectedReviewAssetId)
     ) {
-      setSelectedReviewAssetId(state.review.assets[0]?.id ?? null)
+      setSelectedReviewAssetId(null)
     }
+  }, [selectedReviewAssetId, state.review.assets])
+
+  useEffect(() => {
+    if (selectedReviewAssetId || state.review.assets.length === 0) {
+      return
+    }
+    setSelectedReviewAssetId(state.review.assets[0].id)
   }, [selectedReviewAssetId, state.review.assets])
 
   useEffect(() => {
@@ -582,6 +666,15 @@ export function App() {
       current && reviewPresets.some((preset) => preset.id === current) ? current : reviewPresets[0].id,
     )
   }, [reviewPresets])
+
+  useEffect(() => {
+    if (!editingPresetId && !presetForm.targetStorageRootId && state.storage?.storageRoots[0]) {
+      setPresetForm((current) => ({
+        ...current,
+        targetStorageRootId: state.storage?.storageRoots[0]?.id ?? '',
+      }))
+    }
+  }, [editingPresetId, presetForm.targetStorageRootId, state.storage?.storageRoots])
 
   async function reloadReviewSelection(assetId: string | null) {
     if (!assetId) {
@@ -688,11 +781,11 @@ export function App() {
   }
 
   function loadPreviousInboxPage() {
-    void loadInbox(Math.max(0, state.inbox.offset - state.inbox.limit), state.inbox.limit)
+    void loadInbox(Math.max(0, state.inbox.offset - state.inbox.limit), state.inbox.limit, deferredSearch)
   }
 
   function loadNextInboxPage() {
-    void loadInbox(state.inbox.offset + state.inbox.limit, state.inbox.limit)
+    void loadInbox(state.inbox.offset + state.inbox.limit, state.inbox.limit, deferredSearch)
   }
 
   function loadPreviousReviewPage() {
@@ -701,6 +794,182 @@ export function App() {
 
   function loadNextReviewPage() {
     void loadReview(state.review.offset + state.review.limit, state.review.limit)
+  }
+
+  function beginCreateStorageRoot() {
+    setEditingStorageRootId(null)
+    setStorageRootForm({
+      name: '',
+      path: '',
+      storageType: 'Local',
+      role: 'InboxSource',
+      availability: 'Unknown',
+      writable: true,
+    })
+  }
+
+  function beginEditStorageRoot(storageRootId: string) {
+    const root = state.storage?.storageRoots.find((item) => item.id === storageRootId)
+    if (!root) return
+    setEditingStorageRootId(storageRootId)
+    setStorageRootForm({
+      name: root.name,
+      path: root.path,
+      storageType: root.storageType,
+      role: root.role,
+      availability: root.availability,
+      writable: root.writable,
+    })
+  }
+
+  async function submitStorageRoot() {
+    setIsSavingStorage(true)
+    setError(null)
+    try {
+      const result = await api.saveStorageRoot({
+        id: editingStorageRootId ?? undefined,
+        ...storageRootForm,
+      })
+      setMessage(result.message)
+      await Promise.all([refreshCore(), loadStorage()])
+      beginCreateStorageRoot()
+    } catch (nextError) {
+      setError(nextError instanceof Error ? nextError.message : String(nextError))
+    } finally {
+      setIsSavingStorage(false)
+    }
+  }
+
+  async function removeStorageRoot(storageRootId: string) {
+    setIsSavingStorage(true)
+    setError(null)
+    try {
+      const result = await api.deleteStorageRoot(storageRootId)
+      setMessage(result.message)
+      await Promise.all([refreshCore(), loadStorage()])
+      if (editingStorageRootId === storageRootId) {
+        beginCreateStorageRoot()
+      }
+    } catch (nextError) {
+      setError(nextError instanceof Error ? nextError.message : String(nextError))
+    } finally {
+      setIsSavingStorage(false)
+    }
+  }
+
+  async function openFolderSelection(storageRootId: string) {
+    setFolderSelectionRootId(storageRootId)
+    setIncludeRootSelection(false)
+    setFolderSelection(new Set())
+    setError(null)
+    try {
+      const nodes = await api.storageRootFolderTree(storageRootId, { maxDepth: 2 })
+      setFolderTree(nodes)
+    } catch (nextError) {
+      setError(nextError instanceof Error ? nextError.message : String(nextError))
+      setFolderTree([])
+    }
+  }
+
+  function toggleFolderSelection(relativePath: string, checked: boolean) {
+    setFolderSelection((current) => {
+      const next = new Set(current)
+      if (checked) {
+        next.add(relativePath)
+      } else {
+        next.delete(relativePath)
+      }
+      return next
+    })
+  }
+
+  async function saveFolderSelection() {
+    if (!folderSelectionRootId) return
+    setIsSavingStorage(true)
+    setError(null)
+    try {
+      const result = await api.saveFolderSelection(folderSelectionRootId, {
+        includeRoot: includeRootSelection,
+        selectedRelativePaths: Array.from(folderSelection),
+      })
+      setMessage(result.message)
+      await loadStorage()
+      setFolderSelectionRootId(null)
+      setFolderTree([])
+      setFolderSelection(new Set())
+    } catch (nextError) {
+      setError(nextError instanceof Error ? nextError.message : String(nextError))
+    } finally {
+      setIsSavingStorage(false)
+    }
+  }
+
+  function beginCreatePreset() {
+    setEditingPresetId(null)
+    setPresetForm({
+      name: '',
+      action: 'Move',
+      targetStorageRootId: state.storage?.storageRoots[0]?.id ?? '',
+      favoriteTargetStorageRootId: '',
+      favoriteCopyEnabled: false,
+      pathTemplate: '',
+      tags: '',
+    })
+  }
+
+  function beginEditPreset(presetId: string) {
+    const preset = state.storage?.presets.find((item) => item.id === presetId)
+    if (!preset) return
+    setEditingPresetId(presetId)
+    setPresetForm({
+      name: preset.name,
+      action: preset.action,
+      targetStorageRootId: preset.targetStorageRootId,
+      favoriteTargetStorageRootId: preset.favoriteTargetStorageRootId ?? '',
+      favoriteCopyEnabled: preset.favoriteCopyEnabled,
+      pathTemplate: preset.pathTemplate,
+      tags: preset.tags.join(', '),
+    })
+  }
+
+  async function submitPreset() {
+    setIsSavingStorage(true)
+    setError(null)
+    try {
+      const result = await api.savePreset({
+        id: editingPresetId ?? undefined,
+        ...presetForm,
+        favoriteTargetStorageRootId: presetForm.favoriteTargetStorageRootId || null,
+        tags: presetForm.tags
+          .split(',')
+          .map((value) => value.trim())
+          .filter(Boolean),
+      })
+      setMessage(result.message)
+      await loadStorage()
+      beginCreatePreset()
+    } catch (nextError) {
+      setError(nextError instanceof Error ? nextError.message : String(nextError))
+    } finally {
+      setIsSavingStorage(false)
+    }
+  }
+
+  async function removePreset(presetId: string) {
+    setIsSavingStorage(true)
+    setError(null)
+    try {
+      const result = await api.deletePreset(presetId)
+      setMessage(result.message)
+      await loadStorage()
+      if (editingPresetId === presetId) {
+        beginCreatePreset()
+      }
+    } catch (nextError) {
+      setError(nextError instanceof Error ? nextError.message : String(nextError))
+    } finally {
+      setIsSavingStorage(false)
+    }
   }
 
   return (
@@ -944,7 +1213,7 @@ export function App() {
               {sectionLoading.inbox ? <p className="section-loading">Loading inbox assets...</p> : null}
               <div className="split-view">
                 <div className="asset-list">
-                  {filteredInbox.map((asset) => (
+                  {state.inbox.assets.map((asset) => (
                     <AssetRow
                       key={asset.id}
                       asset={asset}
@@ -1222,47 +1491,76 @@ export function App() {
               </article>
             </section>
 
-            <section className="panel">
-              <div className="panel-heading">
-                <div>
-                  <span className="panel-kicker">STORAGE ROOTS</span>
-                  <h3>Configured roots</h3>
-                </div>
-              </div>
-              <div className="table-wrap">
-                <table>
-                  <thead>
-                    <tr>
-                      <th>Name</th>
-                      <th>Role</th>
-                      <th>Type</th>
-                      <th>Availability</th>
-                      <th>Writable</th>
-                      <th>Path</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {state.storage?.storageRoots.map((root) => (
-                      <tr key={root.id}>
-                        <td>{root.name}</td>
-                        <td>{root.role}</td>
-                        <td>{root.storageType}</td>
-                        <td>{root.availability}</td>
-                        <td>{root.writable ? 'Yes' : 'No'}</td>
-                        <td className="asset-path">{root.path}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </section>
-
             <section className="panel-grid panel-grid--dual">
               <article className="panel">
                 <div className="panel-heading">
                   <div>
-                    <span className="panel-kicker">WATCH FOLDERS</span>
-                    <h3>Configured watch targets</h3>
+                    <span className="panel-kicker">STORAGE ROOTS</span>
+                    <h3>Edit storage roots</h3>
+                  </div>
+                  <button type="button" className="secondary-button" onClick={beginCreateStorageRoot}>
+                    New root
+                  </button>
+                </div>
+                <div className="form-grid">
+                  <input
+                    value={storageRootForm.name}
+                    onChange={(event) => setStorageRootForm((current) => ({ ...current, name: event.target.value }))}
+                    placeholder="Display name"
+                  />
+                  <input
+                    value={storageRootForm.path}
+                    onChange={(event) => setStorageRootForm((current) => ({ ...current, path: event.target.value }))}
+                    placeholder="Root path"
+                  />
+                  <select
+                    value={storageRootForm.storageType}
+                    onChange={(event) =>
+                      setStorageRootForm((current) => ({ ...current, storageType: event.target.value }))
+                    }
+                  >
+                    <option value="Local">Local</option>
+                    <option value="External">External</option>
+                    <option value="Network">Network</option>
+                  </select>
+                  <select
+                    value={storageRootForm.role}
+                    onChange={(event) => setStorageRootForm((current) => ({ ...current, role: event.target.value }))}
+                  >
+                    <option value="InboxSource">InboxSource</option>
+                    <option value="Library">Library</option>
+                    <option value="FavoritesBackup">FavoritesBackup</option>
+                    <option value="Archive">Archive</option>
+                  </select>
+                  <select
+                    value={storageRootForm.availability}
+                    onChange={(event) =>
+                      setStorageRootForm((current) => ({ ...current, availability: event.target.value }))
+                    }
+                  >
+                    <option value="Unknown">Unknown</option>
+                    <option value="Online">Online</option>
+                    <option value="Offline">Offline</option>
+                  </select>
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={storageRootForm.writable}
+                      onChange={(event) =>
+                        setStorageRootForm((current) => ({ ...current, writable: event.target.checked }))
+                      }
+                    />
+                    <span>Writable</span>
+                  </label>
+                  <div className="review-command-group">
+                    <button type="button" onClick={() => void submitStorageRoot()} disabled={isSavingStorage}>
+                      {editingStorageRootId ? 'Save root' : 'Create root'}
+                    </button>
+                    {editingStorageRootId ? (
+                      <button type="button" className="secondary-button" onClick={beginCreateStorageRoot}>
+                        Cancel
+                      </button>
+                    ) : null}
                   </div>
                 </div>
                 <div className="table-wrap">
@@ -1270,21 +1568,47 @@ export function App() {
                     <thead>
                       <tr>
                         <th>Name</th>
-                        <th>Area</th>
-                        <th>Mode</th>
-                        <th>Enabled</th>
+                        <th>Role</th>
+                        <th>Type</th>
+                        <th>Availability</th>
+                        <th>Path</th>
+                        <th>Actions</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {state.storage?.watchFolders.map((folder) => (
-                        <tr key={folder.id}>
+                      {state.storage?.storageRoots.map((root) => (
+                        <tr key={root.id}>
+                          <td>{root.name}</td>
+                          <td>{root.role}</td>
+                          <td>{root.storageType}</td>
+                          <td>{root.availability}</td>
+                          <td className="asset-path">{root.path}</td>
                           <td>
-                            <div>{folder.storageRootName ?? folder.storageRootId}</div>
-                            <div className="asset-path">{folder.path}</div>
+                            <div className="table-actions">
+                              <button
+                                type="button"
+                                className="secondary-button"
+                                onClick={() => beginEditStorageRoot(root.id)}
+                              >
+                                Edit
+                              </button>
+                              <button
+                                type="button"
+                                className="secondary-button"
+                                onClick={() => void openFolderSelection(root.id)}
+                              >
+                                Folders
+                              </button>
+                              <button
+                                type="button"
+                                className="secondary-button"
+                                onClick={() => void removeStorageRoot(root.id)}
+                                disabled={isSavingStorage}
+                              >
+                                Delete
+                              </button>
+                            </div>
                           </td>
-                          <td>{folder.area}</td>
-                          <td>{folder.scanMode}</td>
-                          <td>{folder.enabled ? 'Yes' : 'No'}</td>
                         </tr>
                       ))}
                     </tbody>
@@ -1296,7 +1620,82 @@ export function App() {
                 <div className="panel-heading">
                   <div>
                     <span className="panel-kicker">PRESETS</span>
-                    <h3>Organization presets</h3>
+                    <h3>Edit organization presets</h3>
+                  </div>
+                  <button type="button" className="secondary-button" onClick={beginCreatePreset}>
+                    New preset
+                  </button>
+                </div>
+                <div className="form-grid">
+                  <input
+                    value={presetForm.name}
+                    onChange={(event) => setPresetForm((current) => ({ ...current, name: event.target.value }))}
+                    placeholder="Preset name"
+                  />
+                  <select
+                    value={presetForm.action}
+                    onChange={(event) => setPresetForm((current) => ({ ...current, action: event.target.value }))}
+                  >
+                    <option value="Move">Move</option>
+                    <option value="Copy">Copy</option>
+                  </select>
+                  <select
+                    value={presetForm.targetStorageRootId}
+                    onChange={(event) =>
+                      setPresetForm((current) => ({ ...current, targetStorageRootId: event.target.value }))
+                    }
+                  >
+                    <option value="">Select target root</option>
+                    {state.storage?.storageRoots.map((root) => (
+                      <option key={root.id} value={root.id}>
+                        {root.name}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    value={presetForm.favoriteTargetStorageRootId}
+                    onChange={(event) =>
+                      setPresetForm((current) => ({ ...current, favoriteTargetStorageRootId: event.target.value }))
+                    }
+                  >
+                    <option value="">No mirror target</option>
+                    {state.storage?.storageRoots.map((root) => (
+                      <option key={root.id} value={root.id}>
+                        {root.name}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    value={presetForm.pathTemplate}
+                    onChange={(event) =>
+                      setPresetForm((current) => ({ ...current, pathTemplate: event.target.value }))
+                    }
+                    placeholder="Path template"
+                  />
+                  <input
+                    value={presetForm.tags}
+                    onChange={(event) => setPresetForm((current) => ({ ...current, tags: event.target.value }))}
+                    placeholder="Tags, comma separated"
+                  />
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={presetForm.favoriteCopyEnabled}
+                      onChange={(event) =>
+                        setPresetForm((current) => ({ ...current, favoriteCopyEnabled: event.target.checked }))
+                      }
+                    />
+                    <span>Favorite copy enabled</span>
+                  </label>
+                  <div className="review-command-group">
+                    <button type="button" onClick={() => void submitPreset()} disabled={isSavingStorage}>
+                      {editingPresetId ? 'Save preset' : 'Create preset'}
+                    </button>
+                    {editingPresetId ? (
+                      <button type="button" className="secondary-button" onClick={beginCreatePreset}>
+                        Cancel
+                      </button>
+                    ) : null}
                   </div>
                 </div>
                 <div className="table-wrap">
@@ -1307,6 +1706,7 @@ export function App() {
                         <th>Action</th>
                         <th>Target</th>
                         <th>Path template</th>
+                        <th>Actions</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -1316,6 +1716,25 @@ export function App() {
                           <td>{preset.action}</td>
                           <td>{preset.targetStorageRootName ?? preset.targetStorageRootId}</td>
                           <td className="asset-path">{preset.pathTemplate}</td>
+                          <td>
+                            <div className="table-actions">
+                              <button
+                                type="button"
+                                className="secondary-button"
+                                onClick={() => beginEditPreset(preset.id)}
+                              >
+                                Edit
+                              </button>
+                              <button
+                                type="button"
+                                className="secondary-button"
+                                onClick={() => void removePreset(preset.id)}
+                                disabled={isSavingStorage}
+                              >
+                                Delete
+                              </button>
+                            </div>
+                          </td>
                         </tr>
                       ))}
                     </tbody>
@@ -1323,6 +1742,44 @@ export function App() {
                 </div>
               </article>
             </section>
+
+            {folderSelectionRootId ? (
+              <section className="panel">
+                <div className="panel-heading">
+                  <div>
+                    <span className="panel-kicker">FOLDER SELECTION</span>
+                    <h3>Select watch folders under root</h3>
+                  </div>
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    onClick={() => setFolderSelectionRootId(null)}
+                  >
+                    Close
+                  </button>
+                </div>
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={includeRootSelection}
+                    onChange={(event) => setIncludeRootSelection(event.target.checked)}
+                  />
+                  <span>Use entire root</span>
+                </label>
+                {!includeRootSelection ? (
+                  <FolderTreeChecklist
+                    nodes={folderTree}
+                    selected={folderSelection}
+                    onToggle={toggleFolderSelection}
+                  />
+                ) : null}
+                <div className="review-command-group">
+                  <button type="button" onClick={() => void saveFolderSelection()} disabled={isSavingStorage}>
+                    Save folder selection
+                  </button>
+                </div>
+              </section>
+            ) : null}
           </>
         ) : null}
 
