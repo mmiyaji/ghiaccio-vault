@@ -82,6 +82,9 @@ function AssetThumbnail({ asset, compact = false }: { asset: InboxAsset; compact
 
 function AssetVideoPreview({ asset }: { asset: InboxAsset }) {
   const src = resolveApiUrl(asset.videoUrl)
+  const poster = resolveApiUrl(asset.primaryThumbnailUrl)
+  const [isActivated, setIsActivated] = useState(false)
+
   if (!src) {
     return (
       <div className="video-fallback">
@@ -91,12 +94,36 @@ function AssetVideoPreview({ asset }: { asset: InboxAsset }) {
     )
   }
 
+  if (!isActivated) {
+    return (
+      <button
+        type="button"
+        className="video-launcher"
+        onClick={() => setIsActivated(true)}
+        aria-label={`Play preview for ${asset.title}`}
+      >
+        {poster ? (
+          <img className="video-launcher__poster" src={poster} alt={asset.title} loading="lazy" />
+        ) : (
+          <div className="video-launcher__poster video-launcher__poster--empty">No preview image</div>
+        )}
+        <span className="video-launcher__overlay">
+          <span className="video-launcher__play" aria-hidden="true">
+            ▶
+          </span>
+          <span>Load preview</span>
+        </span>
+      </button>
+    )
+  }
+
   return (
     <video
       className="asset-video"
       controls
       preload="metadata"
-      poster={resolveApiUrl(asset.primaryThumbnailUrl) ?? undefined}
+      autoPlay
+      poster={poster ?? undefined}
       src={src}
     />
   )
