@@ -1,10 +1,12 @@
 use std::env;
+use std::fs;
 use std::io::SeekFrom;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
@@ -47,11 +49,37 @@ pub struct ApiServerConfig {
 
 #[derive(Clone)]
 struct ApiState {
-    app_data_dir: PathBuf,
+    app_root_dir: PathBuf,
+    current_profile_id: Arc<Mutex<String>>,
+    operation_lock: Arc<Mutex<Option<OperationLockState>>>,
     desktop_worker_executable: PathBuf,
     scan_active: Arc<AtomicBool>,
     media_active: Arc<AtomicBool>,
     organization_active: Arc<AtomicBool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProfilesFile {
+    current_profile_id: String,
+    profiles: Vec<ProfileRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProfileRecord {
+    id: String,
+    label: String,
+    locked: bool,
+    created_at_epoch_ms: u64,
+    last_opened_at_epoch_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+struct OperationLockState {
+    kind: String,
+    message: String,
+    started_at_epoch_ms: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -60,6 +88,7 @@ pub struct HealthResponse {
     status: &'static str,
     api_version: &'static str,
     app_data_dir: String,
+    current_profile_id: String,
     desktop_worker_executable: String,
     desktop_worker_available: bool,
 }
@@ -299,6 +328,44 @@ pub struct TagSuggestionsResponse {
     tags: Vec<String>,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfilesResponse {
+    current_profile_id: String,
+    profiles: Vec<ProfileSummaryResponse>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileCopyEstimateResponse {
+    source_profile_id: String,
+    asset_count: u64,
+    database_size_bytes: u64,
+    thumbnail_size_bytes: u64,
+    total_copy_size_bytes: u64,
+    estimated_duration_seconds: u64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperationLockResponse {
+    active: bool,
+    kind: Option<String>,
+    message: Option<String>,
+    started_at_epoch_ms: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileSummaryResponse {
+    id: String,
+    label: String,
+    locked: bool,
+    app_data_dir: String,
+    created_at_epoch_ms: u64,
+    last_opened_at_epoch_ms: Option<u64>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ApplyReviewDecisionRequest {
@@ -325,6 +392,26 @@ struct UpdateRatingRequest {
 struct BulkTagUpdateRequest {
     asset_ids: Vec<String>,
     tags: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateProfileRequest {
+    id: Option<String>,
+    label: String,
+    copy_from_profile_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProfileCopyEstimateRequest {
+    source_profile_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SwitchProfileRequest {
+    profile_id: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -426,10 +513,14 @@ impl IntoResponse for ApiError {
 }
 
 pub async fn run_server(config: ApiServerConfig) -> anyhow::Result<()> {
-    recover_stale_background_jobs(&config.app_data_dir)?;
+    let profiles = prepare_profiles(&config.app_data_dir)?;
+    let current_profile_dir = profile_app_data_dir(&config.app_data_dir, &profiles.current_profile_id);
+    recover_stale_background_jobs(&current_profile_dir)?;
 
     let state = ApiState {
-        app_data_dir: config.app_data_dir,
+        app_root_dir: config.app_data_dir,
+        current_profile_id: Arc::new(Mutex::new(profiles.current_profile_id)),
+        operation_lock: Arc::new(Mutex::new(None)),
         desktop_worker_executable: config.desktop_worker_executable,
         scan_active: Arc::new(AtomicBool::new(false)),
         media_active: Arc::new(AtomicBool::new(false)),
@@ -442,6 +533,10 @@ pub async fn run_server(config: ApiServerConfig) -> anyhow::Result<()> {
         .route("/api/v1/dashboard", get(dashboard))
         .route("/api/v1/inbox", get(inbox))
         .route("/api/v1/jobs", get(jobs))
+        .route("/api/v1/operation-lock", get(operation_lock))
+        .route("/api/v1/profiles", get(list_profiles).post(create_profile))
+        .route("/api/v1/profiles/copy-estimate", post(estimate_profile_copy))
+        .route("/api/v1/profiles/switch", post(switch_profile))
         .route("/api/v1/storage", get(storage_configuration))
         .route("/api/v1/tags", get(list_tags))
         .route("/api/v1/runtime-settings", post(save_runtime_settings))
@@ -611,6 +706,289 @@ fn default_app_data_dir() -> anyhow::Result<PathBuf> {
     Ok(PathBuf::from(appdata).join("com.ghiaccio.vault"))
 }
 
+fn profiles_metadata_path(app_root_dir: &Path) -> PathBuf {
+    app_root_dir.join("profiles.json")
+}
+
+fn profiles_root_dir(app_root_dir: &Path) -> PathBuf {
+    app_root_dir.join("profiles")
+}
+
+fn profile_app_data_dir(app_root_dir: &Path, profile_id: &str) -> PathBuf {
+    profiles_root_dir(app_root_dir).join(profile_id)
+}
+
+fn sanitize_profile_id(value: &str) -> String {
+    let mut normalized = value
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
+        .collect::<String>();
+    while normalized.contains("--") {
+        normalized = normalized.replace("--", "-");
+    }
+    normalized.trim_matches('-').to_string()
+}
+
+fn default_profile_record() -> anyhow::Result<ProfileRecord> {
+    Ok(ProfileRecord {
+        id: "default".into(),
+        label: "Default".into(),
+        locked: false,
+        created_at_epoch_ms: now_epoch_ms(),
+        last_opened_at_epoch_ms: None,
+    })
+}
+
+fn migrate_legacy_root_to_default_profile(app_root_dir: &Path) -> anyhow::Result<()> {
+    fs::create_dir_all(profiles_root_dir(app_root_dir))
+        .with_context(|| format!("failed to create profiles dir {}", profiles_root_dir(app_root_dir).display()))?;
+    let default_dir = profile_app_data_dir(app_root_dir, "default");
+    fs::create_dir_all(&default_dir)
+        .with_context(|| format!("failed to create default profile dir {}", default_dir.display()))?;
+
+    let migration_targets = [
+        ("ghiaccio-vault.sqlite3", true),
+        ("vault.db", true),
+        ("ghiaccio.db", true),
+        ("thumbnails", false),
+        ("third-party", false),
+        ("demo", false),
+    ];
+
+    for (name, is_file) in migration_targets {
+        let source = app_root_dir.join(name);
+        let destination = default_dir.join(name);
+        if !source.exists() || destination.exists() {
+            continue;
+        }
+        if is_file {
+            fs::rename(&source, &destination).or_else(|_| {
+                fs::copy(&source, &destination)
+                    .map(|_| ())
+                    .and_then(|_| fs::remove_file(&source))
+            })
+            .with_context(|| format!("failed to migrate {} to default profile", source.display()))?;
+        } else {
+            fs::rename(&source, &destination).or_else(|_| {
+                fs::create_dir_all(&destination)?;
+                for entry in fs::read_dir(&source)? {
+                    let entry = entry?;
+                    let target = destination.join(entry.file_name());
+                    fs::rename(entry.path(), target)?;
+                }
+                fs::remove_dir_all(&source)
+            })
+            .with_context(|| format!("failed to migrate {} to default profile", source.display()))?;
+        }
+    }
+
+    Ok(())
+}
+
+fn load_profiles_file(app_root_dir: &Path) -> anyhow::Result<Option<ProfilesFile>> {
+    let path = profiles_metadata_path(app_root_dir);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let raw = fs::read_to_string(&path)
+        .with_context(|| format!("failed to read profiles metadata {}", path.display()))?;
+    let parsed = serde_json::from_str::<ProfilesFile>(&raw)
+        .with_context(|| format!("failed to parse profiles metadata {}", path.display()))?;
+    Ok(Some(parsed))
+}
+
+fn write_profiles_file(app_root_dir: &Path, profiles: &ProfilesFile) -> anyhow::Result<()> {
+    let path = profiles_metadata_path(app_root_dir);
+    let raw = serde_json::to_string_pretty(profiles).context("failed to serialize profiles metadata")?;
+    fs::write(&path, raw).with_context(|| format!("failed to write profiles metadata {}", path.display()))
+}
+
+fn prepare_profiles(app_root_dir: &Path) -> anyhow::Result<ProfilesFile> {
+    fs::create_dir_all(app_root_dir)
+        .with_context(|| format!("failed to create app root dir {}", app_root_dir.display()))?;
+    migrate_legacy_root_to_default_profile(app_root_dir)?;
+
+    let mut profiles = load_profiles_file(app_root_dir)?.unwrap_or(ProfilesFile {
+        current_profile_id: "default".into(),
+        profiles: vec![default_profile_record()?],
+    });
+
+    if !profiles.profiles.iter().any(|profile| profile.id == "default") {
+        profiles.profiles.insert(0, default_profile_record()?);
+    }
+
+    if !profiles
+        .profiles
+        .iter()
+        .any(|profile| profile.id == profiles.current_profile_id)
+    {
+        profiles.current_profile_id = "default".into();
+    }
+
+    for profile in &profiles.profiles {
+        fs::create_dir_all(profile_app_data_dir(app_root_dir, &profile.id)).with_context(|| {
+            format!("failed to create profile dir {}", profile_app_data_dir(app_root_dir, &profile.id).display())
+        })?;
+    }
+
+    write_profiles_file(app_root_dir, &profiles)?;
+    Ok(profiles)
+}
+
+fn current_profile_id(state: &ApiState) -> String {
+    state
+        .current_profile_id
+        .lock()
+        .expect("profile mutex poisoned")
+        .clone()
+}
+
+fn current_app_data_dir(state: &ApiState) -> PathBuf {
+    profile_app_data_dir(&state.app_root_dir, &current_profile_id(state))
+}
+
+fn resolve_thumbnail_path(state: &ApiState, original: &Path) -> PathBuf {
+    if original.exists() {
+        return original.to_path_buf();
+    }
+
+    let legacy_thumbnails_dir = state.app_root_dir.join("thumbnails");
+    if let Ok(relative) = original.strip_prefix(&legacy_thumbnails_dir) {
+        let candidate = current_app_data_dir(state).join("thumbnails").join(relative);
+        if candidate.exists() {
+            return candidate;
+        }
+    }
+
+    original.to_path_buf()
+}
+
+fn directory_size(path: &Path) -> anyhow::Result<u64> {
+    if !path.exists() {
+        return Ok(0);
+    }
+    let mut total = 0_u64;
+    for entry in fs::read_dir(path).with_context(|| format!("failed to read {}", path.display()))? {
+        let entry = entry.with_context(|| format!("failed to inspect {}", path.display()))?;
+        let entry_path = entry.path();
+        let metadata = entry
+            .metadata()
+            .with_context(|| format!("failed to stat {}", entry_path.display()))?;
+        if metadata.is_dir() {
+            total = total.saturating_add(directory_size(&entry_path)?);
+        } else {
+            total = total.saturating_add(metadata.len());
+        }
+    }
+    Ok(total)
+}
+
+fn copy_dir_recursive(source: &Path, target: &Path) -> anyhow::Result<()> {
+    fs::create_dir_all(target).with_context(|| format!("failed to create {}", target.display()))?;
+    for entry in fs::read_dir(source).with_context(|| format!("failed to read {}", source.display()))? {
+        let entry = entry.with_context(|| format!("failed to inspect {}", source.display()))?;
+        let source_path = entry.path();
+        let target_path = target.join(entry.file_name());
+        let metadata = entry
+            .metadata()
+            .with_context(|| format!("failed to stat {}", source_path.display()))?;
+        if metadata.is_dir() {
+            copy_dir_recursive(&source_path, &target_path)?;
+        } else {
+            if let Some(parent) = target_path.parent() {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("failed to create {}", parent.display()))?;
+            }
+            fs::copy(&source_path, &target_path).with_context(|| {
+                format!(
+                    "failed to copy {} to {}",
+                    source_path.display(),
+                    target_path.display()
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn profile_asset_count(profile_dir: &Path) -> Result<u64, ApiError> {
+    let db_path = profile_dir.join("ghiaccio-vault.sqlite3");
+    if !db_path.exists() {
+        return Ok(0);
+    }
+    let database = open_database(profile_dir)?;
+    database
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM assets WHERE deleted_at_epoch_ms IS NULL",
+            [],
+            |row| row.get::<_, u64>(0),
+        )
+        .map_err(|error| ApiError::internal(format!("failed to count assets in {}: {error}", profile_dir.display())))
+}
+
+fn estimate_profile_copy_internal(
+    app_root_dir: &Path,
+    source_profile_id: &str,
+) -> Result<ProfileCopyEstimateResponse, ApiError> {
+    let source_dir = profile_app_data_dir(app_root_dir, source_profile_id);
+    if !source_dir.exists() {
+        return Err(ApiError::bad_request(format!("profile not found: {source_profile_id}")));
+    }
+    let database_size_bytes = fs::metadata(source_dir.join("ghiaccio-vault.sqlite3"))
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
+    let thumbnail_size_bytes = directory_size(&source_dir.join("thumbnails"))
+        .map_err(|error| ApiError::internal(format!("failed to size thumbnails: {error}")))?;
+    let total_copy_size_bytes =
+        directory_size(&source_dir).map_err(|error| ApiError::internal(format!("failed to size profile: {error}")))?;
+    let estimated_duration_seconds = if total_copy_size_bytes == 0 {
+        0
+    } else {
+        total_copy_size_bytes.div_ceil(120 * 1024 * 1024).max(1)
+    };
+
+    Ok(ProfileCopyEstimateResponse {
+        source_profile_id: source_profile_id.to_string(),
+        asset_count: profile_asset_count(&source_dir)?,
+        database_size_bytes,
+        thumbnail_size_bytes,
+        total_copy_size_bytes,
+        estimated_duration_seconds,
+    })
+}
+
+struct OperationGuard {
+    operation_lock: Arc<Mutex<Option<OperationLockState>>>,
+}
+
+impl Drop for OperationGuard {
+    fn drop(&mut self) {
+        *self.operation_lock.lock().expect("operation lock mutex poisoned") = None;
+    }
+}
+
+fn acquire_operation_lock(state: &ApiState, kind: &str, message: &str) -> Result<OperationGuard, ApiError> {
+    let mut lock = state.operation_lock.lock().expect("operation lock mutex poisoned");
+    if let Some(active) = lock.as_ref() {
+        return Err(ApiError::conflict(format!(
+            "{} already in progress: {}",
+            active.kind, active.message
+        )));
+    }
+    *lock = Some(OperationLockState {
+        kind: kind.to_string(),
+        message: message.to_string(),
+        started_at_epoch_ms: now_epoch_ms(),
+    });
+    drop(lock);
+    Ok(OperationGuard {
+        operation_lock: Arc::clone(&state.operation_lock),
+    })
+}
+
 fn resolve_desktop_worker_executable() -> anyhow::Result<PathBuf> {
     if let Ok(value) = env::var("GHIACCIO_DESKTOP_WORKER_EXE") {
         return Ok(PathBuf::from(value));
@@ -666,18 +1044,200 @@ fn open_database(app_data_dir: &Path) -> Result<SqliteDatabase, ApiError> {
         .map_err(|error| ApiError::internal(format!("failed to open sqlite database: {error}")))
 }
 
+fn open_database_for_state(state: &ApiState) -> Result<SqliteDatabase, ApiError> {
+    open_database(&current_app_data_dir(state))
+}
+
 async fn health(State(state): State<ApiState>) -> Json<HealthResponse> {
+    let app_data_dir = current_app_data_dir(&state);
     Json(HealthResponse {
         status: "ok",
         api_version: API_VERSION,
-        app_data_dir: state.app_data_dir.to_string_lossy().to_string(),
+        app_data_dir: app_data_dir.to_string_lossy().to_string(),
+        current_profile_id: current_profile_id(&state),
         desktop_worker_executable: state.desktop_worker_executable.to_string_lossy().to_string(),
         desktop_worker_available: state.desktop_worker_executable.exists(),
     })
 }
 
+fn load_profiles_from_state(state: &ApiState) -> Result<ProfilesFile, ApiError> {
+    prepare_profiles(&state.app_root_dir)
+        .map_err(|error| ApiError::internal(format!("failed to load profiles: {error}")))
+}
+
+fn profile_summary(app_root_dir: &Path, profile: &ProfileRecord) -> ProfileSummaryResponse {
+    ProfileSummaryResponse {
+        id: profile.id.clone(),
+        label: profile.label.clone(),
+        locked: profile.locked,
+        app_data_dir: profile_app_data_dir(app_root_dir, &profile.id).to_string_lossy().to_string(),
+        created_at_epoch_ms: profile.created_at_epoch_ms,
+        last_opened_at_epoch_ms: profile.last_opened_at_epoch_ms,
+    }
+}
+
+async fn operation_lock(State(state): State<ApiState>) -> Json<OperationLockResponse> {
+    let lock = state.operation_lock.lock().expect("operation lock mutex poisoned");
+    if let Some(active) = lock.as_ref() {
+        Json(OperationLockResponse {
+            active: true,
+            kind: Some(active.kind.clone()),
+            message: Some(active.message.clone()),
+            started_at_epoch_ms: Some(active.started_at_epoch_ms),
+        })
+    } else {
+        Json(OperationLockResponse {
+            active: false,
+            kind: None,
+            message: None,
+            started_at_epoch_ms: None,
+        })
+    }
+}
+
+async fn list_profiles(State(state): State<ApiState>) -> Result<Json<ProfilesResponse>, ApiError> {
+    let profiles = load_profiles_from_state(&state)?;
+    Ok(Json(ProfilesResponse {
+        current_profile_id: profiles.current_profile_id.clone(),
+        profiles: profiles
+            .profiles
+            .iter()
+            .map(|profile| profile_summary(&state.app_root_dir, profile))
+            .collect(),
+    }))
+}
+
+async fn estimate_profile_copy(
+    State(state): State<ApiState>,
+    Json(input): Json<ProfileCopyEstimateRequest>,
+) -> Result<Json<ProfileCopyEstimateResponse>, ApiError> {
+    Ok(Json(estimate_profile_copy_internal(
+        &state.app_root_dir,
+        input.source_profile_id.trim(),
+    )?))
+}
+
+async fn create_profile(
+    State(state): State<ApiState>,
+    Json(input): Json<CreateProfileRequest>,
+) -> Result<(StatusCode, Json<ProfilesResponse>), ApiError> {
+    let label = input.label.trim();
+    if label.is_empty() {
+        return Err(ApiError::bad_request("profile label is required"));
+    }
+
+    let mut profiles = load_profiles_from_state(&state)?;
+    let requested_id = input.id.as_deref().unwrap_or(label);
+    let profile_id = sanitize_profile_id(requested_id);
+    if profile_id.is_empty() {
+        return Err(ApiError::bad_request("profile id resolved to an empty value"));
+    }
+    if profiles.profiles.iter().any(|profile| profile.id == profile_id) {
+        return Err(ApiError::conflict(format!("profile already exists: {profile_id}")));
+    }
+    let target_dir = profile_app_data_dir(&state.app_root_dir, &profile_id);
+    if target_dir.exists()
+        && fs::read_dir(&target_dir)
+            .map_err(|error| ApiError::internal(format!("failed to inspect profile dir: {error}")))?
+            .next()
+            .is_some()
+    {
+        return Err(ApiError::conflict(format!(
+            "profile directory already exists and is not empty: {}",
+            target_dir.display()
+        )));
+    }
+    if let Some(source_profile_id) = input.copy_from_profile_id.as_deref() {
+        let source_profile_id = source_profile_id.trim();
+        if source_profile_id.is_empty() {
+            return Err(ApiError::bad_request("copy source profile is required"));
+        }
+        if source_profile_id == profile_id {
+            return Err(ApiError::bad_request("copy source and destination profile must differ"));
+        }
+        let source_exists = profiles.profiles.iter().any(|profile| profile.id == source_profile_id);
+        if !source_exists {
+            return Err(ApiError::bad_request(format!("profile not found: {source_profile_id}")));
+        }
+        let _guard = acquire_operation_lock(
+            &state,
+            "profile-copy",
+            &format!("Copying profile {source_profile_id} to {profile_id}"),
+        )?;
+        let source_dir = profile_app_data_dir(&state.app_root_dir, source_profile_id);
+        if let Err(error) = copy_dir_recursive(&source_dir, &target_dir) {
+            let _ = fs::remove_dir_all(&target_dir);
+            return Err(ApiError::internal(format!("failed to copy profile data: {error}")));
+        }
+    } else {
+        fs::create_dir_all(&target_dir)
+            .map_err(|error| ApiError::internal(format!("failed to create profile dir: {error}")))?;
+    }
+
+    let now = now_epoch_ms();
+    profiles.profiles.push(ProfileRecord {
+        id: profile_id.clone(),
+        label: label.into(),
+        locked: false,
+        created_at_epoch_ms: now,
+        last_opened_at_epoch_ms: None,
+    });
+    write_profiles_file(&state.app_root_dir, &profiles)
+        .map_err(|error| ApiError::internal(format!("failed to save profiles: {error}")))?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(ProfilesResponse {
+            current_profile_id: profiles.current_profile_id.clone(),
+            profiles: profiles
+                .profiles
+                .iter()
+                .map(|profile| profile_summary(&state.app_root_dir, profile))
+                .collect(),
+        }),
+    ))
+}
+
+async fn switch_profile(
+    State(state): State<ApiState>,
+    Json(input): Json<SwitchProfileRequest>,
+) -> Result<(StatusCode, Json<OperationResponse>), ApiError> {
+    let mut profiles = load_profiles_from_state(&state)?;
+    let Some(profile) = profiles
+        .profiles
+        .iter_mut()
+        .find(|profile| profile.id == input.profile_id) else {
+        return Err(ApiError::bad_request(format!("profile not found: {}", input.profile_id)));
+    };
+    if profile.locked {
+        return Err(ApiError::conflict(format!("profile is locked: {}", profile.id)));
+    }
+
+    let now = now_epoch_ms();
+    profile.last_opened_at_epoch_ms = Some(now);
+    let profile_id = profile.id.clone();
+    let profile_label = profile.label.clone();
+    profiles.current_profile_id = profile_id.clone();
+    write_profiles_file(&state.app_root_dir, &profiles)
+        .map_err(|error| ApiError::internal(format!("failed to save profiles: {error}")))?;
+    *state
+        .current_profile_id
+        .lock()
+        .expect("profile mutex poisoned") = profile_id.clone();
+    fs::create_dir_all(profile_app_data_dir(&state.app_root_dir, &profile_id))
+        .map_err(|error| ApiError::internal(format!("failed to ensure profile dir: {error}")))?;
+
+    Ok((
+        StatusCode::OK,
+        Json(OperationResponse {
+            accepted: true,
+            message: format!("Switched to profile {profile_label}"),
+        }),
+    ))
+}
+
 async fn version(State(state): State<ApiState>) -> Result<Json<VersionResponse>, ApiError> {
-    let database = open_database(&state.app_data_dir)?;
+    let database = open_database_for_state(&state)?;
     let db_schema_version = database
         .connection()
         .query_row(
@@ -696,7 +1256,7 @@ async fn version(State(state): State<ApiState>) -> Result<Json<VersionResponse>,
 }
 
 async fn dashboard(State(state): State<ApiState>) -> Result<Json<DashboardResponse>, ApiError> {
-    let database = open_database(&state.app_data_dir)?;
+    let database = open_database_for_state(&state)?;
     let storage_roots = database
         .list_storage_roots()
         .map_err(|error| ApiError::internal(format!("failed to load storage roots: {error}")))?;
@@ -795,7 +1355,7 @@ async fn inbox(
     State(state): State<ApiState>,
     Query(query): Query<ListQuery>,
 ) -> Result<Json<InboxResponse>, ApiError> {
-    let database = open_database(&state.app_data_dir)?;
+    let database = open_database_for_state(&state)?;
     let limit = query.limit.unwrap_or(50).clamp(1, 1000);
     let offset = query.offset.unwrap_or(0);
     let search = query.search.as_deref().map(str::trim).filter(|value| !value.is_empty());
@@ -811,7 +1371,7 @@ async fn inbox(
 }
 
 async fn jobs(State(state): State<ApiState>) -> Result<Json<JobsResponse>, ApiError> {
-    let database = open_database(&state.app_data_dir)?;
+    let database = open_database_for_state(&state)?;
     let organization_jobs = database
         .list_all_jobs()
         .map_err(|error| ApiError::internal(format!("failed to load organization jobs: {error}")))?
@@ -858,7 +1418,7 @@ async fn jobs(State(state): State<ApiState>) -> Result<Json<JobsResponse>, ApiEr
 async fn storage_configuration(
     State(state): State<ApiState>,
 ) -> Result<Json<StorageConfigurationResponse>, ApiError> {
-    let database = open_database(&state.app_data_dir)?;
+    let database = open_database_for_state(&state)?;
     let storage_roots = database
         .list_storage_roots()
         .map_err(|error| ApiError::internal(format!("failed to load storage roots: {error}")))?;
@@ -962,7 +1522,7 @@ async fn storage_configuration(
 }
 
 async fn list_tags(State(state): State<ApiState>) -> Result<Json<TagSuggestionsResponse>, ApiError> {
-    let database = open_database(&state.app_data_dir)?;
+    let database = open_database_for_state(&state)?;
     let mut statement = database
         .connection()
         .prepare("SELECT DISTINCT tag FROM asset_tags ORDER BY tag COLLATE NOCASE ASC")
@@ -980,7 +1540,7 @@ async fn save_runtime_settings(
     State(state): State<ApiState>,
     Json(input): Json<SaveRuntimeSettingsRequest>,
 ) -> Result<(StatusCode, Json<OperationResponse>), ApiError> {
-    let database = open_database(&state.app_data_dir)?;
+    let database = open_database_for_state(&state)?;
     let scan_concurrency = input.scan_concurrency.clamp(1, 4).to_string();
     let media_concurrency = input.media_concurrency.clamp(1, 4).to_string();
     database
@@ -1009,7 +1569,7 @@ async fn save_storage_root(
     State(state): State<ApiState>,
     Json(input): Json<SaveStorageRootRequest>,
 ) -> Result<(StatusCode, Json<OperationResponse>), ApiError> {
-    let database = open_database(&state.app_data_dir)?;
+    let database = open_database_for_state(&state)?;
     let existing = input
         .id
         .as_deref()
@@ -1063,7 +1623,7 @@ async fn delete_storage_root(
     State(state): State<ApiState>,
     AxumPath(storage_root_id): AxumPath<String>,
 ) -> Result<(StatusCode, Json<OperationResponse>), ApiError> {
-    let database = open_database(&state.app_data_dir)?;
+    let database = open_database_for_state(&state)?;
     let storage_root = find_storage_root(&database, &storage_root_id)?;
 
     let dependent_watch_folders = database
@@ -1125,7 +1685,7 @@ async fn storage_root_folder_tree(
     AxumPath(storage_root_id): AxumPath<String>,
     Query(query): Query<FolderTreeQuery>,
 ) -> Result<Json<Vec<FolderTreeNodeResponse>>, ApiError> {
-    let database = open_database(&state.app_data_dir)?;
+    let database = open_database_for_state(&state)?;
     let storage_root = find_storage_root(&database, &storage_root_id)?;
     let relative_path = query
         .relative_path
@@ -1152,7 +1712,7 @@ async fn save_storage_root_folder_selection(
     AxumPath(storage_root_id): AxumPath<String>,
     Json(input): Json<SaveFolderSelectionRequest>,
 ) -> Result<(StatusCode, Json<OperationResponse>), ApiError> {
-    let database = open_database(&state.app_data_dir)?;
+    let database = open_database_for_state(&state)?;
     let storage_root = find_storage_root(&database, &storage_root_id)?;
     let existing_watch_folders = database
         .list_watch_folders()
@@ -1232,7 +1792,7 @@ fn save_preset_internal(
     preset_id: Option<String>,
     input: SavePresetRequest,
 ) -> Result<(StatusCode, Json<OperationResponse>), ApiError> {
-    let database = open_database(&state.app_data_dir)?;
+    let database = open_database_for_state(&state)?;
     let preset = OrganizationPreset {
         id: OrganizationPresetId(
             preset_id
@@ -1264,7 +1824,7 @@ async fn delete_preset(
     State(state): State<ApiState>,
     AxumPath(preset_id): AxumPath<String>,
 ) -> Result<(StatusCode, Json<OperationResponse>), ApiError> {
-    let database = open_database(&state.app_data_dir)?;
+    let database = open_database_for_state(&state)?;
     let preset = find_preset(&database, &preset_id)?;
     database
         .delete_preset(&preset.id)
@@ -1282,7 +1842,7 @@ async fn review_queue(
     State(state): State<ApiState>,
     Query(query): Query<ListQuery>,
 ) -> Result<Json<ReviewQueueResponse>, ApiError> {
-    let database = open_database(&state.app_data_dir)?;
+    let database = open_database_for_state(&state)?;
     let limit = query.limit.unwrap_or(50).clamp(1, 1000);
     let offset = query.offset.unwrap_or(0);
     let search = query.search.as_deref().map(str::trim).filter(|value| !value.is_empty());
@@ -1300,7 +1860,7 @@ async fn asset_detail(
     State(state): State<ApiState>,
     AxumPath(asset_id): AxumPath<String>,
 ) -> Result<Json<AssetDetailResponse>, ApiError> {
-    let database = open_database(&state.app_data_dir)?;
+    let database = open_database_for_state(&state)?;
     let asset_key = ghiaccio_core::domain::VideoAssetId(asset_id.clone());
     let asset = database
         .get_asset(&asset_key)
@@ -1367,7 +1927,7 @@ async fn delete_asset(
     State(state): State<ApiState>,
     AxumPath(asset_id): AxumPath<String>,
 ) -> Result<(StatusCode, Json<OperationResponse>), ApiError> {
-    let database = open_database(&state.app_data_dir)?;
+    let database = open_database_for_state(&state)?;
     let result = delete_asset_internal(&database, &asset_id)?;
     Ok((StatusCode::OK, Json(result)))
 }
@@ -1376,7 +1936,7 @@ async fn primary_thumbnail(
     State(state): State<ApiState>,
     AxumPath(asset_id): AxumPath<String>,
 ) -> Result<Response, ApiError> {
-    let database = open_database(&state.app_data_dir)?;
+    let database = open_database_for_state(&state)?;
     let asset = database
         .get_asset(&ghiaccio_core::domain::VideoAssetId(asset_id.clone()))
         .map_err(|error| ApiError::internal(format!("failed to load asset: {error}")))?
@@ -1401,6 +1961,7 @@ async fn primary_thumbnail(
 
     let thumbnail_path = candidate_paths
         .into_iter()
+        .map(|path| resolve_thumbnail_path(&state, &path))
         .find(|path| path.exists())
         .ok_or_else(|| ApiError {
             status: StatusCode::NOT_FOUND,
@@ -1423,7 +1984,7 @@ async fn asset_video(
     AxumPath(asset_id): AxumPath<String>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let database = open_database(&state.app_data_dir)?;
+    let database = open_database_for_state(&state)?;
     let asset_key = ghiaccio_core::domain::VideoAssetId(asset_id.clone());
     database
         .get_asset(&asset_key)
@@ -1501,7 +2062,7 @@ async fn asset_thumbnail(
     State(state): State<ApiState>,
     AxumPath((asset_id, thumbnail_id)): AxumPath<(String, String)>,
 ) -> Result<Response, ApiError> {
-    let database = open_database(&state.app_data_dir)?;
+    let database = open_database_for_state(&state)?;
     let thumbnails = database
         .list_thumbnails_for_asset(&ghiaccio_core::domain::VideoAssetId(asset_id.clone()))
         .map_err(|error| ApiError::internal(format!("failed to load thumbnails: {error}")))?;
@@ -1512,12 +2073,13 @@ async fn asset_thumbnail(
             status: StatusCode::NOT_FOUND,
             message: format!("thumbnail was not found: {thumbnail_id}"),
         })?;
-    let bytes = std::fs::read(&thumbnail.path)
+    let thumbnail_path = resolve_thumbnail_path(&state, &thumbnail.path);
+    let bytes = std::fs::read(&thumbnail_path)
         .map_err(|error| ApiError::internal(format!("failed to read thumbnail: {error}")))?;
     let mut headers = HeaderMap::new();
     headers.insert(
         header::CONTENT_TYPE,
-        HeaderValue::from_static(content_type_for_path(&thumbnail.path)),
+        HeaderValue::from_static(content_type_for_path(&thumbnail_path)),
     );
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok((headers, Body::from(bytes)).into_response())
@@ -1527,7 +2089,7 @@ async fn select_primary_thumbnail(
     State(state): State<ApiState>,
     AxumPath((asset_id, thumbnail_id)): AxumPath<(String, String)>,
 ) -> Result<(StatusCode, Json<OperationResponse>), ApiError> {
-    let database = open_database(&state.app_data_dir)?;
+    let database = open_database_for_state(&state)?;
     let result = select_primary_thumbnail_internal(&database, &asset_id, &thumbnail_id)?;
     Ok((StatusCode::OK, Json(result)))
 }
@@ -1536,7 +2098,7 @@ async fn toggle_thumbnail_pin(
     State(state): State<ApiState>,
     AxumPath((asset_id, thumbnail_id)): AxumPath<(String, String)>,
 ) -> Result<(StatusCode, Json<OperationResponse>), ApiError> {
-    let database = open_database(&state.app_data_dir)?;
+    let database = open_database_for_state(&state)?;
     let result = toggle_thumbnail_pin_internal(&database, &asset_id, &thumbnail_id)?;
     Ok((StatusCode::OK, Json(result)))
 }
@@ -1545,7 +2107,7 @@ async fn regenerate_non_primary_thumbnails(
     State(state): State<ApiState>,
     AxumPath(asset_id): AxumPath<String>,
 ) -> Result<(StatusCode, Json<OperationResponse>), ApiError> {
-    let database = open_database(&state.app_data_dir)?;
+    let database = open_database_for_state(&state)?;
     let _ = find_asset(&database, &asset_id)?;
     if !state.desktop_worker_executable.exists() {
         return Err(ApiError::internal(format!(
@@ -1555,7 +2117,7 @@ async fn regenerate_non_primary_thumbnails(
     }
 
     let executable = state.desktop_worker_executable.clone();
-    let app_data_dir = state.app_data_dir.clone();
+    let app_data_dir = current_app_data_dir(&state);
     let asset_id_for_worker = asset_id.clone();
 
     tokio::task::spawn_blocking(move || {
@@ -1605,7 +2167,7 @@ async fn generate_thumbnail_at_current(
     AxumPath(asset_id): AxumPath<String>,
     Json(input): Json<GenerateThumbnailAtRequest>,
 ) -> Result<(StatusCode, Json<OperationResponse>), ApiError> {
-    let database = open_database(&state.app_data_dir)?;
+    let database = open_database_for_state(&state)?;
     let _ = find_asset(&database, &asset_id)?;
     if !state.desktop_worker_executable.exists() {
         return Err(ApiError::internal(format!(
@@ -1615,7 +2177,7 @@ async fn generate_thumbnail_at_current(
     }
 
     let executable = state.desktop_worker_executable.clone();
-    let app_data_dir = state.app_data_dir.clone();
+    let app_data_dir = current_app_data_dir(&state);
     let asset_id_for_worker = asset_id.clone();
     let time_seconds = input.time_seconds;
 
@@ -1668,7 +2230,7 @@ async fn update_asset_rating(
     AxumPath(asset_id): AxumPath<String>,
     Json(input): Json<UpdateRatingRequest>,
 ) -> Result<(StatusCode, Json<OperationResponse>), ApiError> {
-    let database = open_database(&state.app_data_dir)?;
+    let database = open_database_for_state(&state)?;
     let result = update_asset_rating_internal(&database, &asset_id, input.rating)?;
     Ok((StatusCode::OK, Json(result)))
 }
@@ -1677,7 +2239,7 @@ async fn update_asset_tags_bulk(
     State(state): State<ApiState>,
     Json(input): Json<BulkTagUpdateRequest>,
 ) -> Result<(StatusCode, Json<OperationResponse>), ApiError> {
-    let database = open_database(&state.app_data_dir)?;
+    let database = open_database_for_state(&state)?;
     let mut tags = input
         .tags
         .into_iter()
@@ -1726,7 +2288,7 @@ async fn apply_review_decision(
     AxumPath(asset_id): AxumPath<String>,
     Json(input): Json<ApplyReviewDecisionRequest>,
 ) -> Result<(StatusCode, Json<OperationResponse>), ApiError> {
-    let database = open_database(&state.app_data_dir)?;
+    let database = open_database_for_state(&state)?;
     let result = apply_review_decision_internal(&database, &asset_id, input)?;
     Ok((StatusCode::OK, Json(result)))
 }
@@ -1735,7 +2297,7 @@ async fn defer_review_asset(
     State(state): State<ApiState>,
     AxumPath(asset_id): AxumPath<String>,
 ) -> Result<(StatusCode, Json<OperationResponse>), ApiError> {
-    let database = open_database(&state.app_data_dir)?;
+    let database = open_database_for_state(&state)?;
     let result = defer_review_asset_internal(&database, &asset_id)?;
     Ok((StatusCode::OK, Json(result)))
 }
@@ -1747,7 +2309,7 @@ async fn start_scan_job(
         return Err(ApiError::conflict("scan worker is already starting"));
     }
 
-    let database = open_database(&state.app_data_dir)?;
+    let database = open_database_for_state(&state)?;
     recover_stale_scan_sessions(&database)
         .map_err(|error| ApiError::internal(format!("failed to recover stale scan sessions: {error}")))?;
     let watch_folders = database
@@ -1784,7 +2346,7 @@ async fn start_media_job(
         return Err(ApiError::conflict("media worker is already starting"));
     }
 
-    let database = open_database(&state.app_data_dir)?;
+    let database = open_database_for_state(&state)?;
     recover_stale_media_jobs(&database)
         .map_err(|error| ApiError::internal(format!("failed to recover stale media jobs: {error}")))?;
     let pending_jobs = database
@@ -1819,7 +2381,7 @@ async fn start_organization_job(
         return Err(ApiError::conflict("organization worker is already starting"));
     }
 
-    let database = open_database(&state.app_data_dir)?;
+    let database = open_database_for_state(&state)?;
     recover_stale_organization_jobs(&database)
         .map_err(|error| ApiError::internal(format!("failed to recover stale organization jobs: {error}")))?;
     let pending_jobs = database
@@ -1850,7 +2412,7 @@ async fn start_organization_job(
 async fn retry_failed_organization_jobs(
     State(state): State<ApiState>,
 ) -> Result<(StatusCode, Json<OperationResponse>), ApiError> {
-    let database = open_database(&state.app_data_dir)?;
+    let database = open_database_for_state(&state)?;
     let retried = retry_failed_organization_jobs_internal(&database, None)?;
     Ok((
         StatusCode::OK,
@@ -1865,7 +2427,7 @@ async fn retry_organization_job(
     State(state): State<ApiState>,
     AxumPath(job_id): AxumPath<String>,
 ) -> Result<(StatusCode, Json<OperationResponse>), ApiError> {
-    let database = open_database(&state.app_data_dir)?;
+    let database = open_database_for_state(&state)?;
     let retried = retry_failed_organization_jobs_internal(&database, Some(job_id.as_str()))?;
     Ok((
         StatusCode::OK,
@@ -1879,7 +2441,7 @@ async fn retry_organization_job(
 async fn retry_failed_media_jobs(
     State(state): State<ApiState>,
 ) -> Result<(StatusCode, Json<OperationResponse>), ApiError> {
-    let database = open_database(&state.app_data_dir)?;
+    let database = open_database_for_state(&state)?;
     let retried = retry_failed_media_jobs_internal(&database, None)?;
     Ok((
         StatusCode::OK,
@@ -1894,7 +2456,7 @@ async fn retry_media_job(
     State(state): State<ApiState>,
     AxumPath(job_id): AxumPath<String>,
 ) -> Result<(StatusCode, Json<OperationResponse>), ApiError> {
-    let database = open_database(&state.app_data_dir)?;
+    let database = open_database_for_state(&state)?;
     let retried = retry_failed_media_jobs_internal(&database, Some(job_id.as_str()))?;
     Ok((
         StatusCode::OK,
@@ -1918,12 +2480,13 @@ fn spawn_worker(
         )));
     }
 
+    let app_data_dir = current_app_data_dir(state);
     let mut child = Command::new(&state.desktop_worker_executable)
         .args([
             "--worker-mode",
             mode,
             "--app-data-dir",
-            &state.app_data_dir.to_string_lossy(),
+            &app_data_dir.to_string_lossy(),
         ])
         .spawn()
         .map_err(|error| ApiError::internal(format!("failed to start {mode} worker: {error}")))?;
@@ -2447,6 +3010,17 @@ struct AssetListSqlRow {
     primary_thumbnail_id: Option<String>,
 }
 
+fn seeded_random_order_key(asset_id: &str, imported_at_epoch_ms: u64, seed: u64) -> u64 {
+    let mut hash = seed
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(imported_at_epoch_ms.rotate_left(17));
+    for byte in asset_id.as_bytes() {
+        hash ^= u64::from(*byte).wrapping_add(0x9E37_79B9);
+        hash = hash.rotate_left(13).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    }
+    hash ^ imported_at_epoch_ms.wrapping_mul(0x94D0_49BB_1331_11EB)
+}
+
 fn query_asset_list_rows(
     database: &SqliteDatabase,
     scope: AssetListScope,
@@ -2547,26 +3121,10 @@ fn query_asset_list_rows(
     }
 
     let where_sql = where_clauses.join(" AND ");
-    let random_order_sql = query
-        .random_seed
-        .map(|seed| {
-            format!(
-                "(
-                    (
-                        COALESCE(a.imported_at_epoch_ms, 0) * 1103515245
-                        + {seed}
-                        + LENGTH(a.id) * 12345
-                        + UNICODE(SUBSTR(a.id, 1, 1)) * 97
-                        + UNICODE(SUBSTR(a.id, -1, 1)) * 53
-                        + UNICODE(SUBSTR(a.id, -3, 1)) * 193
-                    ) % 2147483647
-                ) ASC, a.id ASC"
-            )
-        })
-        .unwrap_or_else(|| "RANDOM()".to_string());
+    let use_seeded_random = matches!(query.sort.as_deref(), Some("random")) && query.random_seed.is_some();
     let order_sql = match query.sort.as_deref() {
         Some("importedAtAsc") => "a.imported_at_epoch_ms ASC, a.id ASC",
-        Some("random") => random_order_sql.as_str(),
+        Some("random") => "a.id ASC",
         Some("ratingDesc") => "COALESCE(a.rating, 0) DESC, a.imported_at_epoch_ms DESC, a.id DESC",
         Some("ratingAsc") => "COALESCE(a.rating, 0) ASC, a.imported_at_epoch_ms DESC, a.id DESC",
         Some("fileSizeDesc") => "COALESCE(pi.file_size_bytes, 0) DESC, a.imported_at_epoch_ms DESC, a.id DESC",
@@ -2616,12 +3174,6 @@ fn query_asset_list_rows(
         .query_row(&count_sql, params_from_iter(params.iter()), |row| row.get(0))
         .map_err(|error| ApiError::internal(format!("failed to count asset rows: {error}")))?;
 
-    let mut page_params = params.clone();
-    page_params.push(limit.to_string());
-    page_params.push(offset.min(total).to_string());
-    let limit_index = page_params.len() - 1;
-    let offset_index = page_params.len();
-
     let page_sql = format!(
         "{preferred_instance_cte}
         SELECT
@@ -2651,8 +3203,7 @@ fn query_asset_list_rows(
         LEFT JOIN storage_roots sr ON sr.id = pi.storage_root_id
         LEFT JOIN duplicate_signatures ds ON ds.content_signature = pi.content_signature
         WHERE {where_sql}
-        ORDER BY {order_sql}
-        LIMIT ?{limit_index} OFFSET ?{offset_index}"
+        ORDER BY {order_sql}"
     );
 
     let mut statement = database
@@ -2660,7 +3211,7 @@ fn query_asset_list_rows(
         .prepare(&page_sql)
         .map_err(|error| ApiError::internal(format!("failed to prepare asset list query: {error}")))?;
     let rows = statement
-        .query_map(params_from_iter(page_params.iter()), |row| {
+        .query_map(params_from_iter(params.iter()), |row| {
             Ok(AssetListSqlRow {
                 id: row.get("id")?,
                 path: row.get("path")?,
@@ -2681,6 +3232,22 @@ fn query_asset_list_rows(
     let rows = rows
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(|error| ApiError::internal(format!("failed to map asset list rows: {error}")))?;
+    let rows = if let Some(seed) = query.random_seed.filter(|_| use_seeded_random) {
+        let mut rows = rows;
+        rows.sort_by(|left, right| {
+            seeded_random_order_key(&left.id, left.imported_at_epoch_ms, seed)
+                .cmp(&seeded_random_order_key(&right.id, right.imported_at_epoch_ms, seed))
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        rows
+    } else {
+        rows
+    };
+    let rows = rows
+        .into_iter()
+        .skip(offset.min(total))
+        .take(limit)
+        .collect::<Vec<_>>();
     let tag_map = load_tags_for_asset_ids(
         database,
         &rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
@@ -3128,4 +3695,48 @@ fn now_epoch_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|value| value.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{prepare_profiles, profile_app_data_dir, profiles_metadata_path};
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn unique_temp_dir(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("ghiaccio-api-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        root
+    }
+
+    #[test]
+    fn prepare_profiles_creates_default_profile_metadata() {
+        let root = unique_temp_dir("profiles-default");
+        fs::create_dir_all(&root).unwrap();
+
+        let profiles = prepare_profiles(&root).unwrap();
+        assert_eq!(profiles.current_profile_id, "default");
+        assert!(profiles.profiles.iter().any(|profile| profile.id == "default"));
+        assert!(profiles_metadata_path(&root).exists());
+        assert!(profile_app_data_dir(&root, "default").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prepare_profiles_migrates_legacy_database_into_default_profile() {
+        let root = unique_temp_dir("profiles-migrate");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("ghiaccio-vault.sqlite3"), b"legacy-db").unwrap();
+
+        let profiles = prepare_profiles(&root).unwrap();
+        assert_eq!(profiles.current_profile_id, "default");
+        assert!(!root.join("ghiaccio-vault.sqlite3").exists());
+        assert_eq!(
+            fs::read(profile_app_data_dir(&root, "default").join("ghiaccio-vault.sqlite3")).unwrap(),
+            b"legacy-db"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

@@ -1,4 +1,4 @@
-import { useDeferredValue, useEffect, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent } from 'react'
+import { useDeferredValue, useEffect, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react'
 import flvjs from 'flv.js'
 import {
   Funnel,
@@ -36,6 +36,8 @@ import {
   type InboxAsset,
   type JobsResponse,
   type PagedAssetResponse,
+  type ProfilesResponse,
+  type ProfileCopyEstimateResponse,
   type SceneThumbnail,
   type StorageConfigurationResponse,
   type VersionResponse,
@@ -60,10 +62,27 @@ type LoadState = {
   health: HealthResponse | null
   version: VersionResponse | null
   dashboard: DashboardResponse | null
+  profiles: ProfilesResponse | null
   storage: StorageConfigurationResponse | null
   inbox: PagedAssetResponse
   review: PagedAssetResponse
   jobs: JobsResponse | null
+}
+
+type GlobalOverlayState = {
+  visible: boolean
+  title: string
+  detail: string
+}
+
+type ProfileCreateDialogState = {
+  open: boolean
+  label: string
+  mode: 'empty' | 'copy'
+  sourceProfileId: string
+  estimate: ProfileCopyEstimateResponse | null
+  estimating: boolean
+  submitting: boolean
 }
 
 type SectionLoadState = {
@@ -125,6 +144,7 @@ const initialState: LoadState = {
   health: null,
   version: null,
   dashboard: null,
+  profiles: null,
   storage: null,
   inbox: { total: 0, limit: 50, offset: 0, assets: [] },
   review: { total: 0, limit: 50, offset: 0, assets: [] },
@@ -202,6 +222,18 @@ function formatEta(seconds: number | null) {
   return `About ${hours}h ${remainingMinutes.toString().padStart(2, '0')}m remaining`
 }
 
+function formatDurationSeconds(value: number) {
+  if (value <= 0) return 'under 1 second'
+  if (value < 60) return `about ${value}s`
+  const minutes = Math.floor(value / 60)
+  const seconds = value % 60
+  return seconds === 0 ? `about ${minutes}m` : `about ${minutes}m ${seconds}s`
+}
+
+function nextRandomSeed() {
+  return Date.now() + Math.floor(Math.random() * 100000)
+}
+
 function countJobStatuses<T extends { status: string }>(jobs: T[] | null | undefined) {
   const summary = { queued: 0, running: 0, completed: 0, failed: 0 }
   for (const job of jobs ?? []) {
@@ -225,6 +257,17 @@ function jobStatusPillClass(status: string) {
   if (value.includes('run')) return 'pill pill--running'
   if (value.includes('queue')) return 'pill'
   return 'pill pill--completed'
+}
+
+async function loadProfilesSafely() {
+  try {
+    return await api.profiles()
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('404')) {
+      return null
+    }
+    throw error
+  }
 }
 
 function isFlvPath(path: string) {
@@ -944,6 +987,11 @@ export function App() {
   const [message, setMessage] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [isRefreshing, setIsRefreshing] = useState(false)
+  const [globalOverlay, setGlobalOverlay] = useState<GlobalOverlayState>({
+    visible: false,
+    title: '',
+    detail: '',
+  })
   const [tagSuggestions, setTagSuggestions] = useState<string[]>([])
   const [isStartingScan, setIsStartingScan] = useState(false)
   const [isStartingMedia, setIsStartingMedia] = useState(false)
@@ -962,8 +1010,14 @@ export function App() {
   const [isReviewViewOptionsOpen, setIsReviewViewOptionsOpen] = useState(false)
   const [inboxViewMode, setInboxViewMode] = useState<AssetViewMode>('list')
   const [reviewViewMode, setReviewViewMode] = useState<AssetViewMode>('list')
-  const [inboxRandomNonce, setInboxRandomNonce] = useState(0)
-  const [reviewRandomNonce, setReviewRandomNonce] = useState(0)
+  const [inboxRandomNonce, setInboxRandomNonce] = useState(() =>
+    loadSessionJson(INBOX_VIEW_OPTIONS_KEY, defaultAssetListViewOptions()).sort === 'random' ? nextRandomSeed() : 0,
+  )
+  const [reviewRandomNonce, setReviewRandomNonce] = useState(() =>
+    loadSessionJson(REVIEW_VIEW_OPTIONS_KEY, { ...defaultAssetListViewOptions(), reviewStatus: 'New' }).sort === 'random'
+      ? nextRandomSeed()
+      : 0,
+  )
   const [selectedInboxAssetId, setSelectedInboxAssetId] = useState<string | null>(null)
   const [selectedReviewAssetId, setSelectedReviewAssetId] = useState<string | null>(null)
   const [isInboxSelectionMode, setIsInboxSelectionMode] = useState(false)
@@ -986,6 +1040,15 @@ export function App() {
     null,
   )
   const [editingStorageRootId, setEditingStorageRootId] = useState<string | null>(null)
+  const [profileCreateDialog, setProfileCreateDialog] = useState<ProfileCreateDialogState>({
+    open: false,
+    label: '',
+    mode: 'empty',
+    sourceProfileId: '',
+    estimate: null,
+    estimating: false,
+    submitting: false,
+  })
   const [storageRootForm, setStorageRootForm] = useState({
     name: '',
     path: '',
@@ -1126,12 +1189,18 @@ export function App() {
     setIsRefreshing(true)
     setError(null)
     try {
-      const [health, version, dashboard] = await Promise.all([api.health(), api.version(), api.dashboard()])
+      const [health, version, dashboard, profiles] = await Promise.all([
+        api.health(),
+        api.version(),
+        api.dashboard(),
+        loadProfilesSafely(),
+      ])
       setState((current) => ({
         ...current,
         health,
         version,
         dashboard,
+        profiles,
       }))
     } catch (nextError) {
       setError(nextError instanceof Error ? nextError.message : String(nextError))
@@ -1151,6 +1220,105 @@ export function App() {
       setError(nextError instanceof Error ? nextError.message : String(nextError))
     } finally {
       setSectionLoading((current) => ({ ...current, storage: false }))
+    }
+  }
+
+  async function switchProfile(profileId: string) {
+    const activeProfileId = state.profiles?.currentProfileId ?? state.health?.currentProfileId ?? 'default'
+    if (!profileId || profileId === activeProfileId) {
+      return
+    }
+    setIsRefreshing(true)
+    setError(null)
+    try {
+      const result = await api.switchProfile(profileId)
+      setMessage(result.message)
+      setSelectedInboxAssetId(null)
+      setSelectedReviewAssetId(null)
+      setSelectedAssetDetail(null)
+      setSelectedReviewAssetDetail(null)
+      setSelectedInboxAssetIds(new Set())
+      setSelectedReviewAssetIds(new Set())
+      setState((current) => ({
+        ...current,
+        dashboard: null,
+        storage: null,
+        inbox: { ...current.inbox, total: 0, offset: 0, assets: [] },
+        review: { ...current.review, total: 0, offset: 0, assets: [] },
+        jobs: null,
+      }))
+      setLoadedSections({ storage: false, inbox: false, review: false, jobs: false })
+      await refreshCurrentSection()
+    } catch (nextError) {
+      setError(nextError instanceof Error ? nextError.message : String(nextError))
+    } finally {
+      setIsRefreshing(false)
+    }
+  }
+
+  function openCreateProfileDialog() {
+    const fallbackSourceProfileId = state.profiles?.currentProfileId ?? state.health?.currentProfileId ?? 'default'
+    setProfileCreateDialog({
+      open: true,
+      label: '',
+      mode: 'empty',
+      sourceProfileId: fallbackSourceProfileId,
+      estimate: null,
+      estimating: false,
+      submitting: false,
+    })
+  }
+
+  function closeCreateProfileDialog() {
+    setProfileCreateDialog((current) => ({ ...current, open: false }))
+  }
+
+  async function loadProfileCopyEstimate(sourceProfileId: string) {
+    if (!sourceProfileId) return
+    setProfileCreateDialog((current) => ({ ...current, estimating: true, estimate: null }))
+    setError(null)
+    try {
+      const estimate = await api.estimateProfileCopy(sourceProfileId)
+      setProfileCreateDialog((current) => ({ ...current, estimate, estimating: false }))
+    } catch (nextError) {
+      setProfileCreateDialog((current) => ({ ...current, estimating: false, estimate: null }))
+      setError(nextError instanceof Error ? nextError.message : String(nextError))
+    }
+  }
+
+  async function createProfile() {
+    const label = profileCreateDialog.label.trim()
+    if (!label) {
+      setError('Profile label is required')
+      return
+    }
+    const copyFromProfileId =
+      profileCreateDialog.mode === 'copy' ? profileCreateDialog.sourceProfileId.trim() || undefined : undefined
+    if (profileCreateDialog.mode === 'copy' && !copyFromProfileId) {
+      setError('Copy source profile is required')
+      return
+    }
+    setProfileCreateDialog((current) => ({ ...current, submitting: true }))
+    setIsRefreshing(true)
+    setError(null)
+    if (copyFromProfileId) {
+      setGlobalOverlay({
+        visible: true,
+        title: 'Copying profile',
+        detail: 'The app is locked until the profile copy finishes. Do not close the window.',
+      })
+    }
+    try {
+      const profiles = await api.createProfile({ label, copyFromProfileId })
+      setState((current) => ({ ...current, profiles }))
+      setMessage(copyFromProfileId ? `Created profile ${label} from ${copyFromProfileId}` : `Created profile ${label}`)
+      closeCreateProfileDialog()
+    } catch (nextError) {
+      setError(nextError instanceof Error ? nextError.message : String(nextError))
+    } finally {
+      setGlobalOverlay({ visible: false, title: '', detail: '' })
+      setProfileCreateDialog((current) => ({ ...current, submitting: false }))
+      setIsRefreshing(false)
     }
   }
 
@@ -1498,7 +1666,7 @@ export function App() {
       return
     }
 
-    function handleMouseMove(event: MouseEvent) {
+    function handlePointerMove(event: PointerEvent) {
       const container = inboxSplitViewRef.current
       if (!container) {
         return
@@ -1509,18 +1677,20 @@ export function App() {
       setInboxDetailWidth(Math.min(maxWidth, Math.max(360, nextWidth)))
     }
 
-    function handleMouseUp() {
+    function handlePointerUp() {
       setIsResizingInboxDetail(false)
     }
 
-    window.addEventListener('mousemove', handleMouseMove)
-    window.addEventListener('mouseup', handleMouseUp)
+    window.addEventListener('pointermove', handlePointerMove)
+    window.addEventListener('pointerup', handlePointerUp)
+    window.addEventListener('pointercancel', handlePointerUp)
     document.body.style.cursor = 'col-resize'
     document.body.style.userSelect = 'none'
 
     return () => {
-      window.removeEventListener('mousemove', handleMouseMove)
-      window.removeEventListener('mouseup', handleMouseUp)
+      window.removeEventListener('pointermove', handlePointerMove)
+      window.removeEventListener('pointerup', handlePointerUp)
+      window.removeEventListener('pointercancel', handlePointerUp)
       document.body.style.cursor = ''
       document.body.style.userSelect = ''
     }
@@ -1566,7 +1736,7 @@ export function App() {
       return
     }
 
-    function handleMouseMove(event: MouseEvent) {
+    function handlePointerMove(event: PointerEvent) {
       const container = reviewSplitViewRef.current
       if (!container) {
         return
@@ -1577,18 +1747,20 @@ export function App() {
       setReviewDetailWidth(Math.min(maxWidth, Math.max(360, nextWidth)))
     }
 
-    function handleMouseUp() {
+    function handlePointerUp() {
       setIsResizingReviewDetail(false)
     }
 
-    window.addEventListener('mousemove', handleMouseMove)
-    window.addEventListener('mouseup', handleMouseUp)
+    window.addEventListener('pointermove', handlePointerMove)
+    window.addEventListener('pointerup', handlePointerUp)
+    window.addEventListener('pointercancel', handlePointerUp)
     document.body.style.cursor = 'col-resize'
     document.body.style.userSelect = 'none'
 
     return () => {
-      window.removeEventListener('mousemove', handleMouseMove)
-      window.removeEventListener('mouseup', handleMouseUp)
+      window.removeEventListener('pointermove', handlePointerMove)
+      window.removeEventListener('pointerup', handlePointerUp)
+      window.removeEventListener('pointercancel', handlePointerUp)
       document.body.style.cursor = ''
       document.body.style.userSelect = ''
     }
@@ -1691,6 +1863,13 @@ export function App() {
     })
   }, [state.storage?.runtimeSettings])
 
+  useEffect(() => {
+    if (!profileCreateDialog.open || profileCreateDialog.mode !== 'copy' || !profileCreateDialog.sourceProfileId) {
+      return
+    }
+    void loadProfileCopyEstimate(profileCreateDialog.sourceProfileId)
+  }, [profileCreateDialog.open, profileCreateDialog.mode, profileCreateDialog.sourceProfileId])
+
   function previewUrlsFromDetail(detail: AssetDetailResponse) {
     return detail.sceneThumbnails.slice(0, 6).map((thumbnail) => thumbnail.imageUrl)
   }
@@ -1779,6 +1958,15 @@ export function App() {
         ),
       },
     }))
+  }
+
+  async function withGlobalOverlay<T>(title: string, detail: string, task: () => Promise<T>) {
+    setGlobalOverlay({ visible: true, title, detail })
+    try {
+      return await task()
+    } finally {
+      setGlobalOverlay({ visible: false, title: '', detail: '' })
+    }
   }
 
   async function startScan() {
@@ -2114,7 +2302,14 @@ export function App() {
     setIsInboxSubmitting(true)
     setError(null)
     try {
-      const results = await Promise.all(assetIds.map((assetId) => api.deleteAsset(assetId)))
+      const results =
+        assetIds.length > 1
+          ? await withGlobalOverlay(
+              'Deleting selected assets',
+              `The screen is locked until ${assetIds.length} selected asset(s) are removed from the app list.`,
+              () => Promise.all(assetIds.map((assetId) => api.deleteAsset(assetId))),
+            )
+          : await Promise.all(assetIds.map((assetId) => api.deleteAsset(assetId)))
       setMessage(results.at(-1)?.message ?? 'Asset deleted')
       setSelectedInboxAssetIds((current) => {
         const next = new Set(current)
@@ -2146,7 +2341,14 @@ export function App() {
     setIsReviewSubmitting(true)
     setError(null)
     try {
-      const results = await Promise.all(assetIds.map((assetId) => api.deleteAsset(assetId)))
+      const results =
+        assetIds.length > 1
+          ? await withGlobalOverlay(
+              'Deleting selected assets',
+              `The screen is locked until ${assetIds.length} selected asset(s) are removed from the app list.`,
+              () => Promise.all(assetIds.map((assetId) => api.deleteAsset(assetId))),
+            )
+          : await Promise.all(assetIds.map((assetId) => api.deleteAsset(assetId)))
       setMessage(results.at(-1)?.message ?? 'Asset deleted')
       setSelectedReviewAssetIds((current) => {
         const next = new Set(current)
@@ -2257,10 +2459,16 @@ export function App() {
   }
 
   function updateInboxViewOptions(key: keyof AssetListViewOptions, nextValue: string) {
+    if (key === 'sort' && nextValue === 'random') {
+      setInboxRandomNonce(nextRandomSeed())
+    }
     setInboxViewOptions((current) => ({ ...current, [key]: nextValue }))
   }
 
   function updateReviewViewOptions(key: keyof AssetListViewOptions, nextValue: string) {
+    if (key === 'sort' && nextValue === 'random') {
+      setReviewRandomNonce(nextRandomSeed())
+    }
     setReviewViewOptions((current) => ({ ...current, [key]: nextValue }))
   }
 
@@ -2275,7 +2483,7 @@ export function App() {
   }
 
   function triggerInboxRandom() {
-    const nextNonce = Date.now()
+    const nextNonce = nextRandomSeed()
     setInboxRandomNonce(nextNonce)
     setSelectedInboxAssetId(null)
     setSelectedAssetDetail(null)
@@ -2285,12 +2493,24 @@ export function App() {
   }
 
   function triggerReviewRandom() {
-    const nextNonce = Date.now()
+    const nextNonce = nextRandomSeed()
     setReviewRandomNonce(nextNonce)
     setSelectedReviewAssetId(null)
     setSelectedReviewAssetDetail(null)
     setReviewViewOptions((current) => ({ ...current, sort: 'random' }))
     void loadReview(0, state.review.limit, { ...reviewViewOptions, search: deferredReviewSearch, sort: 'random' }, { randomNonce: nextNonce })
+  }
+
+  function beginInboxDetailResize(event: ReactPointerEvent<HTMLDivElement>) {
+    event.preventDefault()
+    event.currentTarget.setPointerCapture(event.pointerId)
+    setIsResizingInboxDetail(true)
+  }
+
+  function beginReviewDetailResize(event: ReactPointerEvent<HTMLDivElement>) {
+    event.preventDefault()
+    event.currentTarget.setPointerCapture(event.pointerId)
+    setIsResizingReviewDetail(true)
   }
 
   function beginCreateStorageRoot() {
@@ -2589,6 +2809,35 @@ export function App() {
           <div className="sidebar-card">
             <strong>API</strong>
             <span>{api.baseUrl}</span>
+          </div>
+        ) : null}
+        {!isSidebarCollapsed ? (
+          <div className="sidebar-card">
+            <strong>Profile</strong>
+            <select
+              value={state.profiles?.currentProfileId ?? state.health?.currentProfileId ?? 'default'}
+              onChange={(event) => void switchProfile(event.target.value)}
+              disabled={isRefreshing || (!state.profiles && !state.health)}
+            >
+              {(state.profiles?.profiles ?? [{
+                id: state.health?.currentProfileId ?? 'default',
+                label: state.health?.currentProfileId ?? 'default',
+                locked: false,
+                appDataDir: state.health?.appDataDir ?? '',
+                createdAtEpochMs: null,
+                lastOpenedAtEpochMs: null,
+              }]).map((profile) => (
+                <option key={profile.id} value={profile.id}>
+                  {profile.label}{profile.locked ? ' (Locked)' : ''}
+                </option>
+              ))}
+            </select>
+            <span className="sidebar-status-note">
+              {state.health?.appDataDir ?? 'profile data not loaded'}
+            </span>
+            <button type="button" className="secondary-button" onClick={openCreateProfileDialog} disabled={isRefreshing}>
+              New profile
+            </button>
           </div>
         ) : null}
         {!isSidebarCollapsed ? (
@@ -3219,7 +3468,7 @@ export function App() {
                 {isInboxDetailOpen ? (
                   <div
                     className={`split-view__resizer ${isResizingInboxDetail ? 'active' : ''}`}
-                    onMouseDown={() => setIsResizingInboxDetail(true)}
+                    onPointerDown={beginInboxDetailResize}
                     role="separator"
                     aria-orientation="vertical"
                     aria-label="Resize detail pane"
@@ -3582,10 +3831,10 @@ export function App() {
                   />
                 ))}
               </div>
-              {isReviewDetailOpen ? (
+                {isReviewDetailOpen ? (
                 <div
                   className={`split-view__resizer ${isResizingReviewDetail ? 'active' : ''}`}
-                  onMouseDown={() => setIsResizingReviewDetail(true)}
+                  onPointerDown={beginReviewDetailResize}
                   role="separator"
                   aria-orientation="vertical"
                   aria-label="Resize detail pane"
@@ -4535,6 +4784,141 @@ export function App() {
           </>
         ) : null}
       </section>
+      {profileCreateDialog.open ? (
+        <div className="app-modal-backdrop" role="presentation">
+          <div className="app-modal" role="dialog" aria-modal="true" aria-label="Create profile">
+            <div className="app-modal__header">
+              <h2>Create profile</h2>
+              <button
+                type="button"
+                className="ghost-button"
+                onClick={closeCreateProfileDialog}
+                disabled={profileCreateDialog.submitting}
+              >
+                Close
+              </button>
+            </div>
+            <label className="field">
+              <span>Profile label</span>
+              <input
+                type="text"
+                value={profileCreateDialog.label}
+                onChange={(event) =>
+                  setProfileCreateDialog((current) => ({ ...current, label: event.target.value }))
+                }
+                placeholder="Example: Private"
+                disabled={profileCreateDialog.submitting}
+              />
+            </label>
+            <div className="field">
+              <span>Create mode</span>
+              <div className="segmented-control">
+                <button
+                  type="button"
+                  className={profileCreateDialog.mode === 'empty' ? 'active' : ''}
+                  onClick={() =>
+                    setProfileCreateDialog((current) => ({ ...current, mode: 'empty', estimate: null }))
+                  }
+                  disabled={profileCreateDialog.submitting}
+                >
+                  Empty profile
+                </button>
+                <button
+                  type="button"
+                  className={profileCreateDialog.mode === 'copy' ? 'active' : ''}
+                  onClick={() =>
+                    setProfileCreateDialog((current) => ({ ...current, mode: 'copy' }))
+                  }
+                  disabled={profileCreateDialog.submitting}
+                >
+                  Copy existing
+                </button>
+              </div>
+            </div>
+            {profileCreateDialog.mode === 'copy' ? (
+              <>
+                <label className="field">
+                  <span>Copy from</span>
+                  <select
+                    value={profileCreateDialog.sourceProfileId}
+                    onChange={(event) =>
+                      setProfileCreateDialog((current) => ({
+                        ...current,
+                        sourceProfileId: event.target.value,
+                        estimate: null,
+                      }))
+                    }
+                    disabled={profileCreateDialog.submitting}
+                  >
+                    {(state.profiles?.profiles ?? []).map((profile) => (
+                      <option key={profile.id} value={profile.id}>
+                        {profile.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <div className="app-modal__estimate">
+                  <div className="app-modal__estimate-row">
+                    <strong>Copy estimate</strong>
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      onClick={() => void loadProfileCopyEstimate(profileCreateDialog.sourceProfileId)}
+                      disabled={profileCreateDialog.estimating || profileCreateDialog.submitting || !profileCreateDialog.sourceProfileId}
+                    >
+                      {profileCreateDialog.estimating ? 'Estimating...' : 'Refresh estimate'}
+                    </button>
+                  </div>
+                  {profileCreateDialog.estimate ? (
+                    <dl className="definition-grid">
+                      <div>
+                        <dt>Assets</dt>
+                        <dd>{formatCount(profileCreateDialog.estimate.assetCount)}</dd>
+                      </div>
+                      <div>
+                        <dt>DB size</dt>
+                        <dd>{formatBytes(profileCreateDialog.estimate.databaseSizeBytes)}</dd>
+                      </div>
+                      <div>
+                        <dt>Thumbnails</dt>
+                        <dd>{formatBytes(profileCreateDialog.estimate.thumbnailSizeBytes)}</dd>
+                      </div>
+                      <div>
+                        <dt>Total copy</dt>
+                        <dd>{formatBytes(profileCreateDialog.estimate.totalCopySizeBytes)}</dd>
+                      </div>
+                      <div>
+                        <dt>Estimated time</dt>
+                        <dd>{formatDurationSeconds(profileCreateDialog.estimate.estimatedDurationSeconds)}</dd>
+                      </div>
+                    </dl>
+                  ) : (
+                    <p className="table-note">Choose a source profile to estimate assets, DB size, thumbnails, and copy time.</p>
+                  )}
+                  <p className="table-note">
+                    During profile copy the screen is locked and no other actions should be performed.
+                  </p>
+                </div>
+              </>
+            ) : null}
+            <div className="app-modal__actions">
+              <button type="button" className="ghost-button" onClick={closeCreateProfileDialog} disabled={profileCreateDialog.submitting}>
+                Cancel
+              </button>
+              <button type="button" className="secondary-button" onClick={() => void createProfile()} disabled={profileCreateDialog.submitting}>
+                {profileCreateDialog.submitting ? 'Creating...' : 'Create profile'}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+      {globalOverlay.visible ? (
+        <div className="screen-lock" role="alert" aria-live="assertive">
+          <div className="screen-lock__spinner" />
+          <strong>{globalOverlay.title}</strong>
+          <p>{globalOverlay.detail}</p>
+        </div>
+      ) : null}
     </main>
   )
 }

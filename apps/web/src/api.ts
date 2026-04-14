@@ -2,8 +2,39 @@ export type HealthResponse = {
   status: string
   apiVersion: string
   appDataDir: string
+  currentProfileId: string
   desktopWorkerExecutable: string
   desktopWorkerAvailable: boolean
+}
+
+export type ProfileSummary = {
+  id: string
+  label: string
+  locked: boolean
+  appDataDir: string
+  createdAtEpochMs: number
+  lastOpenedAtEpochMs: number | null
+}
+
+export type ProfilesResponse = {
+  currentProfileId: string
+  profiles: ProfileSummary[]
+}
+
+export type ProfileCopyEstimateResponse = {
+  sourceProfileId: string
+  assetCount: number
+  databaseSizeBytes: number
+  thumbnailSizeBytes: number
+  totalCopySizeBytes: number
+  estimatedDurationSeconds: number
+}
+
+export type OperationLockResponse = {
+  active: boolean
+  kind: string | null
+  message: string | null
+  startedAtEpochMs: number | null
 }
 
 export type VersionResponse = {
@@ -296,6 +327,23 @@ export const api = {
   inbox: (input?: AssetListQuery, init?: RequestInit) =>
     request<PagedAssetResponse>(withPaging('/api/v1/inbox', input), init),
   jobs: () => request<JobsResponse>('/api/v1/jobs'),
+  operationLock: () => request<OperationLockResponse>('/api/v1/operation-lock'),
+  profiles: () => request<ProfilesResponse>('/api/v1/profiles'),
+  createProfile: (input: { id?: string; label: string; copyFromProfileId?: string }) =>
+    request<ProfilesResponse>('/api/v1/profiles', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  estimateProfileCopy: (sourceProfileId: string) =>
+    request<ProfileCopyEstimateResponse>('/api/v1/profiles/copy-estimate', {
+      method: 'POST',
+      body: JSON.stringify({ sourceProfileId }),
+    }),
+  switchProfile: (profileId: string) =>
+    request<OperationResponse>('/api/v1/profiles/switch', {
+      method: 'POST',
+      body: JSON.stringify({ profileId }),
+    }),
   storage: () => request<StorageConfigurationResponse>('/api/v1/storage'),
   tags: () => request<TagSuggestionsResponse>('/api/v1/tags'),
   reviewQueue: (input?: AssetListQuery) =>

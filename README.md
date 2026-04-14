@@ -74,6 +74,13 @@ This copies the latest `ghiaccio-api.exe` and `ghiaccio-desktop.exe` into `run\`
 
 Using a stable path reduces repeated Windows firewall / SmartScreen prompts compared with launching from changing temp build directories.
 
+Important:
+
+- after any API or desktop rebuild, run `pnpm.cmd api:fixed` again before testing
+- do not assume `run\ghiaccio-api.exe` or `run\ghiaccio-desktop.exe` updates automatically
+- do not keep using an older `run\` binary after editing Rust code
+- if you only rebuilt into `target\debug`, the running fixed-path binary is still stale until you sync it into `run\`
+
 Recommended startup order:
 
 1. Start the local API server
@@ -118,12 +125,13 @@ pnpm.cmd --dir apps/web dev -- --host 0.0.0.0 --port 1424 --strictPort
 
 On this machine, Windows may keep a previous `ghiaccio-api.exe` locked even after the process appears to have exited.
 
-When that happens:
+Treat this as the default rebuild rule, not just a fallback:
 
-- do not rely on replacing the same target binary in-place
-- build normally into `target\debug`
-- sync the fresh binaries into `run\`
-- start from the fixed `run\` path
+- every rebuild lands in `target\debug` first
+- every rebuild must be followed by syncing fresh binaries into `run\`
+- every test run should start from the fixed `run\` path
+- do not launch stale binaries directly from a previous `run\` copy
+- do not assume `cargo build` alone updates the executable currently being used by `api:fixed`
 
 Example:
 
@@ -132,6 +140,8 @@ $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
 pnpm.cmd api:sync
 Start-Process -FilePath ".\\run\\ghiaccio-api.exe" -ArgumentList "--host","0.0.0.0","--port","43124"
 ```
+
+If you changed Rust code and forgot this step, you are probably still running the old binary.
 
 Then point the Web UI at that port:
 
