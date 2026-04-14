@@ -133,6 +133,7 @@ pub struct AssetListItemResponse {
     title: String,
     series_name: Option<String>,
     path: String,
+    duration: String,
     primary_thumbnail_url: Option<String>,
     preview_thumbnail_urls: Vec<String>,
     source_name: Option<String>,
@@ -333,6 +334,7 @@ struct ListQuery {
     offset: Option<usize>,
     search: Option<String>,
     sort: Option<String>,
+    random_seed: Option<u64>,
     source_name: Option<String>,
     review_status: Option<String>,
     metadata_status: Option<String>,
@@ -453,7 +455,7 @@ pub async fn run_server(config: ApiServerConfig) -> anyhow::Result<()> {
         .route("/api/v1/presets", post(save_preset))
         .route("/api/v1/presets/{preset_id}", put(update_preset).delete(delete_preset))
         .route("/api/v1/review-queue", get(review_queue))
-        .route("/api/v1/assets/{asset_id}", get(asset_detail))
+        .route("/api/v1/assets/{asset_id}", get(asset_detail).delete(delete_asset))
         .route("/api/v1/assets/{asset_id}/video", get(asset_video))
         .route("/api/v1/assets/{asset_id}/primary-thumbnail", get(primary_thumbnail))
         .route("/api/v1/assets/{asset_id}/thumbnails/{thumbnail_id}", get(asset_thumbnail))
@@ -1307,6 +1309,12 @@ async fn asset_detail(
             status: StatusCode::NOT_FOUND,
             message: format!("asset was not found: {asset_id}"),
         })?;
+    if asset.deleted_at_epoch_ms.is_some() {
+        return Err(ApiError {
+            status: StatusCode::NOT_FOUND,
+            message: format!("asset was deleted: {asset_id}"),
+        });
+    }
     let storage_roots = database
         .list_storage_roots()
         .map_err(|error| ApiError::internal(format!("failed to load storage roots: {error}")))?;
@@ -1353,6 +1361,15 @@ async fn asset_detail(
             })
             .collect(),
     }))
+}
+
+async fn delete_asset(
+    State(state): State<ApiState>,
+    AxumPath(asset_id): AxumPath<String>,
+) -> Result<(StatusCode, Json<OperationResponse>), ApiError> {
+    let database = open_database(&state.app_data_dir)?;
+    let result = delete_asset_internal(&database, &asset_id)?;
+    Ok((StatusCode::OK, Json(result)))
 }
 
 async fn primary_thumbnail(
@@ -1920,10 +1937,44 @@ fn spawn_worker(
 }
 
 fn find_asset(database: &SqliteDatabase, asset_id: &str) -> Result<VideoAsset, ApiError> {
-    database
+    let asset = database
         .get_asset(&VideoAssetId(asset_id.into()))
         .map_err(|error| ApiError::internal(format!("failed to load asset {asset_id}: {error}")))?
-        .ok_or_else(|| ApiError::bad_request(format!("asset not found: {asset_id}")))
+        .ok_or_else(|| ApiError::bad_request(format!("asset not found: {asset_id}")))?;
+    if asset.deleted_at_epoch_ms.is_some() {
+        return Err(ApiError::bad_request(format!("asset was deleted: {asset_id}")));
+    }
+    Ok(asset)
+}
+
+fn delete_asset_internal(database: &SqliteDatabase, asset_id: &str) -> Result<OperationResponse, ApiError> {
+    let asset_key = VideoAssetId(asset_id.into());
+    let existing = database
+        .get_asset(&asset_key)
+        .map_err(|error| ApiError::internal(format!("failed to load asset {asset_id}: {error}")))?;
+    let Some(asset) = existing else {
+        return Err(ApiError::bad_request(format!("asset not found: {asset_id}")));
+    };
+    if asset.deleted_at_epoch_ms.is_some() {
+        return Ok(OperationResponse {
+            accepted: true,
+            message: "Asset was already deleted".into(),
+        });
+    }
+
+    let deleted = database
+        .soft_delete_asset(&asset_key)
+        .map_err(|error| ApiError::internal(format!("failed to delete asset {asset_id}: {error}")))?;
+    if !deleted {
+        return Err(ApiError::internal(format!(
+            "asset {asset_id} could not be deleted because it changed during the request"
+        )));
+    }
+
+    Ok(OperationResponse {
+        accepted: true,
+        message: "Asset deleted".into(),
+    })
 }
 
 fn find_preset(database: &SqliteDatabase, preset_id: &str) -> Result<OrganizationPreset, ApiError> {
@@ -2289,6 +2340,28 @@ struct AssetSummaryView {
     media_error: Option<String>,
 }
 
+fn versioned_primary_thumbnail_url(
+    database: &SqliteDatabase,
+    asset_id: &VideoAssetId,
+    primary_thumbnail_id: Option<&str>,
+) -> Result<Option<String>, ApiError> {
+    let Some(primary_thumbnail_id) = primary_thumbnail_id else {
+        return Ok(None);
+    };
+    let thumbnails = database
+        .list_thumbnails_for_asset(asset_id)
+        .map_err(|error| ApiError::internal(format!("failed to load thumbnails for {}: {error}", asset_id.0)))?;
+    let version = thumbnails
+        .iter()
+        .find(|thumbnail| thumbnail.id == primary_thumbnail_id)
+        .map(|thumbnail| thumbnail.generated_at_epoch_ms)
+        .unwrap_or(0);
+    Ok(Some(format!(
+        "/api/v1/assets/{}/primary-thumbnail?v={version}",
+        asset_id.0
+    )))
+}
+
 fn build_asset_detail(
     database: &SqliteDatabase,
     asset: &VideoAsset,
@@ -2324,16 +2397,18 @@ fn build_asset_detail(
     let media_available = media_error.is_none() && media_path.is_some();
     let duplicate_count = duplicate_count_for_instances(database, &asset.id, instances)?;
     let duplicate_paths = duplicate_paths_for_instances(database, &asset.id, instances)?;
+    let asset_key = VideoAssetId(asset_id.clone());
 
     Ok(AssetSummaryView {
         title,
         series_name,
         path,
         video_url: preferred_instance.map(|_| format!("/api/v1/assets/{asset_id}/video")),
-        primary_thumbnail_url: asset
-            .primary_thumbnail_id
-            .as_ref()
-            .map(|_| format!("/api/v1/assets/{asset_id}/primary-thumbnail")),
+        primary_thumbnail_url: versioned_primary_thumbnail_url(
+            database,
+            &asset_key,
+            asset.primary_thumbnail_id.as_deref(),
+        )?,
         source_name,
         duplicate_count,
         duplicate_paths,
@@ -2360,6 +2435,7 @@ enum AssetListScope {
 struct AssetListSqlRow {
     id: String,
     path: Option<String>,
+    duration: String,
     source_name: Option<String>,
     duplicate_count: usize,
     rating: Option<u8>,
@@ -2368,7 +2444,7 @@ struct AssetListSqlRow {
     metadata_status: String,
     thumbnail_status: String,
     media_health_status: String,
-    has_primary_thumbnail: bool,
+    primary_thumbnail_id: Option<String>,
 }
 
 fn query_asset_list_rows(
@@ -2379,7 +2455,7 @@ fn query_asset_list_rows(
     query: &ListQuery,
     search: Option<&str>,
 ) -> Result<(usize, Vec<AssetListItemResponse>), ApiError> {
-    let mut where_clauses = vec!["a.area = ?1".to_string()];
+    let mut where_clauses = vec!["a.area = ?1".to_string(), "a.deleted_at_epoch_ms IS NULL".to_string()];
     let mut params: Vec<String> = vec!["Inbox".to_string()];
 
     if matches!(scope, AssetListScope::ReviewQueue) {
@@ -2389,15 +2465,32 @@ fn query_asset_list_rows(
         params.push("Healthy".to_string());
     }
 
-    if let Some(search) = search {
-        let placeholder = format!("%{}%", search.to_ascii_lowercase());
+    if let Some(search) = search.map(str::trim).filter(|value| !value.is_empty()) {
         let search_start = params.len() + 1;
-        where_clauses.push(format!(
-            "(LOWER(COALESCE(pi.path, '')) LIKE ?{search_start} OR LOWER(COALESCE(sr.name, '')) LIKE ?{} )",
-            search_start + 1
-        ));
-        params.push(placeholder.clone());
-        params.push(placeholder);
+        if let Some(prefix_term) = search.strip_prefix('^').map(str::trim).filter(|value| !value.is_empty()) {
+            where_clauses.push(format!(
+                "EXISTS (
+                    SELECT 1
+                    FROM asset_instances ai_search
+                    WHERE ai_search.asset_id = a.id
+                      AND (
+                        LOWER(COALESCE(ai_search.path, '')) LIKE ?{search_start}
+                        OR LOWER(COALESCE(ai_search.path, '')) LIKE ?{}
+                      )
+                )",
+                search_start + 1
+            ));
+            params.push(format!("%\\{}%", prefix_term.to_ascii_lowercase()));
+            params.push(format!("%/{}%", prefix_term.to_ascii_lowercase()));
+        } else {
+            let placeholder = format!("%{}%", search.to_ascii_lowercase());
+            where_clauses.push(format!(
+                "(LOWER(COALESCE(pi.path, '')) LIKE ?{search_start} OR LOWER(COALESCE(sr.name, '')) LIKE ?{} )",
+                search_start + 1
+            ));
+            params.push(placeholder.clone());
+            params.push(placeholder);
+        }
     }
 
     if let Some(source_name) = query.source_name.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
@@ -2454,10 +2547,30 @@ fn query_asset_list_rows(
     }
 
     let where_sql = where_clauses.join(" AND ");
+    let random_order_sql = query
+        .random_seed
+        .map(|seed| {
+            format!(
+                "(
+                    (
+                        COALESCE(a.imported_at_epoch_ms, 0) * 1103515245
+                        + {seed}
+                        + LENGTH(a.id) * 12345
+                        + UNICODE(SUBSTR(a.id, 1, 1)) * 97
+                        + UNICODE(SUBSTR(a.id, -1, 1)) * 53
+                        + UNICODE(SUBSTR(a.id, -3, 1)) * 193
+                    ) % 2147483647
+                ) ASC, a.id ASC"
+            )
+        })
+        .unwrap_or_else(|| "RANDOM()".to_string());
     let order_sql = match query.sort.as_deref() {
         Some("importedAtAsc") => "a.imported_at_epoch_ms ASC, a.id ASC",
+        Some("random") => random_order_sql.as_str(),
         Some("ratingDesc") => "COALESCE(a.rating, 0) DESC, a.imported_at_epoch_ms DESC, a.id DESC",
         Some("ratingAsc") => "COALESCE(a.rating, 0) ASC, a.imported_at_epoch_ms DESC, a.id DESC",
+        Some("fileSizeDesc") => "COALESCE(pi.file_size_bytes, 0) DESC, a.imported_at_epoch_ms DESC, a.id DESC",
+        Some("fileSizeAsc") => "COALESCE(pi.file_size_bytes, 0) ASC, a.imported_at_epoch_ms DESC, a.id DESC",
         Some("titleAsc") => "LOWER(COALESCE(pi.path, '')) ASC, a.id ASC",
         Some("titleDesc") => "LOWER(COALESCE(pi.path, '')) DESC, a.id DESC",
         _ => "a.imported_at_epoch_ms DESC, a.id DESC",
@@ -2469,6 +2582,7 @@ fn query_asset_list_rows(
                     ai.asset_id,
                     ai.path,
                     ai.storage_root_id,
+                    ai.file_size_bytes,
                     ai.content_signature,
                     ROW_NUMBER() OVER (
                         PARTITION BY ai.asset_id
@@ -2513,6 +2627,16 @@ fn query_asset_list_rows(
         SELECT
             a.id,
             pi.path,
+            CASE
+                WHEN a.metadata_json IS NULL OR a.metadata_json = '' THEN '--:--'
+                ELSE
+                    printf(
+                        '%02d:%02d:%02d',
+                        CAST(json_extract(a.metadata_json, '$.duration_ms') / 1000 / 3600 AS INTEGER),
+                        CAST((json_extract(a.metadata_json, '$.duration_ms') / 1000 % 3600) / 60 AS INTEGER),
+                        CAST(json_extract(a.metadata_json, '$.duration_ms') / 1000 % 60 AS INTEGER)
+                    )
+            END AS duration,
             sr.name AS source_name,
             COALESCE(ds.duplicate_count, 1) AS duplicate_count,
             a.rating,
@@ -2540,6 +2664,7 @@ fn query_asset_list_rows(
             Ok(AssetListSqlRow {
                 id: row.get("id")?,
                 path: row.get("path")?,
+                duration: row.get("duration")?,
                 source_name: row.get("source_name")?,
                 duplicate_count: row.get("duplicate_count")?,
                 rating: row.get("rating")?,
@@ -2548,7 +2673,7 @@ fn query_asset_list_rows(
                 metadata_status: row.get("metadata_status")?,
                 thumbnail_status: row.get("thumbnail_status")?,
                 media_health_status: row.get("media_health_status")?,
-                has_primary_thumbnail: row.get::<_, Option<String>>("primary_thumbnail_id")?.is_some(),
+                primary_thumbnail_id: row.get("primary_thumbnail_id")?,
             })
         })
         .map_err(|error| ApiError::internal(format!("failed to query asset list rows: {error}")))?;
@@ -2596,9 +2721,12 @@ fn asset_list_item_from_sql_row(
         title,
         series_name,
         path,
-        primary_thumbnail_url: row
-            .has_primary_thumbnail
-            .then(|| format!("/api/v1/assets/{asset_id}/primary-thumbnail")),
+        duration: row.duration,
+        primary_thumbnail_url: versioned_primary_thumbnail_url(
+            database,
+            &VideoAssetId(asset_id.clone()),
+            row.primary_thumbnail_id.as_deref(),
+        )?,
         preview_thumbnail_urls,
         source_name: row.source_name,
         duplicate_count: row.duplicate_count.saturating_sub(1),

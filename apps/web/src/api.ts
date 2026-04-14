@@ -47,6 +47,7 @@ export type InboxAsset = {
   title: string
   seriesName: string | null
   path: string
+  duration: string
   primaryThumbnailUrl: string | null
   previewThumbnailUrls: string[]
   sourceName: string | null
@@ -72,6 +73,7 @@ export type AssetListQuery = {
   offset?: number
   search?: string
   sort?: string
+  randomSeed?: number
   sourceName?: string
   tag?: string
   reviewStatus?: string
@@ -266,6 +268,7 @@ function withPaging(path: string, input?: AssetListQuery) {
   if (input?.offset != null) url.searchParams.set('offset', String(input.offset))
   if (input?.search) url.searchParams.set('search', input.search)
   if (input?.sort) url.searchParams.set('sort', input.sort)
+  if (input?.randomSeed != null) url.searchParams.set('randomSeed', String(input.randomSeed))
   if (input?.sourceName) url.searchParams.set('sourceName', input.sourceName)
   if (input?.tag) url.searchParams.set('tag', input.tag)
   if (input?.reviewStatus) url.searchParams.set('reviewStatus', input.reviewStatus)
@@ -319,6 +322,10 @@ export const api = {
     request<OperationResponse>(`/api/v1/assets/${assetId}/rating`, {
       method: 'POST',
       body: JSON.stringify({ rating }),
+    }),
+  deleteAsset: (assetId: string) =>
+    request<OperationResponse>(`/api/v1/assets/${assetId}`, {
+      method: 'DELETE',
     }),
   updateAssetTagsBulk: (assetIds: string[], tags: string[]) =>
     request<OperationResponse>('/api/v1/assets/bulk-tags', {

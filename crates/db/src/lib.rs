@@ -21,6 +21,8 @@ const MEDIA_HEALTH_MIGRATION_VERSION: &str = "0004_media_health";
 const MEDIA_HEALTH_MIGRATION_SQL: &str = include_str!("../migrations/0004_media_health.sql");
 const THUMBNAIL_PINS_MIGRATION_VERSION: &str = "0005_thumbnail_pins";
 const THUMBNAIL_PINS_MIGRATION_SQL: &str = include_str!("../migrations/0005_thumbnail_pins.sql");
+const SOFT_DELETE_MIGRATION_VERSION: &str = "0006_soft_delete";
+const SOFT_DELETE_MIGRATION_SQL: &str = include_str!("../migrations/0006_soft_delete.sql");
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DatabaseLocation {
@@ -89,21 +91,41 @@ impl SqliteDatabase {
             .context("failed to apply media health migration")?;
         self.apply_migration(THUMBNAIL_PINS_MIGRATION_VERSION, THUMBNAIL_PINS_MIGRATION_SQL)
             .context("failed to apply thumbnail pins migration")?;
+        self.apply_migration(SOFT_DELETE_MIGRATION_VERSION, SOFT_DELETE_MIGRATION_SQL)
+            .context("failed to apply soft delete migration")?;
 
         Ok(())
     }
 
     fn apply_migration(&self, version: &str, sql: &str) -> anyhow::Result<()> {
-        let already_applied = self
+        let migration_table_exists = self
             .connection
             .query_row(
-                "SELECT 1 FROM schema_migrations WHERE version = ?1",
-                [version],
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'",
+                [],
                 |_| Ok(()),
             )
             .optional()
-            .context("failed to query schema migration")?
+            .context("failed to check schema migrations table")?
             .is_some();
+
+        if !migration_table_exists && version != INITIAL_MIGRATION_VERSION {
+            anyhow::bail!("schema_migrations table is missing before applying migration {version}");
+        }
+
+        let already_applied = if migration_table_exists {
+            self.connection
+                .query_row(
+                    "SELECT 1 FROM schema_migrations WHERE version = ?1",
+                    [version],
+                    |_| Ok(()),
+                )
+                .optional()
+                .context("failed to query schema migration")?
+                .is_some()
+        } else {
+            false
+        };
 
         if already_applied {
             return Ok(());
@@ -227,6 +249,7 @@ fn row_to_asset(row: &Row<'_>, tags: Vec<String>) -> rusqlite::Result<VideoAsset
         tags,
         rating: row.get("rating")?,
         comment: row.get("comment")?,
+        deleted_at_epoch_ms: row.get("deleted_at_epoch_ms")?,
     })
 }
 
@@ -234,6 +257,7 @@ pub trait AssetRepository {
     fn upsert_asset(&self, asset: &VideoAsset) -> anyhow::Result<()>;
     fn get_asset(&self, id: &VideoAssetId) -> anyhow::Result<Option<VideoAsset>>;
     fn list_inbox_assets(&self) -> anyhow::Result<Vec<VideoAsset>>;
+    fn soft_delete_asset(&self, id: &VideoAssetId) -> anyhow::Result<bool>;
 }
 
 pub trait ThumbnailRepository {
@@ -530,7 +554,8 @@ impl AssetRepository for SqliteDatabase {
                 id, area, review_status, retention_class, imported_at_epoch_ms, last_reviewed_at_epoch_ms,
                 metadata_status, thumbnail_status, media_health_status, media_health_note,
                 metadata_json, primary_thumbnail_id, rating, comment, created_at_epoch_ms, updated_at_epoch_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                , deleted_at_epoch_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
              ON CONFLICT(id) DO UPDATE SET
                 area = excluded.area,
                 review_status = excluded.review_status,
@@ -545,6 +570,7 @@ impl AssetRepository for SqliteDatabase {
                 primary_thumbnail_id = excluded.primary_thumbnail_id,
                 rating = excluded.rating,
                 comment = excluded.comment,
+                deleted_at_epoch_ms = excluded.deleted_at_epoch_ms,
                 updated_at_epoch_ms = excluded.updated_at_epoch_ms",
             params![
                 asset.id.0,
@@ -563,6 +589,7 @@ impl AssetRepository for SqliteDatabase {
                 asset.comment,
                 now,
                 now,
+                asset.deleted_at_epoch_ms,
             ],
         )
         .context("failed to save asset")?;
@@ -601,7 +628,7 @@ impl AssetRepository for SqliteDatabase {
     fn list_inbox_assets(&self) -> anyhow::Result<Vec<VideoAsset>> {
         let mut statement = self
             .connection
-            .prepare("SELECT * FROM assets WHERE area = ?1 ORDER BY imported_at_epoch_ms DESC")
+            .prepare("SELECT * FROM assets WHERE area = ?1 AND deleted_at_epoch_ms IS NULL ORDER BY imported_at_epoch_ms DESC")
             .context("failed to prepare inbox asset query")?;
 
         let rows = statement
@@ -614,6 +641,20 @@ impl AssetRepository for SqliteDatabase {
 
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .context("failed to map inbox assets")
+    }
+
+    fn soft_delete_asset(&self, id: &VideoAssetId) -> anyhow::Result<bool> {
+        let now = now_epoch_ms()?;
+        let affected = self
+            .connection
+            .execute(
+                "UPDATE assets
+                 SET deleted_at_epoch_ms = ?2, updated_at_epoch_ms = ?2
+                 WHERE id = ?1 AND deleted_at_epoch_ms IS NULL",
+                params![id.0, now],
+            )
+            .with_context(|| format!("failed to soft delete asset {}", id.0))?;
+        Ok(affected > 0)
     }
 }
 
@@ -1186,6 +1227,7 @@ mod tests {
             tags: vec!["cat".into(), "favorite".into()],
             rating: Some(4),
             comment: Some("keep".into()),
+            deleted_at_epoch_ms: None,
         }
     }
 

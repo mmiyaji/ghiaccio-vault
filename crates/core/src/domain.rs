@@ -245,6 +245,7 @@ pub struct VideoAsset {
     pub tags: Vec<String>,
     pub rating: Option<u8>,
     pub comment: Option<String>,
+    pub deleted_at_epoch_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

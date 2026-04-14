@@ -1103,6 +1103,7 @@ fn seed_demo_state(database: &SqliteDatabase, app_data_dir: &Path) -> Result<(),
                 tags: vec!["family".into(), "camera".into()],
                 rating: None,
                 comment: Some("holiday inbox sample".into()),
+                deleted_at_epoch_ms: None,
             },
             AssetInstance {
                 id: AssetInstanceId("instance-sample-001".into()),
@@ -1147,6 +1148,7 @@ fn seed_demo_state(database: &SqliteDatabase, app_data_dir: &Path) -> Result<(),
                 tags: vec!["favorite".into(), "trip".into()],
                 rating: Some(5),
                 comment: Some("keep mirror copy".into()),
+                deleted_at_epoch_ms: None,
             },
             AssetInstance {
                 id: AssetInstanceId("instance-sample-002".into()),
@@ -1191,6 +1193,7 @@ fn seed_demo_state(database: &SqliteDatabase, app_data_dir: &Path) -> Result<(),
                 tags: vec!["capture".into()],
                 rating: None,
                 comment: Some("needs scene thumbnails".into()),
+                deleted_at_epoch_ms: None,
             },
             AssetInstance {
                 id: AssetInstanceId("instance-sample-003".into()),
@@ -1791,7 +1794,7 @@ fn scene_positions_excluding_primary(
 fn pseudo_random_positions(
     duration_ms: Option<u64>,
     count: usize,
-    excluded_position_ms: Option<u64>,
+    excluded_positions_ms: &[u64],
 ) -> Vec<u64> {
     let max_duration = duration_ms.unwrap_or(0).max(30_000);
     let start = 2_000u64;
@@ -1802,19 +1805,36 @@ fn pseudo_random_positions(
         .wrapping_add(1442695040888963407);
     let mut positions = Vec::new();
 
+    let mut attempts = 0usize;
+    while positions.len() < count && attempts < 10_000 {
+        attempts += 1;
+        seed = seed
+            .wrapping_mul(2862933555777941757)
+            .wrapping_add(3037000493);
+        let candidate = start + (seed % span);
+        let min_excluded_gap_ms = if attempts < 5_000 { 8_000 } else { 4_000 };
+        let too_close_to_excluded = excluded_positions_ms
+            .iter()
+            .any(|position| position.abs_diff(candidate) < min_excluded_gap_ms);
+        let too_close_to_existing = positions
+            .iter()
+            .any(|position: &u64| position.abs_diff(candidate) < 6_000);
+
+        if too_close_to_excluded || too_close_to_existing {
+            continue;
+        }
+        positions.push(candidate);
+    }
+
     while positions.len() < count {
         seed = seed
             .wrapping_mul(2862933555777941757)
             .wrapping_add(3037000493);
         let candidate = start + (seed % span);
-        let too_close_to_primary = excluded_position_ms
-            .map(|primary| primary.abs_diff(candidate) < 4_000)
-            .unwrap_or(false);
-        let too_close_to_existing = positions
+        if positions
             .iter()
-            .any(|position: &u64| position.abs_diff(candidate) < 4_000);
-
-        if too_close_to_primary || too_close_to_existing {
+            .any(|position: &u64| position.abs_diff(candidate) < 3_000)
+        {
             continue;
         }
         positions.push(candidate);
@@ -1899,17 +1919,20 @@ fn rebuild_non_primary_thumbnail_set(
     asset_id: &VideoAssetId,
     video_path: &Path,
     duration_ms: Option<u64>,
-    primary_position_ms: Option<u64>,
+    excluded_positions_ms: &[u64],
     primary_thumbnail: ThumbnailArtifact,
-    desired_non_primary_count: usize,
+    slot_numbers: &[usize],
 ) -> Result<Vec<ThumbnailArtifact>, String> {
-    let random_positions =
-        pseudo_random_positions(duration_ms, desired_non_primary_count, primary_position_ms);
+    let random_positions = pseudo_random_positions(duration_ms, slot_numbers.len(), excluded_positions_ms);
     let mut thumbnails = Vec::with_capacity(1 + random_positions.len());
     thumbnails.push(primary_thumbnail);
 
-    for (index, position_ms) in random_positions.into_iter().enumerate() {
-        let output_path = thumbnail_dir.join(format!("scene-random-{:02}.png", index + 1));
+    for (slot_number, position_ms) in slot_numbers
+        .iter()
+        .copied()
+        .zip(random_positions.into_iter())
+    {
+        let output_path = thumbnail_dir.join(format!("scene-random-slot-{:02}.png", slot_number));
         let request = ThumbnailRequest {
             input_path: video_path.to_path_buf(),
             output_path: output_path.clone(),
@@ -1918,7 +1941,7 @@ fn rebuild_non_primary_thumbnail_set(
         let mut generated = inspector
             .create_thumbnail(&request)
             .map_err(|error| format!("failed to regenerate thumbnail: {error}"))?;
-        generated.id = format!("{}:scene-alt:{:02}", asset_id.0, index + 1);
+        generated.id = format!("{}:scene-alt:{:02}", asset_id.0, slot_number);
         generated.kind = ThumbnailKind::Scene;
         generated.time_ms = Some(position_ms);
         generated.source = ThumbnailSource::Auto;
@@ -1938,6 +1961,47 @@ fn save_generated_thumbnails(
     database
         .replace_thumbnails(asset_id, thumbnails)
         .map_err(|error| format!("failed to save thumbnails: {error}"))
+}
+
+fn parse_scene_alt_slot(asset_id: &VideoAssetId, thumbnail_id: &str) -> Option<usize> {
+    thumbnail_id
+        .strip_prefix(&format!("{}:scene-alt:", asset_id.0))
+        .and_then(|value| value.parse::<usize>().ok())
+}
+
+fn available_scene_alt_slots(
+    asset_id: &VideoAssetId,
+    preserved_thumbnails: &[ThumbnailArtifact],
+    desired_count: usize,
+) -> Vec<usize> {
+    let occupied_slots = preserved_thumbnails
+        .iter()
+        .filter_map(|thumbnail| parse_scene_alt_slot(asset_id, &thumbnail.id))
+        .collect::<std::collections::HashSet<_>>();
+    let mut slots = Vec::with_capacity(desired_count);
+    let mut next_slot = 1usize;
+    while slots.len() < desired_count {
+        if !occupied_slots.contains(&next_slot) {
+            slots.push(next_slot);
+        }
+        next_slot += 1;
+    }
+    slots
+}
+
+fn split_primary_thumbnail(
+    thumbnails: Vec<ThumbnailArtifact>,
+) -> (Option<ThumbnailArtifact>, Vec<ThumbnailArtifact>) {
+    let mut primary_thumbnail = None;
+    let mut remaining = Vec::with_capacity(thumbnails.len().saturating_sub(1));
+    for thumbnail in thumbnails {
+        if primary_thumbnail.is_none() && thumbnail.kind == ThumbnailKind::Primary {
+            primary_thumbnail = Some(thumbnail);
+        } else {
+            remaining.push(thumbnail);
+        }
+    }
+    (primary_thumbnail, remaining)
 }
 
 fn modified_epoch_ms(metadata: &fs::Metadata) -> Option<u64> {
@@ -2091,6 +2155,7 @@ fn inventory_video_file(
         tags: vec![],
         rating: None,
         comment: Some(format!("Imported from {}", storage_root.name)),
+        deleted_at_epoch_ms: None,
     };
     let instance = AssetInstance {
         id: AssetInstanceId(make_id("instance", &asset_id.0)),
@@ -2751,16 +2816,19 @@ fn regenerate_non_primary_thumbnails_random_internal(
     let inspector = media_inspector_from_settings(database)?;
     let asset = find_asset(database, asset_id)?;
     let primary_instance = primary_instance_for_asset(database, &asset.id)?;
-    let mut thumbnails = database
+    let thumbnails = database
         .list_thumbnails_for_asset(&asset.id)
         .map_err(|error| format!("failed to load thumbnails: {error}"))?;
-
-    let Some(primary_thumbnail) = thumbnails
-        .drain(..)
-        .find(|thumbnail| thumbnail.kind == ThumbnailKind::Primary) else {
+    let (primary_thumbnail, thumbnails) = split_primary_thumbnail(thumbnails);
+    let Some(primary_thumbnail) = primary_thumbnail else {
         return regenerate_asset_media_internal(database, app_data_dir, asset_id);
     };
     let primary_position_ms = primary_thumbnail.time_ms;
+    let previous_non_primary_positions = thumbnails
+        .iter()
+        .filter(|thumbnail| thumbnail.kind == ThumbnailKind::Scene)
+        .filter_map(|thumbnail| thumbnail.time_ms)
+        .collect::<Vec<_>>();
     let pinned_non_primary = thumbnails
         .into_iter()
         .filter(|thumbnail| thumbnail.kind == ThumbnailKind::Scene && thumbnail.pinned)
@@ -2770,15 +2838,22 @@ fn regenerate_non_primary_thumbnails_random_internal(
         .map_err(|error| format!("failed to create thumbnail dir: {error}"))?;
     let non_primary_target_count = 4usize;
     let generated_count = non_primary_target_count.saturating_sub(pinned_non_primary.len());
+    let mut preserved_thumbnails = pinned_non_primary.clone();
+    preserved_thumbnails.push(primary_thumbnail.clone());
+    let available_slots = available_scene_alt_slots(&asset.id, &preserved_thumbnails, generated_count);
+    let mut excluded_positions = previous_non_primary_positions;
+    if let Some(primary_position_ms) = primary_position_ms {
+        excluded_positions.push(primary_position_ms);
+    }
     let mut thumbnails = rebuild_non_primary_thumbnail_set(
         &inspector,
         &thumbnail_dir,
         &asset.id,
         &primary_instance.path,
         asset.metadata.as_ref().and_then(|value| value.duration_ms),
-        primary_position_ms,
+        &excluded_positions,
         primary_thumbnail,
-        generated_count,
+        &available_slots,
     )?;
     thumbnails.extend(pinned_non_primary);
     thumbnails.sort_by(|left, right| {
@@ -2809,6 +2884,71 @@ fn regenerate_non_primary_thumbnails_random_internal(
             thumbnails.len().saturating_sub(1)
         ),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{available_scene_alt_slots, parse_scene_alt_slot, split_primary_thumbnail};
+    use ghiaccio_core::domain::{
+        ThumbnailArtifact, ThumbnailKind, ThumbnailSource, VideoAssetId,
+    };
+    use std::path::PathBuf;
+
+    fn scene_thumbnail(asset_id: &VideoAssetId, slot: usize) -> ThumbnailArtifact {
+        ThumbnailArtifact {
+            id: format!("{}:scene-alt:{:02}", asset_id.0, slot),
+            path: PathBuf::from(format!("scene-random-slot-{slot:02}.png")),
+            kind: ThumbnailKind::Scene,
+            time_ms: Some(slot as u64 * 1_000),
+            source: ThumbnailSource::Auto,
+            pinned: true,
+            width: Some(320),
+            height: Some(180),
+            score: None,
+            generated_at_epoch_ms: 1,
+        }
+    }
+
+    #[test]
+    fn parse_scene_alt_slot_reads_suffix() {
+        let asset_id = VideoAssetId("asset-1".into());
+        assert_eq!(
+            parse_scene_alt_slot(&asset_id, "asset-1:scene-alt:03"),
+            Some(3)
+        );
+        assert_eq!(parse_scene_alt_slot(&asset_id, "asset-1:scene:03"), None);
+    }
+
+    #[test]
+    fn available_scene_alt_slots_skip_preserved_slots() {
+        let asset_id = VideoAssetId("asset-1".into());
+        let preserved = vec![scene_thumbnail(&asset_id, 1), scene_thumbnail(&asset_id, 3)];
+        assert_eq!(available_scene_alt_slots(&asset_id, &preserved, 3), vec![2, 4, 5]);
+    }
+
+    #[test]
+    fn available_scene_alt_slots_skip_primary_promoted_from_scene_alt() {
+        let asset_id = VideoAssetId("asset-1".into());
+        let mut promoted_primary = scene_thumbnail(&asset_id, 1);
+        promoted_primary.kind = ThumbnailKind::Primary;
+        let preserved = vec![promoted_primary, scene_thumbnail(&asset_id, 3)];
+        assert_eq!(available_scene_alt_slots(&asset_id, &preserved, 3), vec![2, 4, 5]);
+    }
+
+    #[test]
+    fn split_primary_thumbnail_preserves_non_primary_entries() {
+        let asset_id = VideoAssetId("asset-1".into());
+        let mut primary = scene_thumbnail(&asset_id, 9);
+        primary.kind = ThumbnailKind::Primary;
+        let pinned_scene = scene_thumbnail(&asset_id, 1);
+        let regular_scene = scene_thumbnail(&asset_id, 2);
+        let (found_primary, remaining) =
+            split_primary_thumbnail(vec![pinned_scene.clone(), primary.clone(), regular_scene.clone()]);
+        assert_eq!(found_primary.as_ref().map(|thumbnail| thumbnail.id.as_str()), Some(primary.id.as_str()));
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining.iter().any(|thumbnail| thumbnail.id == pinned_scene.id));
+        assert!(remaining.iter().any(|thumbnail| thumbnail.id == regular_scene.id));
+    }
 }
 
 fn regenerate_assets_media_internal(

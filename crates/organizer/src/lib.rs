@@ -81,8 +81,9 @@ pub fn plan_organization(
 mod tests {
     use super::*;
     use ghiaccio_core::domain::{
-        AssetArea, AssetInstanceId, AssetInstanceKind, AssetInstanceStatus, MetadataStatus,
-        OrganizationPresetId, RetentionClass, StorageRootId, ThumbnailStatus, VideoAssetId,
+        AssetArea, AssetInstanceId, AssetInstanceKind, AssetInstanceStatus, MediaHealthStatus,
+        MetadataStatus, OrganizationPresetId, RetentionClass, StorageRootId, ThumbnailStatus,
+        VideoAssetId,
     };
 
     fn sample_asset() -> VideoAsset {
@@ -95,11 +96,14 @@ mod tests {
             last_reviewed_at_epoch_ms: None,
             metadata_status: MetadataStatus::Ready,
             thumbnail_status: ThumbnailStatus::Ready,
+            media_health_status: MediaHealthStatus::Healthy,
+            media_health_note: None,
             metadata: None,
             primary_thumbnail_id: None,
             tags: vec!["family".into()],
             rating: None,
             comment: None,
+            deleted_at_epoch_ms: None,
         }
     }
 

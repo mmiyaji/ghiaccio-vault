@@ -18,8 +18,10 @@ import {
   PanelRightOpen,
   RefreshCw,
   Search,
+  Shuffle,
   Star,
   Sun,
+  Trash2,
   Video,
   Grid2x2,
 } from 'lucide-react'
@@ -225,64 +227,26 @@ function jobStatusPillClass(status: string) {
   return 'pill pill--completed'
 }
 
-function inferVideoMimeType(path: string) {
-  const extension = path.split('.').pop()?.toLowerCase()
-  switch (extension) {
-    case 'mp4':
-    case 'm4v':
-    case 'mp4v':
-      return 'video/mp4'
-    case 'webm':
-      return 'video/webm'
-    case 'mov':
-    case 'qt':
-      return 'video/quicktime'
-    case 'mkv':
-      return 'video/x-matroska'
-    case 'avi':
-      return 'video/x-msvideo'
-    case 'wmv':
-    case 'asf':
-      return 'video/x-ms-wmv'
-    case 'flv':
-      return 'video/x-flv'
-    case 'mpeg':
-    case 'mpg':
-    case 'mpe':
-    case 'm1v':
-    case 'm2v':
-    case 'mpv':
-    case 'mpv2':
-    case 'ts':
-    case 'mts':
-    case 'm2ts':
-      return 'video/mpeg'
-    default:
-      return 'video/mp4'
-  }
-}
-
 function isFlvPath(path: string) {
   return path.split('.').pop()?.toLowerCase() === 'flv'
 }
 
 function AssetThumbnail({ asset, compact = false }: { asset: InboxAsset; compact?: boolean }) {
   const src = resolveApiUrl(asset.primaryThumbnailUrl)
-  if (!src) {
-    return (
-      <div className={`asset-thumb ${compact ? 'asset-thumb--compact' : ''} asset-thumb--empty`}>
-        No image
-      </div>
-    )
-  }
-
   return (
-    <img
-      className={`asset-thumb ${compact ? 'asset-thumb--compact' : ''}`}
-      src={src}
-      alt={asset.title}
-      loading="lazy"
-    />
+    <div className={`asset-thumb-frame ${compact ? 'asset-thumb-frame--compact' : ''}`}>
+      {src ? (
+        <img
+          className={`asset-thumb ${compact ? 'asset-thumb--compact' : ''}`}
+          src={src}
+          alt={asset.title}
+          loading="lazy"
+        />
+      ) : (
+        <div className={`asset-thumb ${compact ? 'asset-thumb--compact' : ''} asset-thumb--empty`}>No image</div>
+      )}
+      <span className="asset-duration-badge">{asset.duration || '--:--'}</span>
+    </div>
   )
 }
 
@@ -321,7 +285,7 @@ function AssetVideoPreview({
   asset,
   onCurrentTimeChange,
 }: {
-  asset: { title: string; path: string; videoUrl: string | null; primaryThumbnailUrl: string | null }
+  asset: { title: string; path: string; videoUrl: string | null; primaryThumbnailUrl: string | null; duration?: string }
   onCurrentTimeChange?: (seconds: number) => void
 }) {
   const src = resolveApiUrl(asset.videoUrl)
@@ -329,15 +293,15 @@ function AssetVideoPreview({
   const [isActivated, setIsActivated] = useState(false)
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const isFlv = isFlvPath(asset.path)
-  const source = src ? { src, type: inferVideoMimeType(asset.path) } : null
+  const sourceUrl = src
 
   useEffect(() => {
     setIsActivated(false)
     onCurrentTimeChange?.(0)
-  }, [asset.path, asset.videoUrl, onCurrentTimeChange])
+  }, [asset.path, asset.videoUrl, asset.primaryThumbnailUrl, onCurrentTimeChange])
 
   useEffect(() => {
-    if (!isActivated || !isFlv || !source || !videoRef.current) {
+    if (!isActivated || !isFlv || !sourceUrl || !videoRef.current) {
       return
     }
 
@@ -348,7 +312,7 @@ function AssetVideoPreview({
     const player = flvjs.createPlayer(
       {
         type: 'flv',
-        url: source.src,
+        url: sourceUrl,
       },
       {
         enableWorker: false,
@@ -370,15 +334,32 @@ function AssetVideoPreview({
       player.detachMediaElement()
       player.destroy()
     }
-  }, [isActivated, isFlv, source])
+  }, [isActivated, isFlv, sourceUrl])
 
-  if (!source) {
+  useEffect(() => {
+    if (!isActivated || isFlv || !videoRef.current) {
+      return
+    }
+
+    const playPromise = videoRef.current.play()
+    if (playPromise instanceof Promise) {
+      void playPromise.catch(() => {})
+    }
+  }, [isActivated, isFlv, sourceUrl])
+
+  if (!sourceUrl) {
     return (
       <div className="video-fallback">
         {poster ? (
-          <img className="video-launcher__poster" src={poster} alt={asset.title} loading="lazy" />
+          <div className="video-launcher__frame">
+            <img className="video-launcher__poster" src={poster} alt={asset.title} loading="lazy" />
+            <span className="asset-duration-badge asset-duration-badge--video">{asset.duration || '--:--'}</span>
+          </div>
         ) : (
-          <div className="video-launcher__poster video-launcher__poster--empty">No preview image</div>
+          <div className="video-launcher__frame">
+            <div className="video-launcher__poster video-launcher__poster--empty">No preview image</div>
+            <span className="asset-duration-badge asset-duration-badge--video">{asset.duration || '--:--'}</span>
+          </div>
         )}
         <p className="muted">Video stream is not available for this asset.</p>
       </div>
@@ -393,11 +374,14 @@ function AssetVideoPreview({
         onClick={() => setIsActivated(true)}
         aria-label={`Play preview for ${asset.title}`}
       >
-        {poster ? (
-          <img className="video-launcher__poster" src={poster} alt={asset.title} loading="lazy" />
-        ) : (
-          <div className="video-launcher__poster video-launcher__poster--empty">No preview image</div>
-        )}
+        <span className="video-launcher__frame">
+          {poster ? (
+            <img className="video-launcher__poster" src={poster} alt={asset.title} loading="lazy" />
+          ) : (
+            <div className="video-launcher__poster video-launcher__poster--empty">No preview image</div>
+          )}
+          <span className="asset-duration-badge asset-duration-badge--video">{asset.duration || '--:--'}</span>
+        </span>
         <span className="video-launcher__overlay">
           <span className="video-launcher__play" aria-hidden="true">
             <svg viewBox="0 0 48 48" className="video-launcher__play-icon" focusable="false">
@@ -414,9 +398,15 @@ function AssetVideoPreview({
     return (
       <div className="video-fallback">
         {poster ? (
-          <img className="video-launcher__poster" src={poster} alt={asset.title} loading="lazy" />
+          <div className="video-launcher__frame">
+            <img className="video-launcher__poster" src={poster} alt={asset.title} loading="lazy" />
+            <span className="asset-duration-badge asset-duration-badge--video">{asset.duration || '--:--'}</span>
+          </div>
         ) : (
-          <div className="video-launcher__poster video-launcher__poster--empty">No preview image</div>
+          <div className="video-launcher__frame">
+            <div className="video-launcher__poster video-launcher__poster--empty">No preview image</div>
+            <span className="asset-duration-badge asset-duration-badge--video">{asset.duration || '--:--'}</span>
+          </div>
         )}
         <p className="muted">FLV playback is not supported by this browser environment.</p>
       </div>
@@ -424,16 +414,20 @@ function AssetVideoPreview({
   }
 
   return (
-    <video
-      ref={videoRef}
-      className="asset-video"
-      controls
-      preload="metadata"
-      playsInline
-      poster={poster ?? undefined}
-      src={isFlv ? undefined : source.src}
-      onTimeUpdate={(event) => onCurrentTimeChange?.(event.currentTarget.currentTime)}
-    />
+    <div className="asset-video-frame">
+      <video
+        ref={videoRef}
+        className="asset-video"
+        controls
+        autoPlay
+        muted
+        preload="metadata"
+        playsInline
+        poster={poster ?? undefined}
+        src={isFlv ? undefined : sourceUrl}
+        onTimeUpdate={(event) => onCurrentTimeChange?.(event.currentTarget.currentTime)}
+      />
+    </div>
   )
 }
 
@@ -545,21 +539,26 @@ function AssetRow({
         {mode === 'grid' ? (
           <AssetThumbnail asset={asset} compact={false} />
         ) : previewImages.length ? (
-          previewImages.map((src, index) => (
-            <img
-              key={`${asset.id}-${index}`}
-              className={`asset-thumb asset-thumb--compact asset-thumb-stack asset-thumb-stack--${index}`}
-              src={src}
-              alt={asset.title}
-              loading="lazy"
-            />
-          ))
+          <>
+            <div className="asset-thumb-stack-list">
+              {previewImages.map((src, index) => (
+                <img
+                  key={`${asset.id}-${index}`}
+                  className={`asset-thumb asset-thumb--compact asset-thumb-stack asset-thumb-stack--${index}`}
+                  src={src}
+                  alt={asset.title}
+                  loading="lazy"
+                />
+              ))}
+            </div>
+            <span className="asset-list-row__thumb-duration">{asset.duration || '--:--'}</span>
+          </>
         ) : (
           <AssetThumbnail asset={asset} compact />
         )}
       </div>
       <div className="asset-list-row__body">
-        <strong>{asset.title}</strong>
+        <strong className="asset-title asset-title--truncate">{asset.title}</strong>
         {asset.seriesName ? <span className="asset-series">{asset.seriesName}</span> : null}
         <span>{asset.sourceName ?? '-'}</span>
         <span>{asset.importedAt}</span>
@@ -596,6 +595,15 @@ function SceneThumbnailStrip({
   onCaptureCurrentFrame: () => void
   canCaptureCurrentFrame: boolean
 }) {
+  const visibleThumbnails = [...thumbnails]
+    .filter((thumbnail) => !thumbnail.isPrimary)
+    .sort((left, right) => {
+      if (left.pinned !== right.pinned) {
+        return left.pinned ? -1 : 1
+      }
+      return (left.timeMs ?? Number.MAX_SAFE_INTEGER) - (right.timeMs ?? Number.MAX_SAFE_INTEGER)
+    })
+
   return (
     <div className="thumbnail-strip-section">
       <div className="thumbnail-strip__header">
@@ -631,11 +639,8 @@ function SceneThumbnailStrip({
         </div>
       </div>
       <div className="thumbnail-strip">
-        {thumbnails.map((thumbnail) => (
-          <figure
-            key={thumbnail.id}
-            className={`scene-thumb ${thumbnail.isPrimary ? 'scene-thumb--primary' : ''}`}
-          >
+        {visibleThumbnails.map((thumbnail) => (
+          <figure key={thumbnail.id} className="scene-thumb">
             <div className="scene-thumb__media">
               <button
                 type="button"
@@ -652,36 +657,34 @@ function SceneThumbnailStrip({
               <div className="scene-thumb__overlay">
                 <button
                   type="button"
-                  className={`ghost-button ghost-button--overlay icon-only-button ${thumbnail.isPrimary ? 'active' : ''}`}
+                  className="ghost-button ghost-button--overlay icon-only-button"
                   onClick={() => onMakePrimary(thumbnail.id)}
                   disabled={busy}
-                  aria-label={thumbnail.isPrimary ? 'Primary thumbnail' : 'Make primary thumbnail'}
-                  title={thumbnail.isPrimary ? 'Primary thumbnail' : 'Make primary thumbnail'}
+                  aria-label="Make primary thumbnail"
+                  title="Make primary thumbnail"
                 >
                   <span className="button-icon">
                     <Star aria-hidden="true" />
                   </span>
                 </button>
-                {!thumbnail.isPrimary ? (
-                  <button
-                    type="button"
-                    className={`ghost-button ghost-button--overlay icon-only-button ${thumbnail.pinned ? 'active' : ''}`}
-                    onClick={() => onTogglePin(thumbnail.id)}
-                    disabled={busy}
-                    aria-label={thumbnail.pinned ? 'Unpin thumbnail' : 'Pin thumbnail'}
-                    title={thumbnail.pinned ? 'Unpin thumbnail' : 'Pin thumbnail'}
-                  >
-                    <span className="button-icon">
-                      <Pin aria-hidden="true" />
-                    </span>
-                  </button>
-                ) : null}
+                <button
+                  type="button"
+                  className={`ghost-button ghost-button--overlay icon-only-button ${thumbnail.pinned ? 'active' : ''}`}
+                  onClick={() => onTogglePin(thumbnail.id)}
+                  disabled={busy}
+                  aria-label={thumbnail.pinned ? 'Unpin thumbnail' : 'Pin thumbnail'}
+                  title={thumbnail.pinned ? 'Unpin thumbnail' : 'Pin thumbnail'}
+                >
+                  <span className="button-icon">
+                    <Pin aria-hidden="true" />
+                  </span>
+                </button>
               </div>
             </div>
             <figcaption>
               <strong>{formatTimecode(thumbnail.timeMs)}</strong>
               <span>
-                {thumbnail.isPrimary ? 'Primary' : thumbnail.source}
+                {thumbnail.source}
                 {thumbnail.pinned ? ' / pinned' : ''}
               </span>
             </figcaption>
@@ -770,8 +773,11 @@ function ViewOptionsPanel({
             <select value={value.sort} onChange={(event) => onChange('sort', event.target.value)}>
               <option value="importedAtDesc">Newest first</option>
               <option value="importedAtAsc">Oldest first</option>
+              <option value="random">Random</option>
               <option value="ratingDesc">Favorite high to low</option>
               <option value="ratingAsc">Favorite low to high</option>
+              <option value="fileSizeDesc">File size large to small</option>
+              <option value="fileSizeAsc">File size small to large</option>
               <option value="titleAsc">Title A-Z</option>
               <option value="titleDesc">Title Z-A</option>
             </select>
@@ -956,6 +962,8 @@ export function App() {
   const [isReviewViewOptionsOpen, setIsReviewViewOptionsOpen] = useState(false)
   const [inboxViewMode, setInboxViewMode] = useState<AssetViewMode>('list')
   const [reviewViewMode, setReviewViewMode] = useState<AssetViewMode>('list')
+  const [inboxRandomNonce, setInboxRandomNonce] = useState(0)
+  const [reviewRandomNonce, setReviewRandomNonce] = useState(0)
   const [selectedInboxAssetId, setSelectedInboxAssetId] = useState<string | null>(null)
   const [selectedReviewAssetId, setSelectedReviewAssetId] = useState<string | null>(null)
   const [isInboxSelectionMode, setIsInboxSelectionMode] = useState(false)
@@ -1029,11 +1037,11 @@ export function App() {
     ),
   ).sort((left, right) => left.localeCompare(right, 'ja'))
   const tagOptions = Array.from(
-    new Set(
-      [...tagSuggestions, ...state.inbox.assets, ...state.review.assets].flatMap((value) =>
-        Array.isArray(value) ? value : [value],
-      ).filter(Boolean),
-    ),
+    new Set([
+      ...tagSuggestions,
+      ...state.inbox.assets.flatMap((asset) => asset.tags ?? []),
+      ...state.review.assets.flatMap((asset) => asset.tags ?? []),
+    ].filter(Boolean)),
   ).sort((left, right) => left.localeCompare(right, 'ja'))
 
   function estimateGridColumns(container: HTMLDivElement | null) {
@@ -1150,13 +1158,16 @@ export function App() {
     offset = state.inbox.offset,
     limit = state.inbox.limit,
     options: AssetListViewOptions = { ...inboxViewOptions, search: deferredInboxSearch },
+    config: { force?: boolean; randomNonce?: number } = {},
   ) {
+    const randomNonce = config.randomNonce ?? inboxRandomNonce
     const requestKey = JSON.stringify({
       offset,
       limit,
       ...options,
+      randomNonce: options.sort === 'random' ? randomNonce : 0,
     })
-    if (inboxRequestKeyRef.current === requestKey) {
+    if (!config.force && inboxRequestKeyRef.current === requestKey) {
       return
     }
     inboxRequestKeyRef.current = requestKey
@@ -1172,6 +1183,7 @@ export function App() {
           limit,
           search: options.search.trim() || undefined,
           sort: options.sort,
+          randomSeed: options.sort === 'random' ? randomNonce : undefined,
           sourceName: options.sourceName || undefined,
           tag: options.tag.trim() || undefined,
           reviewStatus: options.reviewStatus || undefined,
@@ -1203,7 +1215,9 @@ export function App() {
     offset = state.review.offset,
     limit = state.review.limit,
     options: AssetListViewOptions = { ...reviewViewOptions, search: deferredReviewSearch },
+    config: { randomNonce?: number } = {},
   ) {
+    const randomNonce = config.randomNonce ?? reviewRandomNonce
     setSectionLoading((current) => ({ ...current, review: true }))
     try {
       const review = await api.reviewQueue({
@@ -1211,6 +1225,7 @@ export function App() {
         limit,
         search: options.search.trim() || undefined,
         sort: options.sort,
+        randomSeed: options.sort === 'random' ? randomNonce : undefined,
         sourceName: options.sourceName || undefined,
         tag: options.tag.trim() || undefined,
         reviewStatus: options.reviewStatus || undefined,
@@ -1394,7 +1409,7 @@ export function App() {
     if (section === 'jobs' && !loadedSections.jobs) {
       void loadJobs()
     }
-  }, [deferredInboxSearch, deferredReviewSearch, inboxViewOptions, reviewViewOptions, loadedSections, section, state.inbox.limit, state.review.limit])
+  }, [deferredInboxSearch, deferredReviewSearch, inboxViewOptions, reviewViewOptions, inboxRandomNonce, reviewRandomNonce, loadedSections, section, state.inbox.limit, state.review.limit])
 
   useEffect(() => {
     if (section !== 'inbox' || !loadedSections.inbox) {
@@ -1415,6 +1430,7 @@ export function App() {
     inboxViewOptions.metadataStatus,
     inboxViewOptions.thumbnailStatus,
     inboxViewOptions.mediaHealthStatus,
+    inboxRandomNonce,
     loadedSections.inbox,
     section,
     state.inbox.limit,
@@ -1439,6 +1455,7 @@ export function App() {
     reviewViewOptions.metadataStatus,
     reviewViewOptions.thumbnailStatus,
     reviewViewOptions.mediaHealthStatus,
+    reviewRandomNonce,
     loadedSections.review,
     section,
     state.review.limit,
@@ -1674,28 +1691,94 @@ export function App() {
     })
   }, [state.storage?.runtimeSettings])
 
-  async function reloadReviewSelection(assetId: string | null) {
-    if (!assetId) {
-      setSelectedReviewAssetDetail(null)
-      return
-    }
-    try {
-      setSelectedReviewAssetDetail(await api.assetDetail(assetId))
-    } catch {
-      setSelectedReviewAssetDetail(null)
-    }
+  function previewUrlsFromDetail(detail: AssetDetailResponse) {
+    return detail.sceneThumbnails.slice(0, 6).map((thumbnail) => thumbnail.imageUrl)
   }
 
-  async function reloadInboxSelection(assetId: string | null) {
-    if (!assetId) {
-      setSelectedAssetDetail(null)
-      return
-    }
-    try {
-      setSelectedAssetDetail(await api.assetDetail(assetId))
-    } catch {
-      setSelectedAssetDetail(null)
-    }
+  function patchInboxAsset(assetId: string, updater: (asset: InboxAsset) => InboxAsset) {
+    setState((current) => ({
+      ...current,
+      inbox: {
+        ...current.inbox,
+        assets: current.inbox.assets.map((asset) => (asset.id === assetId ? updater(asset) : asset)),
+      },
+    }))
+  }
+
+  function patchReviewAsset(assetId: string, updater: (asset: InboxAsset) => InboxAsset) {
+    setState((current) => ({
+      ...current,
+      review: {
+        ...current.review,
+        assets: current.review.assets.map((asset) => (asset.id === assetId ? updater(asset) : asset)),
+      },
+    }))
+  }
+
+  function removeInboxAssetsFromState(assetIds: string[]) {
+    const removedIds = new Set(assetIds)
+    setState((current) => {
+      const removedCount = current.inbox.assets.filter((asset) => removedIds.has(asset.id)).length
+      return {
+        ...current,
+        inbox: {
+          ...current.inbox,
+          total: Math.max(0, current.inbox.total - removedCount),
+          assets: current.inbox.assets.filter((asset) => !removedIds.has(asset.id)),
+        },
+      }
+    })
+  }
+
+  function removeReviewAssetsFromState(assetIds: string[]) {
+    const removedIds = new Set(assetIds)
+    setState((current) => {
+      const removedCount = current.review.assets.filter((asset) => removedIds.has(asset.id)).length
+      return {
+        ...current,
+        review: {
+          ...current.review,
+          total: Math.max(0, current.review.total - removedCount),
+          assets: current.review.assets.filter((asset) => !removedIds.has(asset.id)),
+        },
+      }
+    })
+  }
+
+  function patchInboxAssetsTags(assetIds: string[], tags: string[]) {
+    const updatedIds = new Set(assetIds)
+    setState((current) => ({
+      ...current,
+      inbox: {
+        ...current.inbox,
+        assets: current.inbox.assets.map((asset) =>
+          updatedIds.has(asset.id)
+            ? {
+                ...asset,
+                tags: Array.from(new Set([...asset.tags, ...tags])).sort((left, right) => left.localeCompare(right, 'ja')),
+              }
+            : asset,
+        ),
+      },
+    }))
+  }
+
+  function patchReviewAssetsTags(assetIds: string[], tags: string[]) {
+    const updatedIds = new Set(assetIds)
+    setState((current) => ({
+      ...current,
+      review: {
+        ...current.review,
+        assets: current.review.assets.map((asset) =>
+          updatedIds.has(asset.id)
+            ? {
+                ...asset,
+                tags: Array.from(new Set([...asset.tags, ...tags])).sort((left, right) => left.localeCompare(right, 'ja')),
+              }
+            : asset,
+        ),
+      },
+    }))
   }
 
   async function startScan() {
@@ -1779,16 +1862,22 @@ export function App() {
 
   async function applyReviewDecision() {
     if (!selectedReviewAsset || !selectedReviewPreset) return
+    const assetId = selectedReviewAsset.id
     setIsReviewSubmitting(true)
     setError(null)
     try {
-      const result = await api.applyReviewDecision(selectedReviewAsset.id, {
+      const result = await api.applyReviewDecision(assetId, {
         presetId: selectedReviewPreset.id,
         primaryThumbnailId:
           selectedReviewAssetDetail?.sceneThumbnails.find((thumbnail) => thumbnail.isPrimary)?.id ?? null,
       })
       setMessage(result.message)
-      await Promise.all([refreshCore(), loadReview(), loadJobs()])
+      removeReviewAssetsFromState([assetId])
+      if (selectedReviewAssetId === assetId) {
+        setSelectedReviewAssetId(null)
+        setSelectedReviewAssetDetail(null)
+      }
+      await Promise.all([refreshCore(), loadJobs()])
     } catch (nextError) {
       setError(nextError instanceof Error ? nextError.message : String(nextError))
     } finally {
@@ -1798,12 +1887,18 @@ export function App() {
 
   async function deferReviewAsset() {
     if (!selectedReviewAsset) return
+    const assetId = selectedReviewAsset.id
     setIsReviewSubmitting(true)
     setError(null)
     try {
-      const result = await api.deferReviewAsset(selectedReviewAsset.id)
+      const result = await api.deferReviewAsset(assetId)
       setMessage(result.message)
-      await Promise.all([refreshCore(), loadReview()])
+      removeReviewAssetsFromState([assetId])
+      if (selectedReviewAssetId === assetId) {
+        setSelectedReviewAssetId(null)
+        setSelectedReviewAssetDetail(null)
+      }
+      await refreshCore()
     } catch (nextError) {
       setError(nextError instanceof Error ? nextError.message : String(nextError))
     } finally {
@@ -1813,13 +1908,19 @@ export function App() {
 
   async function makePrimaryThumbnail(thumbnailId: string) {
     if (!selectedReviewAsset) return
+    const assetId = selectedReviewAsset.id
     setIsReviewSubmitting(true)
     setError(null)
     try {
-      const result = await api.selectPrimaryThumbnail(selectedReviewAsset.id, thumbnailId)
+      const result = await api.selectPrimaryThumbnail(assetId, thumbnailId)
       setMessage(result.message)
-      await reloadReviewSelection(selectedReviewAsset.id)
-      await refreshCore()
+      const detail = await api.assetDetail(assetId)
+      setSelectedReviewAssetDetail(detail)
+      patchReviewAsset(assetId, (asset) => ({
+        ...asset,
+        primaryThumbnailUrl: detail.primaryThumbnailUrl,
+        previewThumbnailUrls: previewUrlsFromDetail(detail),
+      }))
     } catch (nextError) {
       setError(nextError instanceof Error ? nextError.message : String(nextError))
     } finally {
@@ -1829,11 +1930,18 @@ export function App() {
 
   async function makeInboxPrimaryThumbnail(thumbnailId: string) {
     if (!selectedInboxAsset) return
+    const assetId = selectedInboxAsset.id
     setIsInboxSubmitting(true)
     try {
-      const result = await api.selectPrimaryThumbnail(selectedInboxAsset.id, thumbnailId)
+      const result = await api.selectPrimaryThumbnail(assetId, thumbnailId)
       setMessage(result.message)
-      await Promise.all([reloadInboxSelection(selectedInboxAsset.id), loadInbox()])
+      const detail = await api.assetDetail(assetId)
+      setSelectedAssetDetail(detail)
+      patchInboxAsset(assetId, (asset) => ({
+        ...asset,
+        primaryThumbnailUrl: detail.primaryThumbnailUrl,
+        previewThumbnailUrls: previewUrlsFromDetail(detail),
+      }))
     } catch (nextError) {
       setError(nextError instanceof Error ? nextError.message : String(nextError))
     } finally {
@@ -1843,13 +1951,19 @@ export function App() {
 
   async function toggleReviewThumbnailPin(thumbnailId: string) {
     if (!selectedReviewAsset) return
+    const assetId = selectedReviewAsset.id
     setIsReviewSubmitting(true)
     setError(null)
     try {
-      const result = await api.toggleThumbnailPin(selectedReviewAsset.id, thumbnailId)
+      const result = await api.toggleThumbnailPin(assetId, thumbnailId)
       setMessage(result.message)
-      await reloadReviewSelection(selectedReviewAsset.id)
-      await refreshCore()
+      const detail = await api.assetDetail(assetId)
+      setSelectedReviewAssetDetail(detail)
+      patchReviewAsset(assetId, (asset) => ({
+        ...asset,
+        primaryThumbnailUrl: detail.primaryThumbnailUrl,
+        previewThumbnailUrls: previewUrlsFromDetail(detail),
+      }))
     } catch (nextError) {
       setError(nextError instanceof Error ? nextError.message : String(nextError))
     } finally {
@@ -1859,11 +1973,18 @@ export function App() {
 
   async function toggleInboxThumbnailPin(thumbnailId: string) {
     if (!selectedInboxAsset) return
+    const assetId = selectedInboxAsset.id
     setIsInboxSubmitting(true)
     try {
-      const result = await api.toggleThumbnailPin(selectedInboxAsset.id, thumbnailId)
+      const result = await api.toggleThumbnailPin(assetId, thumbnailId)
       setMessage(result.message)
-      await reloadInboxSelection(selectedInboxAsset.id)
+      const detail = await api.assetDetail(assetId)
+      setSelectedAssetDetail(detail)
+      patchInboxAsset(assetId, (asset) => ({
+        ...asset,
+        primaryThumbnailUrl: detail.primaryThumbnailUrl,
+        previewThumbnailUrls: previewUrlsFromDetail(detail),
+      }))
     } catch (nextError) {
       setError(nextError instanceof Error ? nextError.message : String(nextError))
     } finally {
@@ -1873,11 +1994,18 @@ export function App() {
 
   async function regenerateInboxThumbnails() {
     if (!selectedInboxAsset) return
+    const assetId = selectedInboxAsset.id
     setIsInboxSubmitting(true)
     try {
-      const result = await api.regenerateNonPrimaryThumbnails(selectedInboxAsset.id)
+      const result = await api.regenerateNonPrimaryThumbnails(assetId)
       setMessage(result.message)
-      await Promise.all([reloadInboxSelection(selectedInboxAsset.id), loadInbox()])
+      const detail = await api.assetDetail(assetId)
+      setSelectedAssetDetail(detail)
+      patchInboxAsset(assetId, (asset) => ({
+        ...asset,
+        primaryThumbnailUrl: detail.primaryThumbnailUrl,
+        previewThumbnailUrls: previewUrlsFromDetail(detail),
+      }))
     } catch (nextError) {
       setError(nextError instanceof Error ? nextError.message : String(nextError))
     } finally {
@@ -1887,12 +2015,19 @@ export function App() {
 
   async function regenerateReviewThumbnails() {
     if (!selectedReviewAsset) return
+    const assetId = selectedReviewAsset.id
     setIsReviewSubmitting(true)
     setError(null)
     try {
-      const result = await api.regenerateNonPrimaryThumbnails(selectedReviewAsset.id)
+      const result = await api.regenerateNonPrimaryThumbnails(assetId)
       setMessage(result.message)
-      await Promise.all([reloadReviewSelection(selectedReviewAsset.id), loadReview(), refreshCore()])
+      const detail = await api.assetDetail(assetId)
+      setSelectedReviewAssetDetail(detail)
+      patchReviewAsset(assetId, (asset) => ({
+        ...asset,
+        primaryThumbnailUrl: detail.primaryThumbnailUrl,
+        previewThumbnailUrls: previewUrlsFromDetail(detail),
+      }))
     } catch (nextError) {
       setError(nextError instanceof Error ? nextError.message : String(nextError))
     } finally {
@@ -1902,15 +2037,22 @@ export function App() {
 
   async function captureInboxThumbnailAtCurrentTime() {
     if (!selectedInboxAsset) return
+    const assetId = selectedInboxAsset.id
     setIsInboxSubmitting(true)
     setError(null)
     try {
       const result = await api.generateThumbnailAtCurrent(
-        selectedInboxAsset.id,
+        assetId,
         Math.max(0, Math.floor(currentInboxPreviewSeconds)),
       )
       setMessage(result.message)
-      await Promise.all([reloadInboxSelection(selectedInboxAsset.id), loadInbox()])
+      const detail = await api.assetDetail(assetId)
+      setSelectedAssetDetail(detail)
+      patchInboxAsset(assetId, (asset) => ({
+        ...asset,
+        primaryThumbnailUrl: detail.primaryThumbnailUrl,
+        previewThumbnailUrls: previewUrlsFromDetail(detail),
+      }))
     } catch (nextError) {
       setError(nextError instanceof Error ? nextError.message : String(nextError))
     } finally {
@@ -1920,15 +2062,22 @@ export function App() {
 
   async function captureReviewThumbnailAtCurrentTime() {
     if (!selectedReviewAsset) return
+    const assetId = selectedReviewAsset.id
     setIsReviewSubmitting(true)
     setError(null)
     try {
       const result = await api.generateThumbnailAtCurrent(
-        selectedReviewAsset.id,
+        assetId,
         Math.max(0, Math.floor(currentReviewPreviewSeconds)),
       )
       setMessage(result.message)
-      await Promise.all([reloadReviewSelection(selectedReviewAsset.id), loadReview(), refreshCore()])
+      const detail = await api.assetDetail(assetId)
+      setSelectedReviewAssetDetail(detail)
+      patchReviewAsset(assetId, (asset) => ({
+        ...asset,
+        primaryThumbnailUrl: detail.primaryThumbnailUrl,
+        previewThumbnailUrls: previewUrlsFromDetail(detail),
+      }))
     } catch (nextError) {
       setError(nextError instanceof Error ? nextError.message : String(nextError))
     } finally {
@@ -1938,16 +2087,82 @@ export function App() {
 
   async function updateInboxRating(rating: number | null) {
     if (!selectedInboxAsset) return
+    const assetId = selectedInboxAsset.id
     setIsInboxSubmitting(true)
     setError(null)
     try {
-      const result = await api.updateAssetRating(selectedInboxAsset.id, rating)
+      const result = await api.updateAssetRating(assetId, rating)
       setMessage(result.message)
-      await Promise.all([reloadInboxSelection(selectedInboxAsset.id), loadInbox()])
+      patchInboxAsset(assetId, (asset) => ({ ...asset, rating }))
+      setSelectedAssetDetail((current) => (current && current.assetId === assetId ? { ...current, rating } : current))
     } catch (nextError) {
       setError(nextError instanceof Error ? nextError.message : String(nextError))
     } finally {
       setIsInboxSubmitting(false)
+    }
+  }
+
+  async function deleteInboxAssets(assetIds: string[]) {
+    if (assetIds.length === 0) return
+    const confirmed = window.confirm(
+      assetIds.length === 1
+        ? 'Delete this asset from the app list? The file stays on disk and the asset will be hidden.'
+        : `Delete ${assetIds.length} assets from the app list? Files stay on disk and the assets will be hidden.`,
+    )
+    if (!confirmed) return
+
+    setIsInboxSubmitting(true)
+    setError(null)
+    try {
+      const results = await Promise.all(assetIds.map((assetId) => api.deleteAsset(assetId)))
+      setMessage(results.at(-1)?.message ?? 'Asset deleted')
+      setSelectedInboxAssetIds((current) => {
+        const next = new Set(current)
+        assetIds.forEach((assetId) => next.delete(assetId))
+        return next
+      })
+      removeInboxAssetsFromState(assetIds)
+      if (selectedInboxAssetId && assetIds.includes(selectedInboxAssetId)) {
+        setSelectedInboxAssetId(null)
+        setSelectedAssetDetail(null)
+      }
+      await refreshCore()
+    } catch (nextError) {
+      setError(nextError instanceof Error ? nextError.message : String(nextError))
+    } finally {
+      setIsInboxSubmitting(false)
+    }
+  }
+
+  async function deleteReviewAssets(assetIds: string[]) {
+    if (assetIds.length === 0) return
+    const confirmed = window.confirm(
+      assetIds.length === 1
+        ? 'Delete this asset from the app list? The file stays on disk and the asset will be hidden.'
+        : `Delete ${assetIds.length} assets from the app list? Files stay on disk and the assets will be hidden.`,
+    )
+    if (!confirmed) return
+
+    setIsReviewSubmitting(true)
+    setError(null)
+    try {
+      const results = await Promise.all(assetIds.map((assetId) => api.deleteAsset(assetId)))
+      setMessage(results.at(-1)?.message ?? 'Asset deleted')
+      setSelectedReviewAssetIds((current) => {
+        const next = new Set(current)
+        assetIds.forEach((assetId) => next.delete(assetId))
+        return next
+      })
+      removeReviewAssetsFromState(assetIds)
+      if (selectedReviewAssetId && assetIds.includes(selectedReviewAssetId)) {
+        setSelectedReviewAssetId(null)
+        setSelectedReviewAssetDetail(null)
+      }
+      await refreshCore()
+    } catch (nextError) {
+      setError(nextError instanceof Error ? nextError.message : String(nextError))
+    } finally {
+      setIsReviewSubmitting(false)
     }
   }
 
@@ -1959,18 +2174,28 @@ export function App() {
     if (selectedInboxAssetIds.size === 0 || tags.length === 0) {
       return
     }
+    const assetCount = selectedInboxAssetIds.size
+    const confirmed = window.confirm(
+      `Apply ${tags.length} tag(s) to ${assetCount} selected asset(s)?\n\nTags: ${tags.join(', ')}`,
+    )
+    if (!confirmed) return
     setIsInboxSubmitting(true)
     setError(null)
     try {
       const result = await api.updateAssetTagsBulk(Array.from(selectedInboxAssetIds), tags)
       setMessage(result.message)
       setBulkInboxTags('')
-      await Promise.all([
-        loadInbox(),
-        selectedInboxAssetId && selectedInboxAssetIds.has(selectedInboxAssetId)
-          ? reloadInboxSelection(selectedInboxAssetId)
-          : Promise.resolve(),
-      ])
+      patchInboxAssetsTags(Array.from(selectedInboxAssetIds), tags)
+      if (selectedInboxAssetId && selectedInboxAssetIds.has(selectedInboxAssetId)) {
+        setSelectedAssetDetail((current) =>
+          current && current.assetId === selectedInboxAssetId
+            ? {
+                ...current,
+                tags: Array.from(new Set([...current.tags, ...tags])).sort((left, right) => left.localeCompare(right, 'ja')),
+              }
+            : current,
+        )
+      }
     } catch (nextError) {
       setError(nextError instanceof Error ? nextError.message : String(nextError))
     } finally {
@@ -1986,18 +2211,28 @@ export function App() {
     if (selectedReviewAssetIds.size === 0 || tags.length === 0) {
       return
     }
+    const assetCount = selectedReviewAssetIds.size
+    const confirmed = window.confirm(
+      `Apply ${tags.length} tag(s) to ${assetCount} selected asset(s)?\n\nTags: ${tags.join(', ')}`,
+    )
+    if (!confirmed) return
     setIsReviewSubmitting(true)
     setError(null)
     try {
       const result = await api.updateAssetTagsBulk(Array.from(selectedReviewAssetIds), tags)
       setMessage(result.message)
       setBulkReviewTags('')
-      await Promise.all([
-        loadReview(),
-        selectedReviewAssetId && selectedReviewAssetIds.has(selectedReviewAssetId)
-          ? reloadReviewSelection(selectedReviewAssetId)
-          : Promise.resolve(),
-      ])
+      patchReviewAssetsTags(Array.from(selectedReviewAssetIds), tags)
+      if (selectedReviewAssetId && selectedReviewAssetIds.has(selectedReviewAssetId)) {
+        setSelectedReviewAssetDetail((current) =>
+          current && current.assetId === selectedReviewAssetId
+            ? {
+                ...current,
+                tags: Array.from(new Set([...current.tags, ...tags])).sort((left, right) => left.localeCompare(right, 'ja')),
+              }
+            : current,
+        )
+      }
     } catch (nextError) {
       setError(nextError instanceof Error ? nextError.message : String(nextError))
     } finally {
@@ -2037,6 +2272,25 @@ export function App() {
   function updateReviewPageSize(limit: number) {
     setState((current) => ({ ...current, review: { ...current.review, limit, offset: 0 } }))
     void loadReview(0, limit)
+  }
+
+  function triggerInboxRandom() {
+    const nextNonce = Date.now()
+    setInboxRandomNonce(nextNonce)
+    setSelectedInboxAssetId(null)
+    setSelectedAssetDetail(null)
+    setInboxViewOptions((current) => ({ ...current, sort: 'random' }))
+    inboxRequestKeyRef.current = null
+    void loadInbox(0, state.inbox.limit, { ...inboxViewOptions, search: deferredInboxSearch, sort: 'random' }, { force: true, randomNonce: nextNonce })
+  }
+
+  function triggerReviewRandom() {
+    const nextNonce = Date.now()
+    setReviewRandomNonce(nextNonce)
+    setSelectedReviewAssetId(null)
+    setSelectedReviewAssetDetail(null)
+    setReviewViewOptions((current) => ({ ...current, sort: 'random' }))
+    void loadReview(0, state.review.limit, { ...reviewViewOptions, search: deferredReviewSearch, sort: 'random' }, { randomNonce: nextNonce })
   }
 
   function beginCreateStorageRoot() {
@@ -2276,7 +2530,7 @@ export function App() {
 
   function activeViewChips(value: AssetListViewOptions) {
     return [
-      value.sort !== 'importedAtDesc' ? `Sort: ${value.sort}` : null,
+      value.sort === 'random' ? 'Sort: Random' : value.sort !== 'importedAtDesc' ? `Sort: ${value.sort}` : null,
       value.sourceName ? `Source: ${value.sourceName}` : null,
       value.tag ? `Tag: ${value.tag}` : null,
       value.reviewStatus ? `Review: ${value.reviewStatus}` : null,
@@ -2800,10 +3054,10 @@ export function App() {
                 <label className="search-input">
                   <Search aria-hidden="true" />
                   <input
-                    value={inboxViewOptions.search}
-                    onChange={(event) => updateInboxViewOptions('search', event.target.value)}
-                    placeholder="Search title, path, or source"
-                  />
+                  value={inboxViewOptions.search}
+                  onChange={(event) => updateInboxViewOptions('search', event.target.value)}
+                  placeholder="Search title, path, or source (^prefix = filename starts with)"
+                />
                 </label>
                 <div className="view-mode-toggle" role="group" aria-label="Inbox view mode">
                   <button
@@ -2829,6 +3083,17 @@ export function App() {
                     </span>
                   </button>
                 </div>
+                <button
+                  type="button"
+                  className={`secondary-button button-with-icon ${inboxViewOptions.sort === 'random' ? 'is-active' : ''}`}
+                  onClick={triggerInboxRandom}
+                  title={inboxViewOptions.sort === 'random' ? 'Refresh random order' : 'Random order'}
+                >
+                  <span className="button-icon">
+                    <Shuffle aria-hidden="true" />
+                  </span>
+                  <span>{inboxViewOptions.sort === 'random' ? 'Refresh random' : 'Random'}</span>
+                </button>
                 <button
                   type="button"
                   className={`secondary-button ${isInboxSelectionMode ? 'is-active' : ''}`}
@@ -2864,6 +3129,17 @@ export function App() {
                   />
                   <button type="button" onClick={() => void applyBulkInboxTags()} disabled={isInboxSubmitting}>
                     Apply tags
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary-button destructive-button button-with-icon"
+                    onClick={() => void deleteInboxAssets(Array.from(selectedInboxAssetIds))}
+                    disabled={isInboxSubmitting}
+                  >
+                    <span className="button-icon">
+                      <Trash2 aria-hidden="true" />
+                    </span>
+                    <span>Delete selected</span>
                   </button>
                   <button
                     type="button"
@@ -2965,6 +3241,7 @@ export function App() {
                                 path: selectedAssetDetail.path,
                                 videoUrl: selectedAssetDetail.videoUrl,
                                 primaryThumbnailUrl: selectedAssetDetail.primaryThumbnailUrl,
+                                duration: selectedAssetDetail.duration,
                               }}
                               onCurrentTimeChange={setCurrentInboxPreviewSeconds}
                             />
@@ -3002,12 +3279,28 @@ export function App() {
                                 <PanelRightClose aria-hidden="true" />
                               </span>
                             </button>
+                            <button
+                              type="button"
+                              className="secondary-button destructive-button button-with-icon"
+                              onClick={() => void deleteInboxAssets([selectedInboxAsset.id])}
+                              disabled={isInboxSubmitting}
+                              title="Delete asset"
+                            >
+                              <span className="button-icon">
+                                <Trash2 aria-hidden="true" />
+                              </span>
+                              <span>Delete</span>
+                            </button>
                           </div>
                           <p className="asset-path">{selectedAssetDetail.path}</p>
                           <p className="muted">
                             {selectedAssetDetail.sourceName ?? '-'} / {formatBytes(selectedAssetDetail.fileSizeBytes)}
                           </p>
-                          {selectedAssetDetail.seriesName ? <p className="muted">Series: {selectedAssetDetail.seriesName}</p> : null}
+                          {selectedAssetDetail.seriesName ? (
+                            <p className="muted text-ellipsis" title={selectedAssetDetail.seriesName}>
+                              Series: {selectedAssetDetail.seriesName}
+                            </p>
+                          ) : null}
                           {selectedAssetDetail.tags.length ? (
                             <div className="tag-row">
                               {selectedAssetDetail.tags.map((tag) => (
@@ -3129,12 +3422,12 @@ export function App() {
                 <input
                   value={reviewViewOptions.search}
                   onChange={(event) => updateReviewViewOptions('search', event.target.value)}
-                  placeholder="Search title, path, or source"
+                  placeholder="Search title, path, or source (^prefix = filename starts with)"
                 />
               </label>
-              <div className="view-mode-toggle" role="group" aria-label="Review view mode">
-                <button
-                  type="button"
+                <div className="view-mode-toggle" role="group" aria-label="Review view mode">
+                  <button
+                    type="button"
                   className={`secondary-button icon-only-button ${reviewViewMode === 'list' ? 'is-active' : ''}`}
                   onClick={() => setReviewViewMode('list')}
                   aria-label="List view"
@@ -3152,14 +3445,25 @@ export function App() {
                   title="Grid view"
                 >
                   <span className="button-icon">
-                    <Grid2x2 aria-hidden="true" />
+                      <Grid2x2 aria-hidden="true" />
+                    </span>
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  className={`secondary-button button-with-icon ${reviewViewOptions.sort === 'random' ? 'is-active' : ''}`}
+                  onClick={triggerReviewRandom}
+                  title={reviewViewOptions.sort === 'random' ? 'Refresh random order' : 'Random order'}
+                >
+                  <span className="button-icon">
+                    <Shuffle aria-hidden="true" />
                   </span>
+                  <span>{reviewViewOptions.sort === 'random' ? 'Refresh random' : 'Random'}</span>
                 </button>
-              </div>
-              <button
-                type="button"
-                className={`secondary-button ${isReviewSelectionMode ? 'is-active' : ''}`}
-                onClick={() => setIsReviewSelectionMode((current) => !current)}
+                <button
+                  type="button"
+                  className={`secondary-button ${isReviewSelectionMode ? 'is-active' : ''}`}
+                  onClick={() => setIsReviewSelectionMode((current) => !current)}
               >
                 {isReviewSelectionMode ? 'Done selecting' : 'Select'}
               </button>
@@ -3191,6 +3495,17 @@ export function App() {
                 />
                 <button type="button" onClick={() => void applyBulkReviewTags()} disabled={isReviewSubmitting}>
                   Apply tags
+                </button>
+                <button
+                  type="button"
+                  className="secondary-button destructive-button button-with-icon"
+                  onClick={() => void deleteReviewAssets(Array.from(selectedReviewAssetIds))}
+                  disabled={isReviewSubmitting}
+                >
+                  <span className="button-icon">
+                    <Trash2 aria-hidden="true" />
+                  </span>
+                  <span>Delete selected</span>
                 </button>
                 <button
                   type="button"
@@ -3292,6 +3607,7 @@ export function App() {
                                 path: selectedReviewAssetDetail.path,
                                 videoUrl: selectedReviewAssetDetail.videoUrl,
                                 primaryThumbnailUrl: selectedReviewAssetDetail.primaryThumbnailUrl,
+                                duration: selectedReviewAssetDetail.duration,
                               }}
                               onCurrentTimeChange={setCurrentReviewPreviewSeconds}
                             />
@@ -3329,10 +3645,26 @@ export function App() {
                                 <PanelRightClose aria-hidden="true" />
                               </span>
                             </button>
+                            <button
+                              type="button"
+                              className="secondary-button destructive-button button-with-icon"
+                              onClick={() => void deleteReviewAssets([selectedReviewAsset.id])}
+                              disabled={isReviewSubmitting}
+                              title="Delete asset"
+                            >
+                              <span className="button-icon">
+                                <Trash2 aria-hidden="true" />
+                              </span>
+                              <span>Delete</span>
+                            </button>
                           </div>
                           <p className="asset-path">{selectedReviewAssetDetail.path}</p>
                           <p className="muted">{selectedReviewAssetDetail.sourceName ?? '-'}</p>
-                          {selectedReviewAssetDetail.seriesName ? <p className="muted">Series: {selectedReviewAssetDetail.seriesName}</p> : null}
+                          {selectedReviewAssetDetail.seriesName ? (
+                            <p className="muted text-ellipsis" title={selectedReviewAssetDetail.seriesName}>
+                              Series: {selectedReviewAssetDetail.seriesName}
+                            </p>
+                          ) : null}
                           {selectedReviewAssetDetail.tags.length ? (
                             <div className="tag-row">
                               {selectedReviewAssetDetail.tags.map((tag) => (
