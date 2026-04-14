@@ -497,13 +497,16 @@ struct DownloadState {
 enum WorkerMode {
     Scan,
     Media,
+    Organization,
     RegenerateThumbnails { asset_id: String },
+    GenerateThumbnailAt { asset_id: String, time_seconds: u64 },
 }
 
 fn parse_worker_mode_args() -> Result<Option<(WorkerMode, PathBuf)>, String> {
     let mut worker_mode = None;
     let mut app_data_dir = None;
     let mut asset_id = None;
+    let mut time_seconds = None;
     let mut args = env::args().skip(1);
 
     while let Some(arg) = args.next() {
@@ -515,8 +518,13 @@ fn parse_worker_mode_args() -> Result<Option<(WorkerMode, PathBuf)>, String> {
                 worker_mode = Some(match value.as_str() {
                     "scan" => WorkerMode::Scan,
                     "media" => WorkerMode::Media,
+                    "organization" => WorkerMode::Organization,
                     "regenerate-thumbnails" => WorkerMode::RegenerateThumbnails {
                         asset_id: String::new(),
+                    },
+                    "thumbnail-at" => WorkerMode::GenerateThumbnailAt {
+                        asset_id: String::new(),
+                        time_seconds: 0,
                     },
                     _ => return Err(format!("unsupported worker mode: {value}")),
                 });
@@ -533,6 +541,15 @@ fn parse_worker_mode_args() -> Result<Option<(WorkerMode, PathBuf)>, String> {
                 };
                 asset_id = Some(value);
             }
+            "--time-seconds" => {
+                let Some(value) = args.next() else {
+                    return Err("missing value for --time-seconds".into());
+                };
+                let parsed = value
+                    .parse::<u64>()
+                    .map_err(|error| format!("invalid --time-seconds: {error}"))?;
+                time_seconds = Some(parsed);
+            }
             _ => {}
         }
     }
@@ -543,6 +560,18 @@ fn parse_worker_mode_args() -> Result<Option<(WorkerMode, PathBuf)>, String> {
                 return Err("missing --asset-id for regenerate-thumbnails mode".into());
             };
             Some(WorkerMode::RegenerateThumbnails { asset_id })
+        }
+        Some(WorkerMode::GenerateThumbnailAt { .. }) => {
+            let Some(asset_id) = asset_id else {
+                return Err("missing --asset-id for thumbnail-at mode".into());
+            };
+            let Some(time_seconds) = time_seconds else {
+                return Err("missing --time-seconds for thumbnail-at mode".into());
+            };
+            Some(WorkerMode::GenerateThumbnailAt {
+                asset_id,
+                time_seconds,
+            })
         }
         other => other,
     };
@@ -1215,11 +1244,25 @@ fn run_worker_mode(mode: WorkerMode, app_data_dir: PathBuf) -> Result<(), String
         WorkerMode::Media => {
             process_media_enrichment_queue_internal(&context.database, &context.app_data_dir)?;
         }
+        WorkerMode::Organization => {
+            run_pending_jobs_internal(&context.database)?;
+        }
         WorkerMode::RegenerateThumbnails { asset_id } => {
             regenerate_non_primary_thumbnails_random_internal(
                 &context.database,
                 &context.app_data_dir,
                 &asset_id,
+            )?;
+        }
+        WorkerMode::GenerateThumbnailAt {
+            asset_id,
+            time_seconds,
+        } => {
+            generate_thumbnail_at_internal(
+                &context.database,
+                &context.app_data_dir,
+                &asset_id,
+                time_seconds,
             )?;
         }
     }
@@ -1241,7 +1284,9 @@ fn spawn_worker_process(
     let mode_arg = match mode {
         WorkerMode::Scan => "scan",
         WorkerMode::Media => "media",
+        WorkerMode::Organization => "organization",
         WorkerMode::RegenerateThumbnails { .. } => "regenerate-thumbnails",
+        WorkerMode::GenerateThumbnailAt { .. } => "thumbnail-at",
     };
 
     let mut child = Command::new(executable_path)
@@ -1251,6 +1296,19 @@ fn spawn_worker_process(
             "--app-data-dir",
             &app_data_dir.to_string_lossy(),
         ])
+        .args(match &mode {
+            WorkerMode::RegenerateThumbnails { asset_id } => vec!["--asset-id".into(), asset_id.clone()],
+            WorkerMode::GenerateThumbnailAt {
+                asset_id,
+                time_seconds,
+            } => vec![
+                "--asset-id".into(),
+                asset_id.clone(),
+                "--time-seconds".into(),
+                time_seconds.to_string(),
+            ],
+            _ => Vec::new(),
+        })
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1272,7 +1330,11 @@ fn spawn_worker_process(
         message: match mode {
             WorkerMode::Scan => "Started scan".into(),
             WorkerMode::Media => "Started media processing".into(),
+            WorkerMode::Organization => "Started organization processing".into(),
             WorkerMode::RegenerateThumbnails { .. } => "Started thumbnail regeneration".into(),
+            WorkerMode::GenerateThumbnailAt { .. } => {
+                "Started thumbnail generation at current time".into()
+            }
         },
     })
 }
@@ -1783,7 +1845,7 @@ fn generate_thumbnail_set(
             .copied()
             .unwrap_or(1_000)
     });
-    let primary_output_path = thumbnail_dir.join("primary.jpg");
+    let primary_output_path = thumbnail_dir.join("primary.png");
     let primary_request = ThumbnailRequest {
         input_path: video_path.to_path_buf(),
         output_path: primary_output_path.clone(),
@@ -1801,7 +1863,7 @@ fn generate_thumbnail_set(
 
     let positions_ms = scene_positions_excluding_primary(duration_ms, 4, primary_position_ms);
     for (index, position_ms) in positions_ms.into_iter().enumerate() {
-        let output_path = thumbnail_dir.join(format!("scene-{:02}.jpg", index + 1));
+        let output_path = thumbnail_dir.join(format!("scene-{:02}.png", index + 1));
         let request = ThumbnailRequest {
             input_path: video_path.to_path_buf(),
             output_path: output_path.clone(),
@@ -1847,7 +1909,7 @@ fn rebuild_non_primary_thumbnail_set(
     thumbnails.push(primary_thumbnail);
 
     for (index, position_ms) in random_positions.into_iter().enumerate() {
-        let output_path = thumbnail_dir.join(format!("scene-random-{:02}.jpg", index + 1));
+        let output_path = thumbnail_dir.join(format!("scene-random-{:02}.png", index + 1));
         let request = ThumbnailRequest {
             input_path: video_path.to_path_buf(),
             output_path: output_path.clone(),
@@ -2464,22 +2526,22 @@ fn process_media_enrichment_queue_internal(
 
     let mut processed = 0usize;
     let mut failed = 0usize;
-
-    let now = now_epoch_ms();
     let mut jobs_by_worker = vec![Vec::new(); runtime_tuning.media_concurrency.min(queued_jobs.len()).max(1)];
     let worker_count = jobs_by_worker.len();
-    for (index, mut job) in queued_jobs.into_iter().enumerate() {
-        job.status = MediaEnrichmentJobStatus::Running;
-        job.started_at_epoch_ms = Some(now + index as u64);
-        database
-            .upsert_media_enrichment_job(&job)
-            .map_err(|error| format!("failed to mark media job running: {error}"))?;
+    for (index, job) in queued_jobs.into_iter().enumerate() {
         let worker_index = index % worker_count;
         jobs_by_worker[worker_index].push(job);
     }
 
     if jobs_by_worker.len() == 1 {
         for mut job in jobs_by_worker.into_iter().flatten() {
+            job.status = MediaEnrichmentJobStatus::Running;
+            job.started_at_epoch_ms = Some(now_epoch_ms());
+            job.completed_at_epoch_ms = None;
+            job.error_message = None;
+            database
+                .upsert_media_enrichment_job(&job)
+                .map_err(|error| format!("failed to mark media job running: {error}"))?;
             match regenerate_asset_media_internal(database, app_data_dir, &job.asset_id.0) {
                 Ok(_) => {
                     job.status = MediaEnrichmentJobStatus::Succeeded;
@@ -2512,6 +2574,13 @@ fn process_media_enrichment_queue_internal(
                     let mut processed = 0usize;
                     let mut failed = 0usize;
                     for mut job in jobs {
+                        job.status = MediaEnrichmentJobStatus::Running;
+                        job.started_at_epoch_ms = Some(now_epoch_ms());
+                        job.completed_at_epoch_ms = None;
+                        job.error_message = None;
+                        database
+                            .upsert_media_enrichment_job(&job)
+                            .map_err(|error| format!("failed to mark media job running: {error}"))?;
                         match regenerate_asset_media_internal(&database, &app_data_dir, &job.asset_id.0) {
                             Ok(_) => {
                                 job.status = MediaEnrichmentJobStatus::Succeeded;
@@ -2608,7 +2677,7 @@ fn generate_thumbnail_at_internal(
         .map_err(|error| format!("failed to create thumbnail dir: {error}"))?;
 
     let position_ms = time_seconds.saturating_mul(1000);
-    let output_path = thumbnail_dir.join(format!("custom-{}.jpg", position_ms));
+    let output_path = thumbnail_dir.join(format!("custom-{}.png", position_ms));
     let request = ThumbnailRequest {
         input_path: primary_instance.path.clone(),
         output_path: output_path.clone(),

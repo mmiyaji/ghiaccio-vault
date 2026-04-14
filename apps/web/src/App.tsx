@@ -1,8 +1,9 @@
-import { useDeferredValue, useEffect, useRef, useState, type CSSProperties } from 'react'
+import { useDeferredValue, useEffect, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent } from 'react'
 import flvjs from 'flv.js'
 import {
   Funnel,
   CalendarRange,
+  Camera,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -10,14 +11,17 @@ import {
   Inbox,
   LayoutDashboard,
   ListChecks,
+  List,
   Moon,
+  Pin,
   PanelRightClose,
   PanelRightOpen,
-  X,
   RefreshCw,
   Search,
+  Star,
   Sun,
   Video,
+  Grid2x2,
 } from 'lucide-react'
 import {
   api,
@@ -30,6 +34,7 @@ import {
   type InboxAsset,
   type JobsResponse,
   type PagedAssetResponse,
+  type SceneThumbnail,
   type StorageConfigurationResponse,
   type VersionResponse,
 } from './api'
@@ -39,11 +44,15 @@ type Section = 'overview' | 'inbox' | 'review' | 'storage' | 'jobs'
 type AssetListViewOptions = {
   search: string
   sort: string
+  sourceName: string
+  tag: string
   reviewStatus: string
   metadataStatus: string
   thumbnailStatus: string
   mediaHealthStatus: string
 }
+
+type AssetViewMode = 'list' | 'grid'
 
 type LoadState = {
   health: HealthResponse | null
@@ -74,6 +83,42 @@ type MediaProgressSample = {
   succeeded: number
 }
 
+const INBOX_VIEW_OPTIONS_KEY = 'ghiaccio-inbox-view-options'
+const REVIEW_VIEW_OPTIONS_KEY = 'ghiaccio-review-view-options'
+const INBOX_PAGE_SIZE_KEY = 'ghiaccio-inbox-page-size'
+const REVIEW_PAGE_SIZE_KEY = 'ghiaccio-review-page-size'
+
+function defaultAssetListViewOptions(): AssetListViewOptions {
+  return {
+    search: '',
+    sort: 'importedAtDesc',
+    sourceName: '',
+    tag: '',
+    reviewStatus: '',
+    metadataStatus: '',
+    thumbnailStatus: '',
+    mediaHealthStatus: '',
+  }
+}
+
+function loadSessionJson<T>(key: string, fallback: T): T {
+  if (typeof window === 'undefined') return fallback
+  try {
+    const raw = window.sessionStorage.getItem(key)
+    if (!raw) return fallback
+    return { ...fallback, ...JSON.parse(raw) }
+  } catch {
+    return fallback
+  }
+}
+
+function loadSessionNumber(key: string, fallback: number) {
+  if (typeof window === 'undefined') return fallback
+  const raw = window.sessionStorage.getItem(key)
+  const parsed = raw ? Number(raw) : Number.NaN
+  return Number.isFinite(parsed) ? parsed : fallback
+}
+
 const initialState: LoadState = {
   health: null,
   version: null,
@@ -84,8 +129,8 @@ const initialState: LoadState = {
   jobs: null,
 }
 
-function formatCount(value: number) {
-  return value.toLocaleString('ja-JP')
+function formatCount(value: number | null | undefined) {
+  return (value ?? 0).toLocaleString('ja-JP')
 }
 
 function formatBytes(value: number | null) {
@@ -241,10 +286,43 @@ function AssetThumbnail({ asset, compact = false }: { asset: InboxAsset; compact
   )
 }
 
+function RatingStars({
+  value,
+  disabled,
+  onChange,
+}: {
+  value: number | null
+  disabled?: boolean
+  onChange: (rating: number | null) => void
+}) {
+  return (
+    <div className="rating-stars" role="group" aria-label="Favorite rating">
+      {[1, 2, 3, 4, 5].map((rating) => {
+        const active = (value ?? 0) >= rating
+        return (
+          <button
+            key={rating}
+            type="button"
+            className={`rating-star ${active ? 'is-active' : ''}`}
+            onClick={() => onChange(value === rating ? null : rating)}
+            disabled={disabled}
+            aria-label={`Set favorite rating to ${rating}`}
+            title={`Set favorite rating to ${rating}`}
+          >
+            <Star aria-hidden="true" />
+          </button>
+        )
+      })}
+    </div>
+  )
+}
+
 function AssetVideoPreview({
   asset,
+  onCurrentTimeChange,
 }: {
   asset: { title: string; path: string; videoUrl: string | null; primaryThumbnailUrl: string | null }
+  onCurrentTimeChange?: (seconds: number) => void
 }) {
   const src = resolveApiUrl(asset.videoUrl)
   const poster = resolveApiUrl(asset.primaryThumbnailUrl)
@@ -255,7 +333,8 @@ function AssetVideoPreview({
 
   useEffect(() => {
     setIsActivated(false)
-  }, [asset.path, asset.videoUrl])
+    onCurrentTimeChange?.(0)
+  }, [asset.path, asset.videoUrl, onCurrentTimeChange])
 
   useEffect(() => {
     if (!isActivated || !isFlv || !source || !videoRef.current) {
@@ -353,6 +432,7 @@ function AssetVideoPreview({
       playsInline
       poster={poster ?? undefined}
       src={isFlv ? undefined : source.src}
+      onTimeUpdate={(event) => onCurrentTimeChange?.(event.currentTarget.currentTime)}
     />
   )
 }
@@ -416,28 +496,199 @@ function AssetRow({
   asset,
   selected,
   onSelect,
+  mode = 'list',
+  selectionMode = false,
+  checked = false,
+  onCheckedChange,
 }: {
   asset: InboxAsset
   selected: boolean
   onSelect: () => void
+  mode?: AssetViewMode
+  selectionMode?: boolean
+  checked?: boolean
+  onCheckedChange?: (checked: boolean) => void
 }) {
+  const previewImages = asset.previewThumbnailUrls
+    .map((path) => resolveApiUrl(path))
+    .filter((value): value is string => Boolean(value))
+    .slice(0, 6)
+
   return (
-    <button
-      type="button"
-      className={`asset-list-row ${selected ? 'selected' : ''}`}
+    <div
+      className={`asset-list-row asset-list-row--${mode} ${selectionMode ? 'asset-list-row--selecting' : ''} ${selected ? 'selected' : ''}`}
+      role="button"
+      tabIndex={0}
       onClick={onSelect}
+      onKeyDown={(event) => {
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault()
+          onSelect()
+        }
+      }}
     >
-      <AssetThumbnail asset={asset} compact />
+      {selectionMode ? (
+        <label
+          className="asset-list-row__checkbox"
+          onClick={(event) => event.stopPropagation()}
+          onKeyDown={(event) => event.stopPropagation()}
+        >
+          <input
+            type="checkbox"
+            checked={checked}
+            onChange={(event) => onCheckedChange?.(event.target.checked)}
+            aria-label={`Select ${asset.title}`}
+          />
+        </label>
+      ) : null}
+      <div className={`asset-list-row__thumbs asset-list-row__thumbs--${mode}`}>
+        {mode === 'grid' ? (
+          <AssetThumbnail asset={asset} compact={false} />
+        ) : previewImages.length ? (
+          previewImages.map((src, index) => (
+            <img
+              key={`${asset.id}-${index}`}
+              className={`asset-thumb asset-thumb--compact asset-thumb-stack asset-thumb-stack--${index}`}
+              src={src}
+              alt={asset.title}
+              loading="lazy"
+            />
+          ))
+        ) : (
+          <AssetThumbnail asset={asset} compact />
+        )}
+      </div>
       <div className="asset-list-row__body">
         <strong>{asset.title}</strong>
+        {asset.seriesName ? <span className="asset-series">{asset.seriesName}</span> : null}
         <span>{asset.sourceName ?? '-'}</span>
         <span>{asset.importedAt}</span>
       </div>
       <div className="asset-list-row__meta">
+        {asset.duplicateCount > 0 ? <span className="pill pill--warning">Dup {asset.duplicateCount}</span> : null}
+        {asset.rating ? <span className="pill">★ {asset.rating}</span> : null}
+        {asset.tags.slice(0, 2).map((tag) => (
+          <span key={tag} className="pill">
+            #{tag}
+          </span>
+        ))}
         <span>{asset.reviewStatus}</span>
         <span>{asset.metadataStatus}</span>
       </div>
-    </button>
+    </div>
+  )
+}
+
+function SceneThumbnailStrip({
+  thumbnails,
+  busy,
+  onMakePrimary,
+  onTogglePin,
+  onRegenerate,
+  onCaptureCurrentFrame,
+  canCaptureCurrentFrame,
+}: {
+  thumbnails: SceneThumbnail[]
+  busy: boolean
+  onMakePrimary: (thumbnailId: string) => void
+  onTogglePin: (thumbnailId: string) => void
+  onRegenerate: () => void
+  onCaptureCurrentFrame: () => void
+  canCaptureCurrentFrame: boolean
+}) {
+  return (
+    <div className="thumbnail-strip-section">
+      <div className="thumbnail-strip__header">
+        <div>
+          <span className="panel-kicker">THUMBNAILS</span>
+          <p className="muted">Promote, pin, regenerate, or capture the current playback frame.</p>
+        </div>
+        <div className="thumbnail-strip__actions">
+          <button
+            type="button"
+            className="secondary-button icon-only-button"
+            onClick={onCaptureCurrentFrame}
+            disabled={busy || !canCaptureCurrentFrame}
+            aria-label="Generate thumbnail at current playback time"
+            title="Generate thumbnail at current playback time"
+          >
+            <span className="button-icon">
+              <Camera aria-hidden="true" />
+            </span>
+          </button>
+          <button
+            type="button"
+            className="secondary-button icon-only-button"
+            onClick={onRegenerate}
+            disabled={busy}
+            aria-label="Regenerate non-primary thumbnails"
+            title="Regenerate non-primary thumbnails"
+          >
+            <span className="button-icon">
+              <RefreshCw aria-hidden="true" />
+            </span>
+          </button>
+        </div>
+      </div>
+      <div className="thumbnail-strip">
+        {thumbnails.map((thumbnail) => (
+          <figure
+            key={thumbnail.id}
+            className={`scene-thumb ${thumbnail.isPrimary ? 'scene-thumb--primary' : ''}`}
+          >
+            <div className="scene-thumb__media">
+              <button
+                type="button"
+                className="scene-thumb__button"
+                onClick={() => onMakePrimary(thumbnail.id)}
+                disabled={busy}
+              >
+                <img
+                  src={resolveApiUrl(thumbnail.imageUrl) ?? undefined}
+                  alt={thumbnail.id}
+                  loading="lazy"
+                />
+              </button>
+              <div className="scene-thumb__overlay">
+                <button
+                  type="button"
+                  className={`ghost-button ghost-button--overlay icon-only-button ${thumbnail.isPrimary ? 'active' : ''}`}
+                  onClick={() => onMakePrimary(thumbnail.id)}
+                  disabled={busy}
+                  aria-label={thumbnail.isPrimary ? 'Primary thumbnail' : 'Make primary thumbnail'}
+                  title={thumbnail.isPrimary ? 'Primary thumbnail' : 'Make primary thumbnail'}
+                >
+                  <span className="button-icon">
+                    <Star aria-hidden="true" />
+                  </span>
+                </button>
+                {!thumbnail.isPrimary ? (
+                  <button
+                    type="button"
+                    className={`ghost-button ghost-button--overlay icon-only-button ${thumbnail.pinned ? 'active' : ''}`}
+                    onClick={() => onTogglePin(thumbnail.id)}
+                    disabled={busy}
+                    aria-label={thumbnail.pinned ? 'Unpin thumbnail' : 'Pin thumbnail'}
+                    title={thumbnail.pinned ? 'Unpin thumbnail' : 'Pin thumbnail'}
+                  >
+                    <span className="button-icon">
+                      <Pin aria-hidden="true" />
+                    </span>
+                  </button>
+                ) : null}
+              </div>
+            </div>
+            <figcaption>
+              <strong>{formatTimecode(thumbnail.timeMs)}</strong>
+              <span>
+                {thumbnail.isPrimary ? 'Primary' : thumbnail.source}
+                {thumbnail.pinned ? ' / pinned' : ''}
+              </span>
+            </figcaption>
+          </figure>
+        ))}
+      </div>
+    </div>
   )
 }
 
@@ -472,17 +723,39 @@ function ViewOptionsPanel({
   title,
   open,
   onToggle,
+  onClose,
   value,
   onChange,
+  sourceOptions,
+  tagOptions,
 }: {
   title: string
   open: boolean
   onToggle: () => void
+  onClose: () => void
   value: AssetListViewOptions
   onChange: (key: keyof AssetListViewOptions, nextValue: string) => void
+  sourceOptions: string[]
+  tagOptions: string[]
 }) {
+  const panelRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    if (!open) {
+      return
+    }
+    function handlePointerDown(event: MouseEvent) {
+      if (panelRef.current?.contains(event.target as Node)) {
+        return
+      }
+      onClose()
+    }
+    window.addEventListener('mousedown', handlePointerDown)
+    return () => window.removeEventListener('mousedown', handlePointerDown)
+  }, [open, onClose])
+
   return (
-    <div className="view-options">
+    <div className="view-options" ref={panelRef}>
       <button type="button" className="secondary-button view-options__toggle" onClick={onToggle}>
         <span className="button-with-icon">
           <span className="button-icon">
@@ -494,17 +767,33 @@ function ViewOptionsPanel({
       {open ? (
         <div className="view-options__panel">
           <div className="form-grid form-grid--compact">
-            <input
-              value={value.search}
-              onChange={(event) => onChange('search', event.target.value)}
-              placeholder="Search title, path, or source"
-            />
             <select value={value.sort} onChange={(event) => onChange('sort', event.target.value)}>
               <option value="importedAtDesc">Newest first</option>
               <option value="importedAtAsc">Oldest first</option>
+              <option value="ratingDesc">Favorite high to low</option>
+              <option value="ratingAsc">Favorite low to high</option>
               <option value="titleAsc">Title A-Z</option>
               <option value="titleDesc">Title Z-A</option>
             </select>
+            <select value={value.sourceName} onChange={(event) => onChange('sourceName', event.target.value)}>
+              <option value="">Any source</option>
+              {sourceOptions.map((sourceName) => (
+                <option key={sourceName} value={sourceName}>
+                  {sourceName}
+                </option>
+              ))}
+            </select>
+            <input
+              list={`${title.replace(/\s+/g, '-').toLowerCase()}-tag-options`}
+              value={value.tag}
+              onChange={(event) => onChange('tag', event.target.value)}
+              placeholder="Filter by tag"
+            />
+            <datalist id={`${title.replace(/\s+/g, '-').toLowerCase()}-tag-options`}>
+              {tagOptions.map((tag) => (
+                <option key={tag} value={tag} />
+              ))}
+            </datalist>
             <select value={value.reviewStatus} onChange={(event) => onChange('reviewStatus', event.target.value)}>
               <option value="">Any review status</option>
               <option value="New">New</option>
@@ -621,13 +910,19 @@ function replaceFolderTreeBranch(
 }
 
 export function App() {
+  const initialInboxLimit = loadSessionNumber(INBOX_PAGE_SIZE_KEY, 50)
+  const initialReviewLimit = loadSessionNumber(REVIEW_PAGE_SIZE_KEY, 50)
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     if (typeof window === 'undefined') return 'light'
     const stored = window.localStorage.getItem('ghiaccio-theme')
     return stored === 'dark' ? 'dark' : 'light'
   })
   const [section, setSection] = useState<Section>('overview')
-  const [state, setState] = useState<LoadState>(initialState)
+  const [state, setState] = useState<LoadState>(() => ({
+    ...initialState,
+    inbox: { ...initialState.inbox, limit: initialInboxLimit },
+    review: { ...initialState.review, limit: initialReviewLimit },
+  }))
   const [loadedSections, setLoadedSections] = useState<SectionLoadState>({
     storage: false,
     inbox: false,
@@ -643,32 +938,32 @@ export function App() {
   const [message, setMessage] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [isRefreshing, setIsRefreshing] = useState(false)
+  const [tagSuggestions, setTagSuggestions] = useState<string[]>([])
   const [isStartingScan, setIsStartingScan] = useState(false)
   const [isStartingMedia, setIsStartingMedia] = useState(false)
+  const [isStartingOrganization, setIsStartingOrganization] = useState(false)
   const [isInboxSubmitting, setIsInboxSubmitting] = useState(false)
   const [isReviewSubmitting, setIsReviewSubmitting] = useState(false)
-  const [inboxViewOptions, setInboxViewOptions] = useState<AssetListViewOptions>({
-    search: '',
-    sort: 'importedAtDesc',
-    reviewStatus: '',
-    metadataStatus: '',
-    thumbnailStatus: '',
-    mediaHealthStatus: '',
-  })
-  const [reviewViewOptions, setReviewViewOptions] = useState<AssetListViewOptions>({
-    search: '',
-    sort: 'importedAtDesc',
-    reviewStatus: '',
-    metadataStatus: '',
-    thumbnailStatus: '',
-    mediaHealthStatus: '',
-  })
+  const [inboxViewOptions, setInboxViewOptions] = useState<AssetListViewOptions>(() =>
+    loadSessionJson(INBOX_VIEW_OPTIONS_KEY, defaultAssetListViewOptions()),
+  )
+  const [reviewViewOptions, setReviewViewOptions] = useState<AssetListViewOptions>(() =>
+    loadSessionJson(REVIEW_VIEW_OPTIONS_KEY, { ...defaultAssetListViewOptions(), reviewStatus: 'New' }),
+  )
   const deferredInboxSearch = useDeferredValue(inboxViewOptions.search)
   const deferredReviewSearch = useDeferredValue(reviewViewOptions.search)
   const [isInboxViewOptionsOpen, setIsInboxViewOptionsOpen] = useState(false)
   const [isReviewViewOptionsOpen, setIsReviewViewOptionsOpen] = useState(false)
+  const [inboxViewMode, setInboxViewMode] = useState<AssetViewMode>('list')
+  const [reviewViewMode, setReviewViewMode] = useState<AssetViewMode>('list')
   const [selectedInboxAssetId, setSelectedInboxAssetId] = useState<string | null>(null)
   const [selectedReviewAssetId, setSelectedReviewAssetId] = useState<string | null>(null)
+  const [isInboxSelectionMode, setIsInboxSelectionMode] = useState(false)
+  const [isReviewSelectionMode, setIsReviewSelectionMode] = useState(false)
+  const [selectedInboxAssetIds, setSelectedInboxAssetIds] = useState<Set<string>>(new Set())
+  const [selectedReviewAssetIds, setSelectedReviewAssetIds] = useState<Set<string>>(new Set())
+  const [bulkInboxTags, setBulkInboxTags] = useState('')
+  const [bulkReviewTags, setBulkReviewTags] = useState('')
   const [isInboxDetailOpen, setIsInboxDetailOpen] = useState(true)
   const [inboxDetailWidth, setInboxDetailWidth] = useState(480)
   const [isResizingInboxDetail, setIsResizingInboxDetail] = useState(false)
@@ -718,6 +1013,102 @@ export function App() {
   const inboxRequestKeyRef = useRef<string | null>(null)
   const inboxSplitViewRef = useRef<HTMLDivElement | null>(null)
   const reviewSplitViewRef = useRef<HTMLDivElement | null>(null)
+  const inboxListRef = useRef<HTMLDivElement | null>(null)
+  const reviewListRef = useRef<HTMLDivElement | null>(null)
+  const [inboxListHeight, setInboxListHeight] = useState<number | null>(null)
+  const [reviewListHeight, setReviewListHeight] = useState<number | null>(null)
+  const [currentInboxPreviewSeconds, setCurrentInboxPreviewSeconds] = useState(0)
+  const [currentReviewPreviewSeconds, setCurrentReviewPreviewSeconds] = useState(0)
+  const sourceOptions = Array.from(
+    new Set(
+      [
+        ...(state.storage?.storageRoots ?? []).map((root) => root.name.trim()),
+        ...state.inbox.assets.map((asset) => asset.sourceName?.trim() ?? ''),
+        ...state.review.assets.map((asset) => asset.sourceName?.trim() ?? ''),
+      ].filter(Boolean),
+    ),
+  ).sort((left, right) => left.localeCompare(right, 'ja'))
+  const tagOptions = Array.from(
+    new Set(
+      [...tagSuggestions, ...state.inbox.assets, ...state.review.assets].flatMap((value) =>
+        Array.isArray(value) ? value : [value],
+      ).filter(Boolean),
+    ),
+  ).sort((left, right) => left.localeCompare(right, 'ja'))
+
+  function estimateGridColumns(container: HTMLDivElement | null) {
+    if (!container) return 1
+    const width = container.clientWidth
+    return Math.max(1, Math.floor((width + 12) / (240 + 12)))
+  }
+
+  function moveInboxSelection(direction: 'left' | 'right' | 'up' | 'down') {
+    if (state.inbox.assets.length === 0) return
+    const currentIndex = Math.max(
+      0,
+      state.inbox.assets.findIndex((asset) => asset.id === selectedInboxAssetId),
+    )
+    const columns = inboxViewMode === 'grid' ? estimateGridColumns(inboxListRef.current) : 1
+    let nextIndex = currentIndex
+    if (direction === 'left') nextIndex = currentIndex - 1
+    if (direction === 'right') nextIndex = currentIndex + 1
+    if (direction === 'up') nextIndex = currentIndex - columns
+    if (direction === 'down') nextIndex = currentIndex + columns
+    nextIndex = Math.max(0, Math.min(state.inbox.assets.length - 1, nextIndex))
+    setSelectedInboxAssetId(state.inbox.assets[nextIndex].id)
+    setIsInboxDetailOpen(true)
+  }
+
+  function moveReviewSelection(direction: 'left' | 'right' | 'up' | 'down') {
+    if (state.review.assets.length === 0) return
+    const currentIndex = Math.max(
+      0,
+      state.review.assets.findIndex((asset) => asset.id === selectedReviewAssetId),
+    )
+    const columns = reviewViewMode === 'grid' ? estimateGridColumns(reviewListRef.current) : 1
+    let nextIndex = currentIndex
+    if (direction === 'left') nextIndex = currentIndex - 1
+    if (direction === 'right') nextIndex = currentIndex + 1
+    if (direction === 'up') nextIndex = currentIndex - columns
+    if (direction === 'down') nextIndex = currentIndex + columns
+    nextIndex = Math.max(0, Math.min(state.review.assets.length - 1, nextIndex))
+    setSelectedReviewAssetId(state.review.assets[nextIndex].id)
+    setIsReviewDetailOpen(true)
+  }
+
+  function handleInboxListKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
+    if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement) return
+    if (event.key === 'ArrowLeft') {
+      event.preventDefault()
+      moveInboxSelection('left')
+    } else if (event.key === 'ArrowRight') {
+      event.preventDefault()
+      moveInboxSelection('right')
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault()
+      moveInboxSelection('up')
+    } else if (event.key === 'ArrowDown') {
+      event.preventDefault()
+      moveInboxSelection('down')
+    }
+  }
+
+  function handleReviewListKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
+    if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement) return
+    if (event.key === 'ArrowLeft') {
+      event.preventDefault()
+      moveReviewSelection('left')
+    } else if (event.key === 'ArrowRight') {
+      event.preventDefault()
+      moveReviewSelection('right')
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault()
+      moveReviewSelection('up')
+    } else if (event.key === 'ArrowDown') {
+      event.preventDefault()
+      moveReviewSelection('down')
+    }
+  }
 
   async function refreshCore() {
     if (refreshInFlightRef.current) {
@@ -781,6 +1172,8 @@ export function App() {
           limit,
           search: options.search.trim() || undefined,
           sort: options.sort,
+          sourceName: options.sourceName || undefined,
+          tag: options.tag.trim() || undefined,
           reviewStatus: options.reviewStatus || undefined,
           metadataStatus: options.metadataStatus || undefined,
           thumbnailStatus: options.thumbnailStatus || undefined,
@@ -818,6 +1211,8 @@ export function App() {
         limit,
         search: options.search.trim() || undefined,
         sort: options.sort,
+        sourceName: options.sourceName || undefined,
+        tag: options.tag.trim() || undefined,
         reviewStatus: options.reviewStatus || undefined,
         metadataStatus: options.metadataStatus || undefined,
         thumbnailStatus: options.thumbnailStatus || undefined,
@@ -877,11 +1272,14 @@ export function App() {
   const activeFolderSelectionCount = includeRootSelection ? 1 : folderSelection.size
   const scanStatus = state.dashboard?.scanSummary.status ?? 'Idle'
   const isScanRunning = scanStatus === 'Running'
+  const organizationRunningCount = state.dashboard?.organizationSummary?.running ?? 0
+  const organizationQueuedCount = state.dashboard?.organizationSummary?.queued ?? 0
+  const isOrganizationRunning = organizationRunningCount > 0
   const mediaRunningCount = state.dashboard?.mediaSummary.running ?? 0
   const mediaQueuedCount = state.dashboard?.mediaSummary.queued ?? 0
   const mediaSucceededCount = state.dashboard?.mediaSummary.succeeded ?? 0
   const isMediaRunning = mediaRunningCount > 0
-  const hasActiveWork = isScanRunning || isMediaRunning
+  const hasActiveWork = isScanRunning || isMediaRunning || isOrganizationRunning
   const mediaEtaSeconds =
     isMediaRunning &&
     mediaProgressSample &&
@@ -903,6 +1301,10 @@ export function App() {
 
   useEffect(() => {
     void refreshCore()
+    void api
+      .tags()
+      .then((response) => setTagSuggestions(response.tags))
+      .catch(() => {})
   }, [])
 
   useEffect(() => {
@@ -911,18 +1313,46 @@ export function App() {
   }, [theme])
 
   useEffect(() => {
+    window.sessionStorage.setItem(INBOX_VIEW_OPTIONS_KEY, JSON.stringify(inboxViewOptions))
+  }, [inboxViewOptions])
+
+  useEffect(() => {
+    window.sessionStorage.setItem(REVIEW_VIEW_OPTIONS_KEY, JSON.stringify(reviewViewOptions))
+  }, [reviewViewOptions])
+
+  useEffect(() => {
+    window.sessionStorage.setItem(INBOX_PAGE_SIZE_KEY, String(state.inbox.limit))
+  }, [state.inbox.limit])
+
+  useEffect(() => {
+    window.sessionStorage.setItem(REVIEW_PAGE_SIZE_KEY, String(state.review.limit))
+  }, [state.review.limit])
+
+  useEffect(() => {
     return () => inboxAbortControllerRef.current?.abort()
   }, [])
 
   useEffect(() => {
-    if (!(isStartingScan || isStartingMedia || hasActiveWork)) {
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.key !== 'Escape') {
+        return
+      }
+      setIsInboxViewOptionsOpen(false)
+      setIsReviewViewOptionsOpen(false)
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [])
+
+  useEffect(() => {
+    if (!(isStartingScan || isStartingMedia || isStartingOrganization || hasActiveWork)) {
       return
     }
     const interval = window.setInterval(() => {
       void refreshCore()
     }, 4000)
     return () => window.clearInterval(interval)
-  }, [hasActiveWork, isStartingMedia, isStartingScan])
+  }, [hasActiveWork, isStartingMedia, isStartingOrganization, isStartingScan])
 
   useEffect(() => {
     if (!isMediaRunning) {
@@ -946,6 +1376,9 @@ export function App() {
       return
     }
     if (section === 'inbox' && !loadedSections.inbox) {
+      if (!loadedSections.storage) {
+        void loadStorage()
+      }
       void loadInbox(0, state.inbox.limit)
       return
     }
@@ -976,6 +1409,8 @@ export function App() {
   }, [
     deferredInboxSearch,
     inboxViewOptions.sort,
+    inboxViewOptions.sourceName,
+    inboxViewOptions.tag,
     inboxViewOptions.reviewStatus,
     inboxViewOptions.metadataStatus,
     inboxViewOptions.thumbnailStatus,
@@ -998,6 +1433,8 @@ export function App() {
   }, [
     deferredReviewSearch,
     reviewViewOptions.sort,
+    reviewViewOptions.sourceName,
+    reviewViewOptions.tag,
     reviewViewOptions.reviewStatus,
     reviewViewOptions.metadataStatus,
     reviewViewOptions.thumbnailStatus,
@@ -1019,6 +1456,19 @@ export function App() {
     }
     setSelectedInboxAssetId(state.inbox.assets[0].id)
   }, [selectedInboxAssetId, state.inbox.assets])
+
+  useEffect(() => {
+    setSelectedInboxAssetIds((current) => {
+      const visibleIds = new Set(state.inbox.assets.map((asset) => asset.id))
+      return new Set(Array.from(current).filter((id) => visibleIds.has(id)))
+    })
+  }, [state.inbox.assets])
+
+  useEffect(() => {
+    if (!isInboxSelectionMode) {
+      setSelectedInboxAssetIds(new Set())
+    }
+  }, [isInboxSelectionMode])
 
   useEffect(() => {
     if (selectedInboxAssetId) {
@@ -1076,6 +1526,19 @@ export function App() {
   }, [selectedReviewAssetId, state.review.assets])
 
   useEffect(() => {
+    setSelectedReviewAssetIds((current) => {
+      const visibleIds = new Set(state.review.assets.map((asset) => asset.id))
+      return new Set(Array.from(current).filter((id) => visibleIds.has(id)))
+    })
+  }, [state.review.assets])
+
+  useEffect(() => {
+    if (!isReviewSelectionMode) {
+      setSelectedReviewAssetIds(new Set())
+    }
+  }, [isReviewSelectionMode])
+
+  useEffect(() => {
     if (selectedReviewAssetId) {
       setIsReviewDetailOpen(true)
     }
@@ -1113,6 +1576,42 @@ export function App() {
       document.body.style.userSelect = ''
     }
   }, [isResizingReviewDetail])
+
+  useEffect(() => {
+    if (!isInboxDetailOpen) {
+      setInboxListHeight(null)
+      return
+    }
+    const container = inboxSplitViewRef.current
+    const detailPanel = container?.querySelector('.asset-detail-panel--drawer') as HTMLElement | null
+    if (!detailPanel) {
+      setInboxListHeight(420)
+      return
+    }
+    const updateHeight = () => setInboxListHeight(Math.max(420, Math.round(detailPanel.getBoundingClientRect().height)))
+    updateHeight()
+    const observer = new ResizeObserver(updateHeight)
+    observer.observe(detailPanel)
+    return () => observer.disconnect()
+  }, [isInboxDetailOpen, selectedAssetDetail, inboxDetailWidth])
+
+  useEffect(() => {
+    if (!isReviewDetailOpen) {
+      setReviewListHeight(null)
+      return
+    }
+    const container = reviewSplitViewRef.current
+    const detailPanel = container?.querySelector('.asset-detail-panel--drawer') as HTMLElement | null
+    if (!detailPanel) {
+      setReviewListHeight(420)
+      return
+    }
+    const updateHeight = () => setReviewListHeight(Math.max(420, Math.round(detailPanel.getBoundingClientRect().height)))
+    updateHeight()
+    const observer = new ResizeObserver(updateHeight)
+    observer.observe(detailPanel)
+    return () => observer.disconnect()
+  }, [isReviewDetailOpen, selectedReviewAssetDetail, reviewDetailWidth])
 
   useEffect(() => {
     async function loadSelectedAssetDetail() {
@@ -1225,6 +1724,59 @@ export function App() {
     }
   }
 
+  async function startOrganizationQueue() {
+    setIsStartingOrganization(true)
+    try {
+      const result = await api.startOrganizationQueue()
+      setMessage(result.message)
+      await Promise.all([refreshCurrentSection(), loadJobs()])
+    } catch (nextError) {
+      setError(nextError instanceof Error ? nextError.message : String(nextError))
+    } finally {
+      setIsStartingOrganization(false)
+    }
+  }
+
+  async function retryFailedOrganizationJobs() {
+    try {
+      const result = await api.retryFailedOrganizationJobs()
+      setMessage(result.message)
+      await Promise.all([refreshCore(), loadJobs()])
+    } catch (nextError) {
+      setError(nextError instanceof Error ? nextError.message : String(nextError))
+    }
+  }
+
+  async function retryOrganizationJob(jobId: string) {
+    try {
+      const result = await api.retryOrganizationJob(jobId)
+      setMessage(result.message)
+      await Promise.all([refreshCore(), loadJobs()])
+    } catch (nextError) {
+      setError(nextError instanceof Error ? nextError.message : String(nextError))
+    }
+  }
+
+  async function retryFailedMediaJobs() {
+    try {
+      const result = await api.retryFailedMediaJobs()
+      setMessage(result.message)
+      await Promise.all([refreshCore(), loadJobs()])
+    } catch (nextError) {
+      setError(nextError instanceof Error ? nextError.message : String(nextError))
+    }
+  }
+
+  async function retryMediaJob(jobId: string) {
+    try {
+      const result = await api.retryMediaJob(jobId)
+      setMessage(result.message)
+      await Promise.all([refreshCore(), loadJobs()])
+    } catch (nextError) {
+      setError(nextError instanceof Error ? nextError.message : String(nextError))
+    }
+  }
+
   async function applyReviewDecision() {
     if (!selectedReviewAsset || !selectedReviewPreset) return
     setIsReviewSubmitting(true)
@@ -1333,6 +1885,126 @@ export function App() {
     }
   }
 
+  async function regenerateReviewThumbnails() {
+    if (!selectedReviewAsset) return
+    setIsReviewSubmitting(true)
+    setError(null)
+    try {
+      const result = await api.regenerateNonPrimaryThumbnails(selectedReviewAsset.id)
+      setMessage(result.message)
+      await Promise.all([reloadReviewSelection(selectedReviewAsset.id), loadReview(), refreshCore()])
+    } catch (nextError) {
+      setError(nextError instanceof Error ? nextError.message : String(nextError))
+    } finally {
+      setIsReviewSubmitting(false)
+    }
+  }
+
+  async function captureInboxThumbnailAtCurrentTime() {
+    if (!selectedInboxAsset) return
+    setIsInboxSubmitting(true)
+    setError(null)
+    try {
+      const result = await api.generateThumbnailAtCurrent(
+        selectedInboxAsset.id,
+        Math.max(0, Math.floor(currentInboxPreviewSeconds)),
+      )
+      setMessage(result.message)
+      await Promise.all([reloadInboxSelection(selectedInboxAsset.id), loadInbox()])
+    } catch (nextError) {
+      setError(nextError instanceof Error ? nextError.message : String(nextError))
+    } finally {
+      setIsInboxSubmitting(false)
+    }
+  }
+
+  async function captureReviewThumbnailAtCurrentTime() {
+    if (!selectedReviewAsset) return
+    setIsReviewSubmitting(true)
+    setError(null)
+    try {
+      const result = await api.generateThumbnailAtCurrent(
+        selectedReviewAsset.id,
+        Math.max(0, Math.floor(currentReviewPreviewSeconds)),
+      )
+      setMessage(result.message)
+      await Promise.all([reloadReviewSelection(selectedReviewAsset.id), loadReview(), refreshCore()])
+    } catch (nextError) {
+      setError(nextError instanceof Error ? nextError.message : String(nextError))
+    } finally {
+      setIsReviewSubmitting(false)
+    }
+  }
+
+  async function updateInboxRating(rating: number | null) {
+    if (!selectedInboxAsset) return
+    setIsInboxSubmitting(true)
+    setError(null)
+    try {
+      const result = await api.updateAssetRating(selectedInboxAsset.id, rating)
+      setMessage(result.message)
+      await Promise.all([reloadInboxSelection(selectedInboxAsset.id), loadInbox()])
+    } catch (nextError) {
+      setError(nextError instanceof Error ? nextError.message : String(nextError))
+    } finally {
+      setIsInboxSubmitting(false)
+    }
+  }
+
+  async function applyBulkInboxTags() {
+    const tags = bulkInboxTags
+      .split(',')
+      .map((tag) => tag.trim())
+      .filter(Boolean)
+    if (selectedInboxAssetIds.size === 0 || tags.length === 0) {
+      return
+    }
+    setIsInboxSubmitting(true)
+    setError(null)
+    try {
+      const result = await api.updateAssetTagsBulk(Array.from(selectedInboxAssetIds), tags)
+      setMessage(result.message)
+      setBulkInboxTags('')
+      await Promise.all([
+        loadInbox(),
+        selectedInboxAssetId && selectedInboxAssetIds.has(selectedInboxAssetId)
+          ? reloadInboxSelection(selectedInboxAssetId)
+          : Promise.resolve(),
+      ])
+    } catch (nextError) {
+      setError(nextError instanceof Error ? nextError.message : String(nextError))
+    } finally {
+      setIsInboxSubmitting(false)
+    }
+  }
+
+  async function applyBulkReviewTags() {
+    const tags = bulkReviewTags
+      .split(',')
+      .map((tag) => tag.trim())
+      .filter(Boolean)
+    if (selectedReviewAssetIds.size === 0 || tags.length === 0) {
+      return
+    }
+    setIsReviewSubmitting(true)
+    setError(null)
+    try {
+      const result = await api.updateAssetTagsBulk(Array.from(selectedReviewAssetIds), tags)
+      setMessage(result.message)
+      setBulkReviewTags('')
+      await Promise.all([
+        loadReview(),
+        selectedReviewAssetId && selectedReviewAssetIds.has(selectedReviewAssetId)
+          ? reloadReviewSelection(selectedReviewAssetId)
+          : Promise.resolve(),
+      ])
+    } catch (nextError) {
+      setError(nextError instanceof Error ? nextError.message : String(nextError))
+    } finally {
+      setIsReviewSubmitting(false)
+    }
+  }
+
   function loadPreviousInboxPage() {
     void loadInbox(Math.max(0, state.inbox.offset - state.inbox.limit), state.inbox.limit)
   }
@@ -1355,6 +2027,16 @@ export function App() {
 
   function updateReviewViewOptions(key: keyof AssetListViewOptions, nextValue: string) {
     setReviewViewOptions((current) => ({ ...current, [key]: nextValue }))
+  }
+
+  function updateInboxPageSize(limit: number) {
+    setState((current) => ({ ...current, inbox: { ...current.inbox, limit, offset: 0 } }))
+    void loadInbox(0, limit)
+  }
+
+  function updateReviewPageSize(limit: number) {
+    setState((current) => ({ ...current, review: { ...current.review, limit, offset: 0 } }))
+    void loadReview(0, limit)
   }
 
   function beginCreateStorageRoot() {
@@ -1594,8 +2276,9 @@ export function App() {
 
   function activeViewChips(value: AssetListViewOptions) {
     return [
-      value.search ? `Search: ${value.search}` : null,
       value.sort !== 'importedAtDesc' ? `Sort: ${value.sort}` : null,
+      value.sourceName ? `Source: ${value.sourceName}` : null,
+      value.tag ? `Tag: ${value.tag}` : null,
       value.reviewStatus ? `Review: ${value.reviewStatus}` : null,
       value.metadataStatus ? `Metadata: ${value.metadataStatus}` : null,
       value.thumbnailStatus ? `Thumbnails: ${value.thumbnailStatus}` : null,
@@ -1604,25 +2287,11 @@ export function App() {
   }
 
   function resetInboxViewOptions() {
-    setInboxViewOptions({
-      search: '',
-      sort: 'importedAtDesc',
-      reviewStatus: '',
-      metadataStatus: '',
-      thumbnailStatus: '',
-      mediaHealthStatus: '',
-    })
+    setInboxViewOptions(defaultAssetListViewOptions())
   }
 
   function resetReviewViewOptions() {
-    setReviewViewOptions({
-      search: '',
-      sort: 'importedAtDesc',
-      reviewStatus: '',
-      metadataStatus: '',
-      thumbnailStatus: '',
-      mediaHealthStatus: '',
-    })
+    setReviewViewOptions({ ...defaultAssetListViewOptions(), reviewStatus: 'New' })
   }
 
   function openAssetFromJobs(queue: 'Organization' | 'Media', assetId: string | null) {
@@ -1674,7 +2343,11 @@ export function App() {
             <span>{isRefreshing ? 'refreshing' : state.health?.status ?? 'connecting'}</span>
             {hasActiveWork ? (
               <span className="sidebar-status-note">
-                {isScanRunning ? 'scan in progress' : `media jobs running: ${mediaRunningCount}`}
+                {isScanRunning
+                  ? 'scan in progress'
+                  : isOrganizationRunning
+                    ? `sorting jobs running: ${organizationRunningCount}`
+                    : `media jobs running: ${mediaRunningCount}`}
               </span>
             ) : null}
           </div>
@@ -1807,6 +2480,57 @@ export function App() {
                     </span>
                   )}
           </button>
+          <button
+            type="button"
+            onClick={() => void startOrganizationQueue()}
+            disabled={isStartingOrganization || isOrganizationRunning || organizationQueuedCount === 0}
+            title="Process sorting queue"
+          >
+            {isStartingOrganization
+              ? isSidebarCollapsed
+                ? (
+                  <span className="button-icon">
+                    <ListChecks aria-hidden="true" />
+                  </span>
+                )
+                : (
+                  <span className="button-with-icon">
+                    <span className="button-icon">
+                      <ListChecks aria-hidden="true" />
+                    </span>
+                    <span>Starting sorting...</span>
+                  </span>
+                )
+              : isOrganizationRunning
+                ? isSidebarCollapsed
+                  ? (
+                    <span className="button-icon">
+                      <ListChecks aria-hidden="true" />
+                    </span>
+                  )
+                  : (
+                    <span className="button-with-icon">
+                      <span className="button-icon">
+                        <ListChecks aria-hidden="true" />
+                      </span>
+                      <span>{`Sorting running (${organizationRunningCount})`}</span>
+                    </span>
+                  )
+                : isSidebarCollapsed
+                  ? (
+                    <span className="button-icon">
+                      <ListChecks aria-hidden="true" />
+                    </span>
+                  )
+                  : (
+                    <span className="button-with-icon">
+                      <span className="button-icon">
+                        <ListChecks aria-hidden="true" />
+                      </span>
+                      <span>{`Process sorting queue${organizationQueuedCount ? ` (${organizationQueuedCount})` : ''}`}</span>
+                    </span>
+                  )}
+          </button>
         </div>
       </aside>
 
@@ -1843,12 +2567,22 @@ export function App() {
           <div className="banner banner--active">
             <span className="loading-dot" aria-hidden="true" />
             <div className="banner__content">
-              <strong>{isScanRunning ? 'Scan is running' : 'Media processing is running'}</strong>
+              <strong>
+                {isScanRunning
+                  ? 'Scan is running'
+                  : isOrganizationRunning
+                    ? 'Sorting is running'
+                    : 'Media processing is running'}
+              </strong>
               <span>
                 {isScanRunning
                   ? `${formatCount(state.dashboard?.scanSummary.filesScanned ?? 0)} files scanned, ${formatCount(
                       state.dashboard?.scanSummary.discoveredAssets ?? 0,
                     )} discovered, ${formatCount(state.dashboard?.scanSummary.enqueuedMediaJobs ?? 0)} media jobs queued`
+                  : isOrganizationRunning
+                    ? `${formatCount(organizationRunningCount)} running, ${formatCount(
+                        organizationQueuedCount,
+                      )} queued, ${formatCount(state.dashboard?.organizationSummary?.succeeded ?? 0)} succeeded`
                   : `${formatCount(mediaRunningCount)} running, ${formatCount(
                       mediaQueuedCount,
                     )} queued, ${formatCount(mediaSucceededCount)} succeeded${
@@ -1884,9 +2618,43 @@ export function App() {
                 <span className="summary-label">Review queue</span>
                 <strong>{formatCount(state.dashboard?.reviewAssetCount ?? 0)}</strong>
               </article>
+              <article className="summary-card">
+                <span className="summary-label">Sorting queued</span>
+                <strong>{formatCount(state.dashboard?.organizationSummary?.queued ?? 0)}</strong>
+              </article>
             </section>
 
             <section className="panel-grid">
+              <article className="panel">
+                <div className="panel-heading">
+                  <div>
+                    <span className="panel-kicker">SORTING</span>
+                    <h3>Organization queue</h3>
+                  </div>
+                  <span className={`pill pill--${isOrganizationRunning ? 'running' : 'completed'}`}>
+                    {isOrganizationRunning ? 'Running' : 'Idle'}
+                  </span>
+                </div>
+                <dl className="stat-list">
+                  <div>
+                    <dt>Queued</dt>
+                    <dd>{formatCount(state.dashboard?.organizationSummary?.queued ?? 0)}</dd>
+                  </div>
+                  <div>
+                    <dt>Running</dt>
+                    <dd>{formatCount(state.dashboard?.organizationSummary?.running ?? 0)}</dd>
+                  </div>
+                  <div>
+                    <dt>Succeeded</dt>
+                    <dd>{formatCount(state.dashboard?.organizationSummary?.succeeded ?? 0)}</dd>
+                  </div>
+                  <div>
+                    <dt>Failed</dt>
+                    <dd>{formatCount(state.dashboard?.organizationSummary?.failed ?? 0)}</dd>
+                  </div>
+                </dl>
+              </article>
+
               <article className="panel">
                 <div className="panel-heading">
                   <div>
@@ -1997,12 +2765,15 @@ export function App() {
                 </div>
                 <div className="panel-heading-actions">
                   <ViewOptionsPanel
-                    title="View options"
-                    open={isInboxViewOptionsOpen}
-                    onToggle={() => setIsInboxViewOptionsOpen((current) => !current)}
-                    value={inboxViewOptions}
-                    onChange={updateInboxViewOptions}
-                  />
+                  title="View options"
+                  open={isInboxViewOptionsOpen}
+                  onToggle={() => setIsInboxViewOptionsOpen((current) => !current)}
+                  onClose={() => setIsInboxViewOptionsOpen(false)}
+                  value={inboxViewOptions}
+                  onChange={updateInboxViewOptions}
+                  sourceOptions={sourceOptions}
+                  tagOptions={tagOptions}
+                />
                   <button
                     type="button"
                     className="secondary-button icon-only-button"
@@ -2025,6 +2796,95 @@ export function App() {
                   />
                 </div>
               </div>
+              <div className="list-toolbar">
+                <label className="search-input">
+                  <Search aria-hidden="true" />
+                  <input
+                    value={inboxViewOptions.search}
+                    onChange={(event) => updateInboxViewOptions('search', event.target.value)}
+                    placeholder="Search title, path, or source"
+                  />
+                </label>
+                <div className="view-mode-toggle" role="group" aria-label="Inbox view mode">
+                  <button
+                    type="button"
+                    className={`secondary-button icon-only-button ${inboxViewMode === 'list' ? 'is-active' : ''}`}
+                    onClick={() => setInboxViewMode('list')}
+                    aria-label="List view"
+                    title="List view"
+                  >
+                    <span className="button-icon">
+                      <List aria-hidden="true" />
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`secondary-button icon-only-button ${inboxViewMode === 'grid' ? 'is-active' : ''}`}
+                    onClick={() => setInboxViewMode('grid')}
+                    aria-label="Grid view"
+                    title="Grid view"
+                  >
+                    <span className="button-icon">
+                      <Grid2x2 aria-hidden="true" />
+                    </span>
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  className={`secondary-button ${isInboxSelectionMode ? 'is-active' : ''}`}
+                  onClick={() => setIsInboxSelectionMode((current) => !current)}
+                >
+                  {isInboxSelectionMode ? 'Done selecting' : 'Select'}
+                </button>
+                <label className="page-size-select">
+                  <span className="muted">Per page</span>
+                  <select value={state.inbox.limit} onChange={(event) => updateInboxPageSize(Number(event.target.value))}>
+                    {[25, 50, 100, 200, 500, 1000].map((size) => (
+                      <option key={size} value={size}>
+                        {size}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+              {isInboxSelectionMode && selectedInboxAssetIds.size > 0 ? (
+                <div className="bulk-action-bar">
+                  <span className="pill">{formatCount(selectedInboxAssetIds.size)} selected</span>
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    onClick={() => setSelectedInboxAssetIds(new Set(state.inbox.assets.map((asset) => asset.id)))}
+                  >
+                    Select all on page
+                  </button>
+                  <input
+                    value={bulkInboxTags}
+                    onChange={(event) => setBulkInboxTags(event.target.value)}
+                    placeholder="Add tags to selected assets"
+                  />
+                  <button type="button" onClick={() => void applyBulkInboxTags()} disabled={isInboxSubmitting}>
+                    Apply tags
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    onClick={() => setSelectedInboxAssetIds(new Set())}
+                  >
+                    Clear
+                  </button>
+                </div>
+              ) : null}
+              {isInboxSelectionMode && selectedInboxAssetIds.size === 0 && state.inbox.assets.length > 0 ? (
+                <div className="bulk-action-bar">
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    onClick={() => setSelectedInboxAssetIds(new Set(state.inbox.assets.map((asset) => asset.id)))}
+                  >
+                    Select all on page
+                  </button>
+                </div>
+              ) : null}
               {activeViewChips(inboxViewOptions).length ? (
                 <div className="active-chip-row">
                   {activeViewChips(inboxViewOptions).map((chip) => (
@@ -2047,12 +2907,32 @@ export function App() {
                     : undefined
                 }
               >
-                <div className="asset-list">
+              <div
+                ref={inboxListRef}
+                className={`asset-list asset-list--${inboxViewMode}`}
+                tabIndex={0}
+                onKeyDown={handleInboxListKeyDown}
+                style={isInboxDetailOpen && inboxListHeight ? { height: `${inboxListHeight}px` } : undefined}
+              >
                   {state.inbox.assets.map((asset) => (
                     <AssetRow
                       key={asset.id}
                       asset={asset}
                       selected={selectedInboxAsset?.id === asset.id}
+                      mode={inboxViewMode}
+                      selectionMode={isInboxSelectionMode}
+                      checked={selectedInboxAssetIds.has(asset.id)}
+                      onCheckedChange={(checked) =>
+                        setSelectedInboxAssetIds((current) => {
+                          const next = new Set(current)
+                          if (checked) {
+                            next.add(asset.id)
+                          } else {
+                            next.delete(asset.id)
+                          }
+                          return next
+                        })
+                      }
                       onSelect={() => {
                         setSelectedInboxAssetId(asset.id)
                         setIsInboxDetailOpen(true)
@@ -2074,29 +2954,43 @@ export function App() {
                   {selectedInboxAsset && selectedAssetDetail ? (
                     <>
                       <div className="asset-detail-header">
-                        {selectedAssetDetail.mediaAvailable ? (
-                          <AssetVideoPreview
-                            asset={{
-                              title: selectedAssetDetail.title,
-                              path: selectedAssetDetail.path,
-                              videoUrl: selectedAssetDetail.videoUrl,
-                              primaryThumbnailUrl: selectedAssetDetail.primaryThumbnailUrl,
-                            }}
-                          />
-                        ) : (
-                          <div className="video-fallback">
-                            <AssetThumbnail
+                        <div className="asset-detail-media">
+                          <div className="asset-detail-heading-row asset-detail-heading-row--media">
+                            <h3>{selectedAssetDetail.title}</h3>
+                          </div>
+                          {selectedAssetDetail.mediaAvailable ? (
+                            <AssetVideoPreview
                               asset={{
-                                ...selectedInboxAsset,
+                                title: selectedAssetDetail.title,
+                                path: selectedAssetDetail.path,
+                                videoUrl: selectedAssetDetail.videoUrl,
                                 primaryThumbnailUrl: selectedAssetDetail.primaryThumbnailUrl,
                               }}
+                              onCurrentTimeChange={setCurrentInboxPreviewSeconds}
                             />
-                            <p className="muted">{selectedAssetDetail.mediaError ?? 'File unavailable'}</p>
-                          </div>
-                        )}
+                          ) : (
+                            <div className="video-fallback">
+                              <AssetThumbnail
+                                asset={{
+                                  ...selectedInboxAsset,
+                                  primaryThumbnailUrl: selectedAssetDetail.primaryThumbnailUrl,
+                                }}
+                              />
+                              <p className="muted">{selectedAssetDetail.mediaError ?? 'File unavailable'}</p>
+                            </div>
+                          )}
+                          <SceneThumbnailStrip
+                            thumbnails={selectedAssetDetail.sceneThumbnails}
+                            busy={isInboxSubmitting}
+                            onMakePrimary={(thumbnailId) => void makeInboxPrimaryThumbnail(thumbnailId)}
+                            onTogglePin={(thumbnailId) => void toggleInboxThumbnailPin(thumbnailId)}
+                            onRegenerate={() => void regenerateInboxThumbnails()}
+                            onCaptureCurrentFrame={() => void captureInboxThumbnailAtCurrentTime()}
+                            canCaptureCurrentFrame={selectedAssetDetail.mediaAvailable}
+                          />
+                        </div>
                         <div>
                           <div className="asset-detail-heading-row">
-                            <h3>{selectedAssetDetail.title}</h3>
                             <button
                               type="button"
                               className="secondary-button icon-only-button"
@@ -2113,6 +3007,16 @@ export function App() {
                           <p className="muted">
                             {selectedAssetDetail.sourceName ?? '-'} / {formatBytes(selectedAssetDetail.fileSizeBytes)}
                           </p>
+                          {selectedAssetDetail.seriesName ? <p className="muted">Series: {selectedAssetDetail.seriesName}</p> : null}
+                          {selectedAssetDetail.tags.length ? (
+                            <div className="tag-row">
+                              {selectedAssetDetail.tags.map((tag) => (
+                                <span key={tag} className="pill">
+                                  #{tag}
+                                </span>
+                              ))}
+                            </div>
+                          ) : null}
                         </div>
                       </div>
                       <dl className="stat-list">
@@ -2133,74 +3037,40 @@ export function App() {
                           <dd>{selectedAssetDetail.reviewStatus}</dd>
                         </div>
                         <div>
+                          <dt>Duplicates</dt>
+                          <dd>{selectedAssetDetail.duplicateCount > 0 ? `${selectedAssetDetail.duplicateCount} related asset(s)` : '-'}</dd>
+                        </div>
+                        <div>
+                          <dt>Duplicate paths</dt>
+                          <dd>
+                            {(selectedAssetDetail.duplicatePaths ?? []).length ? (
+                              <div className="duplicate-path-list">
+                                {(selectedAssetDetail.duplicatePaths ?? []).map((path) => (
+                                  <code key={path} className="duplicate-path-item">
+                                    {path}
+                                  </code>
+                                ))}
+                              </div>
+                            ) : (
+                              '-'
+                            )}
+                          </dd>
+                        </div>
+                        <div>
                           <dt>Detail pane</dt>
                           <dd>{inboxDetailWidth}px</dd>
                         </div>
-                      </dl>
-                      <div className="review-action-bar review-action-bar--compact">
-                        <div className="review-preset-group">
-                          <span className="panel-kicker">THUMBNAILS</span>
-                          <p className="muted">Pin, promote, or regenerate thumbnails without leaving Inbox.</p>
-                        </div>
-                        <div className="review-command-group">
-                          <button
-                            type="button"
-                            className="secondary-button"
-                            onClick={() => void regenerateInboxThumbnails()}
-                            disabled={isInboxSubmitting}
-                          >
-                            {isInboxSubmitting ? 'Updating...' : 'Regenerate non-primary'}
-                          </button>
-                        </div>
-                      </div>
-                      <div className="thumbnail-strip">
-                        {selectedAssetDetail?.sceneThumbnails.map((thumbnail) => (
-                          <figure
-                            key={thumbnail.id}
-                            className={`scene-thumb ${thumbnail.isPrimary ? 'scene-thumb--primary' : ''}`}
-                          >
-                            <button
-                              type="button"
-                              className="scene-thumb__button"
-                              onClick={() => void makeInboxPrimaryThumbnail(thumbnail.id)}
+                        <div>
+                          <dt>Favorite</dt>
+                          <dd>
+                            <RatingStars
+                              value={selectedAssetDetail.rating}
                               disabled={isInboxSubmitting}
-                            >
-                              <img
-                                src={resolveApiUrl(thumbnail.imageUrl) ?? undefined}
-                                alt={thumbnail.id}
-                                loading="lazy"
-                              />
-                            </button>
-                            <figcaption>
-                              <strong>{formatTimecode(thumbnail.timeMs)}</strong>
-                              <span>
-                                {thumbnail.isPrimary ? 'Primary' : 'Scene'}
-                                {thumbnail.pinned ? ' / pinned' : ''}
-                              </span>
-                              <div className="scene-thumb__actions">
-                                <button
-                                  type="button"
-                                  className="ghost-button"
-                                  onClick={() => void makeInboxPrimaryThumbnail(thumbnail.id)}
-                                  disabled={isInboxSubmitting || thumbnail.isPrimary}
-                                >
-                                  {thumbnail.isPrimary ? 'Primary' : 'Make primary'}
-                                </button>
-                                {!thumbnail.isPrimary ? (
-                                  <button
-                                    type="button"
-                                    className={`ghost-button ${thumbnail.pinned ? 'active' : ''}`}
-                                    onClick={() => void toggleInboxThumbnailPin(thumbnail.id)}
-                                    disabled={isInboxSubmitting}
-                                  >
-                                    {thumbnail.pinned ? 'Unpin' : 'Pin'}
-                                  </button>
-                                ) : null}
-                              </div>
-                            </figcaption>
-                          </figure>
-                        ))}
-                      </div>
+                              onChange={(rating) => void updateInboxRating(rating)}
+                            />
+                          </dd>
+                        </div>
+                      </dl>
                     </>
                   ) : (
                     <p className="muted">No asset selected.</p>
@@ -2220,12 +3090,15 @@ export function App() {
                   <h3>Healthy new assets</h3>
                 </div>
               <div className="panel-heading-actions">
-                <ViewOptionsPanel
+                  <ViewOptionsPanel
                   title="View options"
                   open={isReviewViewOptionsOpen}
                   onToggle={() => setIsReviewViewOptionsOpen((current) => !current)}
+                  onClose={() => setIsReviewViewOptionsOpen(false)}
                   value={reviewViewOptions}
                   onChange={updateReviewViewOptions}
+                  sourceOptions={sourceOptions}
+                  tagOptions={tagOptions}
                 />
                 <button
                   type="button"
@@ -2250,6 +3123,95 @@ export function App() {
                 />
               </div>
             </div>
+            <div className="list-toolbar">
+              <label className="search-input">
+                <Search aria-hidden="true" />
+                <input
+                  value={reviewViewOptions.search}
+                  onChange={(event) => updateReviewViewOptions('search', event.target.value)}
+                  placeholder="Search title, path, or source"
+                />
+              </label>
+              <div className="view-mode-toggle" role="group" aria-label="Review view mode">
+                <button
+                  type="button"
+                  className={`secondary-button icon-only-button ${reviewViewMode === 'list' ? 'is-active' : ''}`}
+                  onClick={() => setReviewViewMode('list')}
+                  aria-label="List view"
+                  title="List view"
+                >
+                  <span className="button-icon">
+                    <List aria-hidden="true" />
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className={`secondary-button icon-only-button ${reviewViewMode === 'grid' ? 'is-active' : ''}`}
+                  onClick={() => setReviewViewMode('grid')}
+                  aria-label="Grid view"
+                  title="Grid view"
+                >
+                  <span className="button-icon">
+                    <Grid2x2 aria-hidden="true" />
+                  </span>
+                </button>
+              </div>
+              <button
+                type="button"
+                className={`secondary-button ${isReviewSelectionMode ? 'is-active' : ''}`}
+                onClick={() => setIsReviewSelectionMode((current) => !current)}
+              >
+                {isReviewSelectionMode ? 'Done selecting' : 'Select'}
+              </button>
+              <label className="page-size-select">
+                <span className="muted">Per page</span>
+                <select value={state.review.limit} onChange={(event) => updateReviewPageSize(Number(event.target.value))}>
+                  {[25, 50, 100, 200, 500, 1000].map((size) => (
+                    <option key={size} value={size}>
+                      {size}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+            {isReviewSelectionMode && selectedReviewAssetIds.size > 0 ? (
+              <div className="bulk-action-bar">
+                <span className="pill">{formatCount(selectedReviewAssetIds.size)} selected</span>
+                <button
+                  type="button"
+                  className="secondary-button"
+                  onClick={() => setSelectedReviewAssetIds(new Set(state.review.assets.map((asset) => asset.id)))}
+                >
+                  Select all on page
+                </button>
+                <input
+                  value={bulkReviewTags}
+                  onChange={(event) => setBulkReviewTags(event.target.value)}
+                  placeholder="Add tags to selected assets"
+                />
+                <button type="button" onClick={() => void applyBulkReviewTags()} disabled={isReviewSubmitting}>
+                  Apply tags
+                </button>
+                <button
+                  type="button"
+                  className="secondary-button"
+                  onClick={() => setSelectedReviewAssetIds(new Set())}
+                >
+                  Clear
+                </button>
+              </div>
+            ) : null}
+            {isReviewSelectionMode && selectedReviewAssetIds.size === 0 && state.review.assets.length > 0 ? (
+              <div className="bulk-action-bar">
+                <button
+                  type="button"
+                  className="secondary-button"
+                  onClick={() => setSelectedReviewAssetIds(new Set(state.review.assets.map((asset) => asset.id)))}
+                >
+                  Select all on page
+                </button>
+              </div>
+            ) : null}
             {activeViewChips(reviewViewOptions).length ? (
               <div className="active-chip-row">
                 {activeViewChips(reviewViewOptions).map((chip) => (
@@ -2272,12 +3234,32 @@ export function App() {
                   : undefined
               }
             >
-              <div className="asset-list">
+              <div
+                ref={reviewListRef}
+                className={`asset-list asset-list--${reviewViewMode}`}
+                tabIndex={0}
+                onKeyDown={handleReviewListKeyDown}
+                style={isReviewDetailOpen && reviewListHeight ? { height: `${reviewListHeight}px` } : undefined}
+              >
                 {state.review.assets.map((asset) => (
                   <AssetRow
                     key={asset.id}
                     asset={asset}
                     selected={selectedReviewAsset?.id === asset.id}
+                    mode={reviewViewMode}
+                    selectionMode={isReviewSelectionMode}
+                    checked={selectedReviewAssetIds.has(asset.id)}
+                    onCheckedChange={(checked) =>
+                      setSelectedReviewAssetIds((current) => {
+                        const next = new Set(current)
+                        if (checked) {
+                          next.add(asset.id)
+                        } else {
+                          next.delete(asset.id)
+                        }
+                        return next
+                      })
+                    }
                     onSelect={() => {
                       setSelectedReviewAssetId(asset.id)
                       setIsReviewDetailOpen(true)
@@ -2299,29 +3281,43 @@ export function App() {
                   {selectedReviewAsset && selectedReviewAssetDetail ? (
                     <>
                       <div className="asset-detail-header">
-                        {selectedReviewAssetDetail.mediaAvailable ? (
-                          <AssetVideoPreview
-                            asset={{
-                              title: selectedReviewAssetDetail.title,
-                              path: selectedReviewAssetDetail.path,
-                              videoUrl: selectedReviewAssetDetail.videoUrl,
-                              primaryThumbnailUrl: selectedReviewAssetDetail.primaryThumbnailUrl,
-                            }}
-                          />
-                        ) : (
-                          <div className="video-fallback">
-                            <AssetThumbnail
+                        <div className="asset-detail-media">
+                          <div className="asset-detail-heading-row asset-detail-heading-row--media">
+                            <h3>{selectedReviewAssetDetail.title}</h3>
+                          </div>
+                          {selectedReviewAssetDetail.mediaAvailable ? (
+                            <AssetVideoPreview
                               asset={{
-                                ...selectedReviewAsset,
+                                title: selectedReviewAssetDetail.title,
+                                path: selectedReviewAssetDetail.path,
+                                videoUrl: selectedReviewAssetDetail.videoUrl,
                                 primaryThumbnailUrl: selectedReviewAssetDetail.primaryThumbnailUrl,
                               }}
+                              onCurrentTimeChange={setCurrentReviewPreviewSeconds}
                             />
-                            <p className="muted">{selectedReviewAssetDetail.mediaError ?? 'File unavailable'}</p>
-                          </div>
-                        )}
+                          ) : (
+                            <div className="video-fallback">
+                              <AssetThumbnail
+                                asset={{
+                                  ...selectedReviewAsset,
+                                  primaryThumbnailUrl: selectedReviewAssetDetail.primaryThumbnailUrl,
+                                }}
+                              />
+                              <p className="muted">{selectedReviewAssetDetail.mediaError ?? 'File unavailable'}</p>
+                            </div>
+                          )}
+                          <SceneThumbnailStrip
+                            thumbnails={selectedReviewAssetDetail.sceneThumbnails}
+                            busy={isReviewSubmitting}
+                            onMakePrimary={(thumbnailId) => void makePrimaryThumbnail(thumbnailId)}
+                            onTogglePin={(thumbnailId) => void toggleReviewThumbnailPin(thumbnailId)}
+                            onRegenerate={() => void regenerateReviewThumbnails()}
+                            onCaptureCurrentFrame={() => void captureReviewThumbnailAtCurrentTime()}
+                            canCaptureCurrentFrame={selectedReviewAssetDetail.mediaAvailable}
+                          />
+                        </div>
                         <div>
                           <div className="asset-detail-heading-row">
-                            <h3>{selectedReviewAssetDetail.title}</h3>
                             <button
                               type="button"
                               className="secondary-button icon-only-button"
@@ -2336,6 +3332,16 @@ export function App() {
                           </div>
                           <p className="asset-path">{selectedReviewAssetDetail.path}</p>
                           <p className="muted">{selectedReviewAssetDetail.sourceName ?? '-'}</p>
+                          {selectedReviewAssetDetail.seriesName ? <p className="muted">Series: {selectedReviewAssetDetail.seriesName}</p> : null}
+                          {selectedReviewAssetDetail.tags.length ? (
+                            <div className="tag-row">
+                              {selectedReviewAssetDetail.tags.map((tag) => (
+                                <span key={tag} className="pill">
+                                  #{tag}
+                                </span>
+                              ))}
+                            </div>
+                          ) : null}
                         </div>
                       </div>
                       <dl className="stat-list">
@@ -2354,6 +3360,26 @@ export function App() {
                         <div>
                           <dt>Health</dt>
                           <dd>{selectedReviewAssetDetail.mediaHealthStatus}</dd>
+                        </div>
+                        <div>
+                          <dt>Duplicates</dt>
+                          <dd>{selectedReviewAssetDetail.duplicateCount > 0 ? `${selectedReviewAssetDetail.duplicateCount} related asset(s)` : '-'}</dd>
+                        </div>
+                        <div>
+                          <dt>Duplicate paths</dt>
+                          <dd>
+                            {(selectedReviewAssetDetail.duplicatePaths ?? []).length ? (
+                              <div className="duplicate-path-list">
+                                {(selectedReviewAssetDetail.duplicatePaths ?? []).map((path) => (
+                                  <code key={path} className="duplicate-path-item">
+                                    {path}
+                                  </code>
+                                ))}
+                              </div>
+                            ) : (
+                              '-'
+                            )}
+                          </dd>
                         </div>
                         <div>
                           <dt>Detail pane</dt>
@@ -2395,54 +3421,6 @@ export function App() {
                           </button>
                         </div>
                       </div>
-                      <div className="thumbnail-strip">
-                        {selectedReviewAssetDetail?.sceneThumbnails.map((thumbnail) => (
-                          <figure
-                            key={thumbnail.id}
-                            className={`scene-thumb ${thumbnail.isPrimary ? 'scene-thumb--primary' : ''}`}
-                          >
-                            <button
-                              type="button"
-                              className="scene-thumb__button"
-                              onClick={() => void makePrimaryThumbnail(thumbnail.id)}
-                              disabled={isReviewSubmitting}
-                            >
-                              <img
-                                src={resolveApiUrl(thumbnail.imageUrl) ?? undefined}
-                                alt={thumbnail.id}
-                                loading="lazy"
-                              />
-                            </button>
-                            <figcaption>
-                              <strong>{formatTimecode(thumbnail.timeMs)}</strong>
-                              <span>
-                                {thumbnail.source}
-                                {thumbnail.pinned ? ' / pinned' : ''}
-                              </span>
-                              <div className="scene-thumb__actions">
-                                <button
-                                  type="button"
-                                  className="ghost-button"
-                                  onClick={() => void makePrimaryThumbnail(thumbnail.id)}
-                                  disabled={isReviewSubmitting || thumbnail.isPrimary}
-                                >
-                                  {thumbnail.isPrimary ? 'Primary' : 'Make primary'}
-                                </button>
-                                {!thumbnail.isPrimary ? (
-                                  <button
-                                    type="button"
-                                    className={`ghost-button ${thumbnail.pinned ? 'active' : ''}`}
-                                    onClick={() => void toggleReviewThumbnailPin(thumbnail.id)}
-                                    disabled={isReviewSubmitting}
-                                  >
-                                    {thumbnail.pinned ? 'Unpin' : 'Pin'}
-                                  </button>
-                                ) : null}
-                              </div>
-                            </figcaption>
-                          </figure>
-                        ))}
-                      </div>
                     </>
                   ) : (
                     <p className="muted">No review asset selected.</p>
@@ -2458,25 +3436,16 @@ export function App() {
             {sectionLoading.storage ? (
               <p className="section-loading">Loading storage configuration...</p>
             ) : null}
-            <section className="banner banner--subtle">
-              <div className="banner__content">
-                <strong>Manage roots first, then presets and folder scope</strong>
-                <span>Storage roots define destinations and sources. Folder selection controls what each input root scans.</span>
+            <section className="storage-overview-bar">
+              <div className="storage-overview-bar__lead">
+                <strong>Manage roots first, then presets and folder scope.</strong>
+                <span>Folder selection stays local until you save.</span>
               </div>
-            </section>
-            <section className="summary-grid summary-grid--triple">
-              <article className="summary-card">
-                <span className="summary-label">Storage roots</span>
-                <strong>{formatCount(state.storage?.storageRoots.length ?? 0)}</strong>
-              </article>
-              <article className="summary-card">
-                <span className="summary-label">Watch folders</span>
-                <strong>{formatCount(state.storage?.watchFolders.length ?? 0)}</strong>
-              </article>
-              <article className="summary-card">
-                <span className="summary-label">Presets</span>
-                <strong>{formatCount(state.storage?.presets.length ?? 0)}</strong>
-              </article>
+              <div className="storage-overview-bar__stats">
+                <span className="pill">{formatCount(state.storage?.storageRoots.length ?? 0)} roots</span>
+                <span className="pill">{formatCount(state.storage?.watchFolders.length ?? 0)} watch folders</span>
+                <span className="pill">{formatCount(state.storage?.presets.length ?? 0)} presets</span>
+              </div>
             </section>
 
             <section className="panel">
@@ -2489,9 +3458,6 @@ export function App() {
                   New root
                 </button>
               </div>
-              <p className="muted section-note">
-                Open one root, choose the folders you actually want to scan, then save. Selection changes stay local until you press save.
-              </p>
               <div className="storage-root-grid">
                 {inputRoots.map((root) => {
                   const rootWatchFolders = (state.storage?.watchFolders ?? []).filter((folder) => folder.storageRootId === root.id)
@@ -2513,20 +3479,33 @@ export function App() {
                         <div>
                           <span className="panel-kicker">{root.storageType}</span>
                           <h3>{root.name}</h3>
+                          <p className="asset-path">{root.path}</p>
                         </div>
                         <div className="storage-root-card__meta">
                           <span className="pill">{root.availability}</span>
                           <span className="pill">{formatCount(rootWatchFolders.length)} watched</span>
                         </div>
                       </div>
-                      <p className="asset-path">{root.path}</p>
-                      <p className="muted">
-                        {useEntireRoot
-                          ? 'Entire root is selected.'
-                          : rootWatchFolders.length
-                            ? `${rootWatchFolders.length} specific folders selected.`
-                            : 'No watch folders selected yet.'}
-                      </p>
+                      <dl className="storage-root-card__facts">
+                        <div>
+                          <dt>Scope</dt>
+                          <dd>
+                            {useEntireRoot
+                              ? 'Entire root'
+                              : rootWatchFolders.length
+                                ? `${rootWatchFolders.length} selected`
+                                : 'Not set'}
+                          </dd>
+                        </div>
+                        <div>
+                          <dt>Presets</dt>
+                          <dd>{formatCount(root.dependentPresetCount)}</dd>
+                        </div>
+                        <div>
+                          <dt>Instances</dt>
+                          <dd>{formatCount(root.dependentAssetInstanceCount)}</dd>
+                        </div>
+                      </dl>
                       {selectedFolderPreview.length ? (
                         <div className="storage-root-card__summary">
                           {selectedFolderPreview.map((relativePath) => (
@@ -2539,14 +3518,22 @@ export function App() {
                           ) : null}
                         </div>
                       ) : null}
-                      <div className="review-command-group">
+                      {deleteBlockedReasons.length ? (
+                        <p className="muted section-note">
+                          In use by {deleteBlockedReasons.join(', ')}.
+                        </p>
+                      ) : null}
+                      <div className="storage-root-card__actions">
                         <button
                           type="button"
                           className={isRootOpen ? '' : 'secondary-button'}
                           onClick={() => void openFolderSelection(root.id)}
                           disabled={isSavingStorage}
                         >
-                          {isRootOpen ? 'Refreshing tree...' : 'Select folders'}
+                          {isRootOpen ? 'Editing folders' : 'Select folders'}
+                        </button>
+                        <button type="button" className="secondary-button" onClick={() => beginEditStorageRoot(root.id)}>
+                          Edit
                         </button>
                       </div>
                       {isRootOpen ? (
@@ -2585,7 +3572,7 @@ export function App() {
                               title="Close folder selection"
                             >
                               <span className="button-icon">
-                                <X aria-hidden="true" />
+                                <PanelRightClose aria-hidden="true" />
                               </span>
                             </button>
                           </div>
@@ -2598,18 +3585,8 @@ export function App() {
                             <div><dt>Role</dt><dd>{root.role}</dd></div>
                             <div><dt>Writable</dt><dd>{root.writable ? 'Yes' : 'No'}</dd></div>
                             <div><dt>Watch folders</dt><dd>{formatCount(root.dependentWatchFolderCount)}</dd></div>
-                            <div><dt>Presets</dt><dd>{formatCount(root.dependentPresetCount)}</dd></div>
-                            <div><dt>Asset instances</dt><dd>{formatCount(root.dependentAssetInstanceCount)}</dd></div>
                           </dl>
-                          {!canDeleteRoot ? (
-                            <p className="muted section-note">
-                              Delete is blocked while this root is used by {deleteBlockedReasons.join(', ')}.
-                            </p>
-                          ) : null}
                           <div className="table-actions">
-                            <button type="button" className="secondary-button" onClick={() => beginEditStorageRoot(root.id)}>
-                              Edit root
-                            </button>
                             <button
                               type="button"
                               className="secondary-button"
@@ -2630,8 +3607,10 @@ export function App() {
             <details className="advanced-panel advanced-panel--section">
               <summary>Advanced storage maintenance</summary>
               <div className="advanced-panel__body">
-                <section className="panel-grid panel-grid--dual">
-              <article className="panel">
+                <details className="advanced-panel">
+                  <summary>Edit storage roots</summary>
+                  <div className="advanced-panel__body">
+              <article className="panel panel--flat">
                 <div className="panel-heading">
                   <div>
                     <span className="panel-kicker">STORAGE ROOTS</span>
@@ -2751,8 +3730,13 @@ export function App() {
                   </table>
                 </div>
               </article>
+                  </div>
+                </details>
 
-              <article className="panel">
+                <details className="advanced-panel">
+                  <summary>Edit organization presets</summary>
+                  <div className="advanced-panel__body">
+              <article className="panel panel--flat">
                 <div className="panel-heading">
                   <div>
                     <span className="panel-kicker">PRESETS</span>
@@ -2877,7 +3861,12 @@ export function App() {
                   </table>
                 </div>
               </article>
-                <section className="panel">
+                  </div>
+                </details>
+                <details className="advanced-panel">
+                  <summary>Watch scope</summary>
+                  <div className="advanced-panel__body">
+                <section className="panel panel--flat">
                   <div className="panel-heading">
                     <div>
                       <span className="panel-kicker">WATCH FOLDERS</span>
@@ -2908,7 +3897,12 @@ export function App() {
                     </table>
                   </div>
                 </section>
-                <section className="panel">
+                  </div>
+                </details>
+                <details className="advanced-panel">
+                  <summary>Runtime tuning</summary>
+                  <div className="advanced-panel__body">
+                <section className="panel panel--flat">
                   <div className="panel-heading">
                     <div>
                       <span className="panel-kicker">RUNTIME TUNING</span>
@@ -2960,7 +3954,8 @@ export function App() {
                     </button>
                   </div>
                 </section>
-                </section>
+                  </div>
+                </details>
               </div>
             </details>
           </>
@@ -2994,6 +3989,32 @@ export function App() {
                   <div>
                     <span className="panel-kicker">QUEUE HEALTH</span>
                     <h3>Execution overview</h3>
+                  </div>
+                  <div className="panel-heading-actions">
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      onClick={() => void startOrganizationQueue()}
+                      disabled={isStartingOrganization || isOrganizationRunning || organizationJobSummary.queued === 0}
+                    >
+                      {isStartingOrganization ? 'Starting...' : 'Run sorting jobs'}
+                    </button>
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      onClick={() => void retryFailedOrganizationJobs()}
+                      disabled={organizationJobSummary.failed === 0}
+                    >
+                      Retry failed sorting
+                    </button>
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      onClick={() => void retryFailedMediaJobs()}
+                      disabled={mediaJobSummary.failed === 0}
+                    >
+                      Retry failed media
+                    </button>
                   </div>
                 </div>
                 <div className="job-summary-grid">
@@ -3044,6 +4065,17 @@ export function App() {
                           >
                             Open asset
                           </button>
+                          <button
+                            type="button"
+                            className="secondary-button"
+                            onClick={() =>
+                              job.queue === 'Organization'
+                                ? void retryOrganizationJob(job.id)
+                                : void retryMediaJob(job.id)
+                            }
+                          >
+                            Retry
+                          </button>
                         </div>
                         <span className="summary-label">
                           {formatEpochMs(job.completedAtEpochMs ?? job.requestedAtEpochMs)}
@@ -3071,18 +4103,42 @@ export function App() {
                     <thead>
                       <tr>
                         <th>Asset</th>
+                        <th>Action</th>
                         <th>Status</th>
                         <th>Requested</th>
                         <th>Error</th>
+                        <th>Actions</th>
                       </tr>
                     </thead>
                     <tbody>
                       {state.jobs?.organizationJobs.slice(0, 100).map((job) => (
                         <tr key={job.id}>
                           <td>{job.assetId ?? job.id}</td>
+                          <td>{job.action ?? '-'}</td>
                           <td><span className={jobStatusPillClass(job.status)}>{job.status}</span></td>
                           <td>{formatEpochMs(job.requestedAtEpochMs)}</td>
                           <td>{job.errorMessage ?? '-'}</td>
+                          <td>
+                            <div className="table-actions">
+                              <button
+                                type="button"
+                                className="secondary-button"
+                                onClick={() => openAssetFromJobs('Organization', job.assetId)}
+                                disabled={!job.assetId}
+                              >
+                                Open asset
+                              </button>
+                              {job.status === 'Failed' ? (
+                                <button
+                                  type="button"
+                                  className="secondary-button"
+                                  onClick={() => void retryOrganizationJob(job.id)}
+                                >
+                                  Retry
+                                </button>
+                              ) : null}
+                            </div>
+                          </td>
                         </tr>
                       ))}
                     </tbody>
@@ -3106,6 +4162,7 @@ export function App() {
                         <th>Status</th>
                         <th>Requested</th>
                         <th>Error</th>
+                        <th>Actions</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -3115,6 +4172,27 @@ export function App() {
                           <td><span className={jobStatusPillClass(job.status)}>{job.status}</span></td>
                           <td>{formatEpochMs(job.requestedAtEpochMs)}</td>
                           <td>{job.errorMessage ?? '-'}</td>
+                          <td>
+                            <div className="table-actions">
+                              <button
+                                type="button"
+                                className="secondary-button"
+                                onClick={() => openAssetFromJobs('Media', job.assetId)}
+                                disabled={!job.assetId}
+                              >
+                                Open asset
+                              </button>
+                              {job.status === 'Failed' ? (
+                                <button
+                                  type="button"
+                                  className="secondary-button"
+                                  onClick={() => void retryMediaJob(job.id)}
+                                >
+                                  Retry
+                                </button>
+                              ) : null}
+                            </div>
+                          </td>
                         </tr>
                       ))}
                     </tbody>

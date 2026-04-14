@@ -37,6 +37,7 @@ export type DashboardResponse = {
   watchFolderCount: number
   inboxAssetCount: number
   reviewAssetCount: number
+  organizationSummary: MediaSummary
   scanSummary: ScanSummary
   mediaSummary: MediaSummary
 }
@@ -44,9 +45,14 @@ export type DashboardResponse = {
 export type InboxAsset = {
   id: string
   title: string
+  seriesName: string | null
   path: string
   primaryThumbnailUrl: string | null
+  previewThumbnailUrls: string[]
   sourceName: string | null
+  duplicateCount: number
+  rating: number | null
+  tags: string[]
   importedAt: string
   reviewStatus: string
   metadataStatus: string
@@ -66,6 +72,8 @@ export type AssetListQuery = {
   offset?: number
   search?: string
   sort?: string
+  sourceName?: string
+  tag?: string
   reviewStatus?: string
   metadataStatus?: string
   thumbnailStatus?: string
@@ -76,6 +84,10 @@ export type JobsResponse = {
   organizationJobs: Array<{
     id: string
     assetId: string | null
+    presetId: string | null
+    action: string | null
+    sourcePath: string | null
+    destinationPath: string | null
     status: string
     requestedAtEpochMs: number
     startedAtEpochMs: number | null
@@ -85,6 +97,10 @@ export type JobsResponse = {
   mediaJobs: Array<{
     id: string
     assetId: string | null
+    presetId: string | null
+    action: string | null
+    sourcePath: string | null
+    destinationPath: string | null
     status: string
     requestedAtEpochMs: number
     startedAtEpochMs: number | null
@@ -160,10 +176,15 @@ export type SceneThumbnail = {
 export type AssetDetailResponse = {
   assetId: string
   title: string
+  seriesName: string | null
   path: string
   videoUrl: string | null
   primaryThumbnailUrl: string | null
   sourceName: string | null
+  duplicateCount: number
+  duplicatePaths: string[]
+  rating: number | null
+  tags: string[]
   fileSizeBytes: number | null
   importedAt: string
   duration: string
@@ -180,6 +201,10 @@ export type AssetDetailResponse = {
 export type OperationResponse = {
   accepted: boolean
   message: string
+}
+
+export type TagSuggestionsResponse = {
+  tags: string[]
 }
 
 function resolveApiBaseUrl() {
@@ -241,6 +266,8 @@ function withPaging(path: string, input?: AssetListQuery) {
   if (input?.offset != null) url.searchParams.set('offset', String(input.offset))
   if (input?.search) url.searchParams.set('search', input.search)
   if (input?.sort) url.searchParams.set('sort', input.sort)
+  if (input?.sourceName) url.searchParams.set('sourceName', input.sourceName)
+  if (input?.tag) url.searchParams.set('tag', input.tag)
   if (input?.reviewStatus) url.searchParams.set('reviewStatus', input.reviewStatus)
   if (input?.metadataStatus) url.searchParams.set('metadataStatus', input.metadataStatus)
   if (input?.thumbnailStatus) url.searchParams.set('thumbnailStatus', input.thumbnailStatus)
@@ -267,6 +294,7 @@ export const api = {
     request<PagedAssetResponse>(withPaging('/api/v1/inbox', input), init),
   jobs: () => request<JobsResponse>('/api/v1/jobs'),
   storage: () => request<StorageConfigurationResponse>('/api/v1/storage'),
+  tags: () => request<TagSuggestionsResponse>('/api/v1/tags'),
   reviewQueue: (input?: AssetListQuery) =>
     request<PagedAssetResponse>(withPaging('/api/v1/review-queue', input)),
   assetDetail: (assetId: string) => request<AssetDetailResponse>(`/api/v1/assets/${assetId}`),
@@ -282,6 +310,21 @@ export const api = {
     request<OperationResponse>(`/api/v1/assets/${assetId}/thumbnails/regenerate`, {
       method: 'POST',
     }),
+  generateThumbnailAtCurrent: (assetId: string, timeSeconds: number) =>
+    request<OperationResponse>(`/api/v1/assets/${assetId}/thumbnails/current`, {
+      method: 'POST',
+      body: JSON.stringify({ timeSeconds }),
+    }),
+  updateAssetRating: (assetId: string, rating: number | null) =>
+    request<OperationResponse>(`/api/v1/assets/${assetId}/rating`, {
+      method: 'POST',
+      body: JSON.stringify({ rating }),
+    }),
+  updateAssetTagsBulk: (assetIds: string[], tags: string[]) =>
+    request<OperationResponse>('/api/v1/assets/bulk-tags', {
+      method: 'POST',
+      body: JSON.stringify({ assetIds, tags }),
+    }),
   applyReviewDecision: (assetId: string, input: { presetId: string; primaryThumbnailId: string | null; tags?: string[] }) =>
     request<OperationResponse>(`/api/v1/review-queue/${assetId}/apply`, {
       method: 'POST',
@@ -294,6 +337,16 @@ export const api = {
   startScan: () => request<OperationResponse>('/api/v1/scan-jobs', { method: 'POST' }),
   startMediaQueue: () =>
     request<OperationResponse>('/api/v1/media-jobs/process-queue', { method: 'POST' }),
+  retryFailedMediaJobs: () =>
+    request<OperationResponse>('/api/v1/media-jobs/retry-failed', { method: 'POST' }),
+  retryMediaJob: (jobId: string) =>
+    request<OperationResponse>(`/api/v1/media-jobs/${jobId}/retry`, { method: 'POST' }),
+  startOrganizationQueue: () =>
+    request<OperationResponse>('/api/v1/organization-jobs/process-queue', { method: 'POST' }),
+  retryFailedOrganizationJobs: () =>
+    request<OperationResponse>('/api/v1/organization-jobs/retry-failed', { method: 'POST' }),
+  retryOrganizationJob: (jobId: string) =>
+    request<OperationResponse>(`/api/v1/organization-jobs/${jobId}/retry`, { method: 'POST' }),
   saveStorageRoot: (input: {
     id?: string
     name: string

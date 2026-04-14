@@ -51,6 +51,7 @@ struct ApiState {
     desktop_worker_executable: PathBuf,
     scan_active: Arc<AtomicBool>,
     media_active: Arc<AtomicBool>,
+    organization_active: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -79,8 +80,18 @@ pub struct DashboardResponse {
     watch_folder_count: usize,
     inbox_asset_count: usize,
     review_asset_count: usize,
+    organization_summary: JobQueueSummaryResponse,
     scan_summary: ScanSummaryResponse,
     media_summary: MediaSummaryResponse,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobQueueSummaryResponse {
+    queued: usize,
+    running: usize,
+    failed: usize,
+    succeeded: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -120,9 +131,14 @@ pub struct InboxResponse {
 pub struct AssetListItemResponse {
     id: String,
     title: String,
+    series_name: Option<String>,
     path: String,
     primary_thumbnail_url: Option<String>,
+    preview_thumbnail_urls: Vec<String>,
     source_name: Option<String>,
+    duplicate_count: usize,
+    rating: Option<u8>,
+    tags: Vec<String>,
     imported_at: String,
     review_status: String,
     metadata_status: String,
@@ -219,10 +235,15 @@ pub struct ReviewQueueResponse {
 pub struct AssetDetailResponse {
     asset_id: String,
     title: String,
+    series_name: Option<String>,
     path: String,
     video_url: Option<String>,
     primary_thumbnail_url: Option<String>,
     source_name: Option<String>,
+    duplicate_count: usize,
+    duplicate_paths: Vec<String>,
+    rating: Option<u8>,
+    tags: Vec<String>,
     file_size_bytes: Option<u64>,
     imported_at: String,
     duration: String,
@@ -253,6 +274,10 @@ pub struct SceneThumbnailResponse {
 pub struct JobSummaryResponse {
     id: String,
     asset_id: Option<String>,
+    preset_id: Option<String>,
+    action: Option<String>,
+    source_path: Option<String>,
+    destination_path: Option<String>,
     status: String,
     requested_at_epoch_ms: u64,
     started_at_epoch_ms: Option<u64>,
@@ -267,6 +292,12 @@ pub struct OperationResponse {
     message: String,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TagSuggestionsResponse {
+    tags: Vec<String>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ApplyReviewDecisionRequest {
@@ -278,15 +309,36 @@ struct ApplyReviewDecisionRequest {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct GenerateThumbnailAtRequest {
+    time_seconds: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateRatingRequest {
+    rating: Option<u8>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BulkTagUpdateRequest {
+    asset_ids: Vec<String>,
+    tags: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ListQuery {
     limit: Option<usize>,
     offset: Option<usize>,
     search: Option<String>,
     sort: Option<String>,
+    source_name: Option<String>,
     review_status: Option<String>,
     metadata_status: Option<String>,
     thumbnail_status: Option<String>,
     media_health_status: Option<String>,
+    tag: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -372,11 +424,14 @@ impl IntoResponse for ApiError {
 }
 
 pub async fn run_server(config: ApiServerConfig) -> anyhow::Result<()> {
+    recover_stale_background_jobs(&config.app_data_dir)?;
+
     let state = ApiState {
         app_data_dir: config.app_data_dir,
         desktop_worker_executable: config.desktop_worker_executable,
         scan_active: Arc::new(AtomicBool::new(false)),
         media_active: Arc::new(AtomicBool::new(false)),
+        organization_active: Arc::new(AtomicBool::new(false)),
     };
 
     let router = Router::new()
@@ -386,6 +441,7 @@ pub async fn run_server(config: ApiServerConfig) -> anyhow::Result<()> {
         .route("/api/v1/inbox", get(inbox))
         .route("/api/v1/jobs", get(jobs))
         .route("/api/v1/storage", get(storage_configuration))
+        .route("/api/v1/tags", get(list_tags))
         .route("/api/v1/runtime-settings", post(save_runtime_settings))
         .route("/api/v1/storage-roots", post(save_storage_root))
         .route("/api/v1/storage-roots/{storage_root_id}", delete(delete_storage_root))
@@ -413,10 +469,21 @@ pub async fn run_server(config: ApiServerConfig) -> anyhow::Result<()> {
             "/api/v1/assets/{asset_id}/thumbnails/regenerate",
             post(regenerate_non_primary_thumbnails),
         )
+        .route(
+            "/api/v1/assets/{asset_id}/thumbnails/current",
+            post(generate_thumbnail_at_current),
+        )
+        .route("/api/v1/assets/{asset_id}/rating", post(update_asset_rating))
+        .route("/api/v1/assets/bulk-tags", post(update_asset_tags_bulk))
         .route("/api/v1/review-queue/{asset_id}/apply", post(apply_review_decision))
         .route("/api/v1/review-queue/{asset_id}/defer", post(defer_review_asset))
         .route("/api/v1/scan-jobs", post(start_scan_job))
+        .route("/api/v1/organization-jobs/process-queue", post(start_organization_job))
+        .route("/api/v1/organization-jobs/retry-failed", post(retry_failed_organization_jobs))
+        .route("/api/v1/organization-jobs/{job_id}/retry", post(retry_organization_job))
         .route("/api/v1/media-jobs/process-queue", post(start_media_job))
+        .route("/api/v1/media-jobs/retry-failed", post(retry_failed_media_jobs))
+        .route("/api/v1/media-jobs/{job_id}/retry", post(retry_media_job))
         .layer(CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any))
         .with_state(state);
 
@@ -426,6 +493,71 @@ pub async fn run_server(config: ApiServerConfig) -> anyhow::Result<()> {
     axum::serve(listener, router)
         .await
         .context("API server stopped unexpectedly")
+}
+
+fn recover_stale_background_jobs(app_data_dir: &Path) -> anyhow::Result<()> {
+    let database = SqliteDatabase::open(&DatabaseLocation::new(database_path(app_data_dir)))
+        .context("failed to open database for stale job recovery")?;
+
+    let recovered_media = recover_stale_media_jobs(&database)
+        .context("failed to recover stale media jobs")?;
+    let recovered_organization = recover_stale_organization_jobs(&database)
+        .context("failed to recover stale organization jobs")?;
+    let recovered_scans = recover_stale_scan_sessions(&database)
+        .context("failed to recover stale scan sessions")?;
+
+    if recovered_media > 0 || recovered_organization > 0 || recovered_scans > 0 {
+        eprintln!(
+            "Recovered stale jobs: media={recovered_media}, organization={recovered_organization}, scans={recovered_scans}"
+        );
+    }
+
+    Ok(())
+}
+
+fn recover_stale_media_jobs(database: &SqliteDatabase) -> anyhow::Result<usize> {
+    let mut recovered = 0usize;
+    for mut job in database.list_all_media_enrichment_jobs()? {
+        if job.status != MediaEnrichmentJobStatus::Running {
+            continue;
+        }
+        job.status = MediaEnrichmentJobStatus::Queued;
+        job.started_at_epoch_ms = None;
+        job.completed_at_epoch_ms = None;
+        job.error_message = None;
+        database.upsert_media_enrichment_job(&job)?;
+        recovered += 1;
+    }
+    Ok(recovered)
+}
+
+fn recover_stale_organization_jobs(database: &SqliteDatabase) -> anyhow::Result<usize> {
+    let mut recovered = 0usize;
+    for mut job in database.list_pending_jobs()? {
+        if job.status != OrganizationJobStatus::Running {
+            continue;
+        }
+        job.status = OrganizationJobStatus::Queued;
+        job.completed_at_epoch_ms = None;
+        job.error_message = None;
+        database.enqueue_job(&job)?;
+        recovered += 1;
+    }
+    Ok(recovered)
+}
+
+fn recover_stale_scan_sessions(database: &SqliteDatabase) -> anyhow::Result<usize> {
+    let Some(mut session) = database.latest_scan_session()? else {
+        return Ok(0);
+    };
+    if session.status != ScanSessionStatus::Running {
+        return Ok(0);
+    }
+    session.status = ScanSessionStatus::Failed;
+    session.completed_at_epoch_ms = Some(now_epoch_ms());
+    session.error_message = Some("Scan worker ended unexpectedly; session was recovered on API startup.".into());
+    database.upsert_scan_session(&session)?;
+    Ok(1)
 }
 
 pub fn parse_config_from_env_and_args() -> anyhow::Result<ApiServerConfig> {
@@ -578,6 +710,9 @@ async fn dashboard(State(state): State<ApiState>) -> Result<Json<DashboardRespon
     let media_jobs = database
         .list_all_media_enrichment_jobs()
         .map_err(|error| ApiError::internal(format!("failed to load media jobs: {error}")))?;
+    let organization_jobs = database
+        .list_all_jobs()
+        .map_err(|error| ApiError::internal(format!("failed to load organization jobs: {error}")))?;
 
     let review_asset_count = assets
         .iter()
@@ -606,6 +741,24 @@ async fn dashboard(State(state): State<ApiState>) -> Result<Json<DashboardRespon
             started_at: None,
             completed_at: None,
         });
+    let organization_summary = JobQueueSummaryResponse {
+        queued: organization_jobs
+            .iter()
+            .filter(|job| job.status == OrganizationJobStatus::Queued)
+            .count(),
+        running: organization_jobs
+            .iter()
+            .filter(|job| job.status == OrganizationJobStatus::Running)
+            .count(),
+        failed: organization_jobs
+            .iter()
+            .filter(|job| job.status == OrganizationJobStatus::Failed)
+            .count(),
+        succeeded: organization_jobs
+            .iter()
+            .filter(|job| job.status == OrganizationJobStatus::Succeeded)
+            .count(),
+    };
     let media_summary = MediaSummaryResponse {
         queued: media_jobs
             .iter()
@@ -630,6 +783,7 @@ async fn dashboard(State(state): State<ApiState>) -> Result<Json<DashboardRespon
         watch_folder_count: watch_folders.len(),
         inbox_asset_count: assets.len(),
         review_asset_count,
+        organization_summary,
         scan_summary,
         media_summary,
     }))
@@ -640,7 +794,7 @@ async fn inbox(
     Query(query): Query<ListQuery>,
 ) -> Result<Json<InboxResponse>, ApiError> {
     let database = open_database(&state.app_data_dir)?;
-    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let limit = query.limit.unwrap_or(50).clamp(1, 1000);
     let offset = query.offset.unwrap_or(0);
     let search = query.search.as_deref().map(str::trim).filter(|value| !value.is_empty());
     let (total, assets) =
@@ -663,6 +817,10 @@ async fn jobs(State(state): State<ApiState>) -> Result<Json<JobsResponse>, ApiEr
         .map(|job| JobSummaryResponse {
             id: job.id.0,
             asset_id: Some(job.asset_id.0),
+            preset_id: job.preset_id.as_ref().map(|preset_id| preset_id.0.clone()),
+            action: Some(format!("{:?}", job.action)),
+            source_path: Some(job.source_path.to_string_lossy().to_string()),
+            destination_path: Some(job.destination_path.to_string_lossy().to_string()),
             status: format!("{:?}", job.status),
             requested_at_epoch_ms: job.requested_at_epoch_ms,
             started_at_epoch_ms: None,
@@ -677,6 +835,10 @@ async fn jobs(State(state): State<ApiState>) -> Result<Json<JobsResponse>, ApiEr
         .map(|job| JobSummaryResponse {
             id: job.id.0,
             asset_id: Some(job.asset_id.0),
+            preset_id: None,
+            action: None,
+            source_path: None,
+            destination_path: None,
             status: format!("{:?}", job.status),
             requested_at_epoch_ms: job.requested_at_epoch_ms,
             started_at_epoch_ms: job.started_at_epoch_ms,
@@ -795,6 +957,21 @@ async fn storage_configuration(
             .collect(),
         runtime_settings,
     }))
+}
+
+async fn list_tags(State(state): State<ApiState>) -> Result<Json<TagSuggestionsResponse>, ApiError> {
+    let database = open_database(&state.app_data_dir)?;
+    let mut statement = database
+        .connection()
+        .prepare("SELECT DISTINCT tag FROM asset_tags ORDER BY tag COLLATE NOCASE ASC")
+        .map_err(|error| ApiError::internal(format!("failed to prepare tag suggestion query: {error}")))?;
+    let rows = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|error| ApiError::internal(format!("failed to query tag suggestions: {error}")))?;
+    let tags = rows
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|error| ApiError::internal(format!("failed to map tag suggestions: {error}")))?;
+    Ok(Json(TagSuggestionsResponse { tags }))
 }
 
 async fn save_runtime_settings(
@@ -1104,7 +1281,7 @@ async fn review_queue(
     Query(query): Query<ListQuery>,
 ) -> Result<Json<ReviewQueueResponse>, ApiError> {
     let database = open_database(&state.app_data_dir)?;
-    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let limit = query.limit.unwrap_or(50).clamp(1, 1000);
     let offset = query.offset.unwrap_or(0);
     let search = query.search.as_deref().map(str::trim).filter(|value| !value.is_empty());
     let (total, assets) =
@@ -1136,7 +1313,7 @@ async fn asset_detail(
     let instances = database
         .list_instances_for_asset(&asset_key)
         .map_err(|error| ApiError::internal(format!("failed to load instances: {error}")))?;
-    let detail = build_asset_detail(&asset, &instances, &storage_roots);
+    let detail = build_asset_detail(&database, &asset, &instances, &storage_roots)?;
 
     let thumbnails = database
         .list_thumbnails_for_asset(&asset_key)
@@ -1144,10 +1321,15 @@ async fn asset_detail(
     Ok(Json(AssetDetailResponse {
         asset_id: asset_id.clone(),
         title: detail.title,
+        series_name: detail.series_name,
         path: detail.path,
         video_url: detail.video_url,
         primary_thumbnail_url: detail.primary_thumbnail_url,
         source_name: detail.source_name,
+        duplicate_count: detail.duplicate_count,
+        duplicate_paths: detail.duplicate_paths,
+        rating: detail.rating,
+        tags: asset.tags.clone(),
         file_size_bytes: detail.file_size_bytes,
         imported_at: detail.imported_at,
         duration: detail.duration,
@@ -1401,6 +1583,127 @@ async fn regenerate_non_primary_thumbnails(
     ))
 }
 
+async fn generate_thumbnail_at_current(
+    State(state): State<ApiState>,
+    AxumPath(asset_id): AxumPath<String>,
+    Json(input): Json<GenerateThumbnailAtRequest>,
+) -> Result<(StatusCode, Json<OperationResponse>), ApiError> {
+    let database = open_database(&state.app_data_dir)?;
+    let _ = find_asset(&database, &asset_id)?;
+    if !state.desktop_worker_executable.exists() {
+        return Err(ApiError::internal(format!(
+            "desktop worker executable was not found at {}",
+            state.desktop_worker_executable.display()
+        )));
+    }
+
+    let executable = state.desktop_worker_executable.clone();
+    let app_data_dir = state.app_data_dir.clone();
+    let asset_id_for_worker = asset_id.clone();
+    let time_seconds = input.time_seconds;
+
+    tokio::task::spawn_blocking(move || {
+        let output = Command::new(&executable)
+            .args([
+                "--worker-mode",
+                "thumbnail-at",
+                "--app-data-dir",
+                &app_data_dir.to_string_lossy(),
+                "--asset-id",
+                &asset_id_for_worker,
+                "--time-seconds",
+                &time_seconds.to_string(),
+            ])
+            .output()
+            .map_err(|error| format!("failed to start thumbnail-at worker: {error}"))?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            let detail = if !stderr.is_empty() { stderr } else { stdout };
+            Err(format!(
+                "thumbnail-at worker exited with {}{}",
+                output.status,
+                if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {detail}")
+                }
+            ))
+        }
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("thumbnail-at task failed: {error}")))?
+    .map_err(ApiError::internal)?;
+
+    Ok((
+        StatusCode::OK,
+        Json(OperationResponse {
+            accepted: true,
+            message: format!("Generated thumbnail at {}s for {asset_id}", time_seconds),
+        }),
+    ))
+}
+
+async fn update_asset_rating(
+    State(state): State<ApiState>,
+    AxumPath(asset_id): AxumPath<String>,
+    Json(input): Json<UpdateRatingRequest>,
+) -> Result<(StatusCode, Json<OperationResponse>), ApiError> {
+    let database = open_database(&state.app_data_dir)?;
+    let result = update_asset_rating_internal(&database, &asset_id, input.rating)?;
+    Ok((StatusCode::OK, Json(result)))
+}
+
+async fn update_asset_tags_bulk(
+    State(state): State<ApiState>,
+    Json(input): Json<BulkTagUpdateRequest>,
+) -> Result<(StatusCode, Json<OperationResponse>), ApiError> {
+    let database = open_database(&state.app_data_dir)?;
+    let mut tags = input
+        .tags
+        .into_iter()
+        .map(|tag| tag.trim().to_string())
+        .filter(|tag| !tag.is_empty())
+        .collect::<Vec<_>>();
+    tags.sort();
+    tags.dedup();
+    if tags.is_empty() {
+        return Err(ApiError::bad_request("at least one tag is required"));
+    }
+    if input.asset_ids.is_empty() {
+        return Err(ApiError::bad_request("at least one asset is required"));
+    }
+
+    let mut updated = 0usize;
+    for asset_id in input.asset_ids {
+        let mut asset = find_asset(&database, &asset_id)?;
+        let original_len = asset.tags.len();
+        for tag in &tags {
+            if !asset.tags.iter().any(|existing| existing.eq_ignore_ascii_case(tag)) {
+                asset.tags.push(tag.clone());
+            }
+        }
+        asset.tags.sort();
+        asset.tags.dedup();
+        if asset.tags.len() != original_len {
+            database
+                .upsert_asset(&asset)
+                .map_err(|error| ApiError::internal(format!("failed to save bulk tags: {error}")))?;
+        }
+        updated += 1;
+    }
+
+    Ok((
+        StatusCode::OK,
+        Json(OperationResponse {
+            accepted: true,
+            message: format!("Added {} tag(s) to {} asset(s)", tags.len(), updated),
+        }),
+    ))
+}
+
 async fn apply_review_decision(
     State(state): State<ApiState>,
     AxumPath(asset_id): AxumPath<String>,
@@ -1428,6 +1731,8 @@ async fn start_scan_job(
     }
 
     let database = open_database(&state.app_data_dir)?;
+    recover_stale_scan_sessions(&database)
+        .map_err(|error| ApiError::internal(format!("failed to recover stale scan sessions: {error}")))?;
     let watch_folders = database
         .list_watch_folders()
         .map_err(|error| ApiError::internal(format!("failed to load watch folders: {error}")))?;
@@ -1463,6 +1768,8 @@ async fn start_media_job(
     }
 
     let database = open_database(&state.app_data_dir)?;
+    recover_stale_media_jobs(&database)
+        .map_err(|error| ApiError::internal(format!("failed to recover stale media jobs: {error}")))?;
     let pending_jobs = database
         .list_pending_media_enrichment_jobs()
         .map_err(|error| ApiError::internal(format!("failed to load media jobs: {error}")))?;
@@ -1484,6 +1791,99 @@ async fn start_media_job(
         Json(OperationResponse {
             accepted: true,
             message: "Started media worker".into(),
+        }),
+    ))
+}
+
+async fn start_organization_job(
+    State(state): State<ApiState>,
+) -> Result<(StatusCode, Json<OperationResponse>), ApiError> {
+    if state.organization_active.swap(true, Ordering::SeqCst) {
+        return Err(ApiError::conflict("organization worker is already starting"));
+    }
+
+    let database = open_database(&state.app_data_dir)?;
+    recover_stale_organization_jobs(&database)
+        .map_err(|error| ApiError::internal(format!("failed to recover stale organization jobs: {error}")))?;
+    let pending_jobs = database
+        .list_pending_jobs()
+        .map_err(|error| ApiError::internal(format!("failed to load organization jobs: {error}")))?;
+    if pending_jobs.is_empty() {
+        state.organization_active.store(false, Ordering::SeqCst);
+        return Err(ApiError::bad_request("no queued organization jobs"));
+    }
+    if pending_jobs
+        .iter()
+        .any(|job| job.status == OrganizationJobStatus::Running)
+    {
+        state.organization_active.store(false, Ordering::SeqCst);
+        return Err(ApiError::conflict("organization queue is already running"));
+    }
+
+    spawn_worker(&state, "organization", Arc::clone(&state.organization_active))?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(OperationResponse {
+            accepted: true,
+            message: "Started organization worker".into(),
+        }),
+    ))
+}
+
+async fn retry_failed_organization_jobs(
+    State(state): State<ApiState>,
+) -> Result<(StatusCode, Json<OperationResponse>), ApiError> {
+    let database = open_database(&state.app_data_dir)?;
+    let retried = retry_failed_organization_jobs_internal(&database, None)?;
+    Ok((
+        StatusCode::OK,
+        Json(OperationResponse {
+            accepted: true,
+            message: format!("Queued {retried} failed sorting job(s) for retry"),
+        }),
+    ))
+}
+
+async fn retry_organization_job(
+    State(state): State<ApiState>,
+    AxumPath(job_id): AxumPath<String>,
+) -> Result<(StatusCode, Json<OperationResponse>), ApiError> {
+    let database = open_database(&state.app_data_dir)?;
+    let retried = retry_failed_organization_jobs_internal(&database, Some(job_id.as_str()))?;
+    Ok((
+        StatusCode::OK,
+        Json(OperationResponse {
+            accepted: true,
+            message: format!("Queued {retried} sorting job(s) for retry"),
+        }),
+    ))
+}
+
+async fn retry_failed_media_jobs(
+    State(state): State<ApiState>,
+) -> Result<(StatusCode, Json<OperationResponse>), ApiError> {
+    let database = open_database(&state.app_data_dir)?;
+    let retried = retry_failed_media_jobs_internal(&database, None)?;
+    Ok((
+        StatusCode::OK,
+        Json(OperationResponse {
+            accepted: true,
+            message: format!("Queued {retried} failed media job(s) for retry"),
+        }),
+    ))
+}
+
+async fn retry_media_job(
+    State(state): State<ApiState>,
+    AxumPath(job_id): AxumPath<String>,
+) -> Result<(StatusCode, Json<OperationResponse>), ApiError> {
+    let database = open_database(&state.app_data_dir)?;
+    let retried = retry_failed_media_jobs_internal(&database, Some(job_id.as_str()))?;
+    Ok((
+        StatusCode::OK,
+        Json(OperationResponse {
+            accepted: true,
+            message: format!("Queued {retried} media job(s) for retry"),
         }),
     ))
 }
@@ -1619,6 +2019,30 @@ fn toggle_thumbnail_pin_internal(
             "Pinned thumbnail".into()
         } else {
             "Unpinned thumbnail".into()
+        },
+    })
+}
+
+fn update_asset_rating_internal(
+    database: &SqliteDatabase,
+    asset_id: &str,
+    rating: Option<u8>,
+) -> Result<OperationResponse, ApiError> {
+    if rating.is_some_and(|value| !(1..=5).contains(&value)) {
+        return Err(ApiError::bad_request("rating must be between 1 and 5"));
+    }
+
+    let mut asset = find_asset(database, asset_id)?;
+    asset.rating = rating;
+    database
+        .upsert_asset(&asset)
+        .map_err(|error| ApiError::internal(format!("failed to update asset rating: {error}")))?;
+
+    Ok(OperationResponse {
+        accepted: true,
+        message: match rating {
+            Some(value) => format!("Updated rating to {value}"),
+            None => "Cleared rating".into(),
         },
     })
 }
@@ -1772,12 +2196,87 @@ fn defer_review_asset_internal(
     })
 }
 
+fn retry_failed_organization_jobs_internal(
+    database: &SqliteDatabase,
+    job_id: Option<&str>,
+) -> Result<usize, ApiError> {
+    let mut jobs = database
+        .list_all_jobs()
+        .map_err(|error| ApiError::internal(format!("failed to load organization jobs: {error}")))?;
+    let mut retried = 0usize;
+    let now = now_epoch_ms();
+
+    for job in &mut jobs {
+        if job.status != OrganizationJobStatus::Failed {
+            continue;
+        }
+        if let Some(target_job_id) = job_id {
+            if job.id.0 != target_job_id {
+                continue;
+            }
+        }
+        job.status = OrganizationJobStatus::Queued;
+        job.requested_at_epoch_ms = now + retried as u64;
+        job.completed_at_epoch_ms = None;
+        job.error_message = None;
+        database
+            .enqueue_job(job)
+            .map_err(|error| ApiError::internal(format!("failed to queue organization retry: {error}")))?;
+        retried += 1;
+    }
+
+    if retried == 0 {
+        return Err(ApiError::bad_request("no failed sorting jobs matched for retry"));
+    }
+    Ok(retried)
+}
+
+fn retry_failed_media_jobs_internal(
+    database: &SqliteDatabase,
+    job_id: Option<&str>,
+) -> Result<usize, ApiError> {
+    let mut jobs = database
+        .list_all_media_enrichment_jobs()
+        .map_err(|error| ApiError::internal(format!("failed to load media jobs: {error}")))?;
+    let mut retried = 0usize;
+    let now = now_epoch_ms();
+
+    for job in &mut jobs {
+        if job.status != MediaEnrichmentJobStatus::Failed {
+            continue;
+        }
+        if let Some(target_job_id) = job_id {
+            if job.id.0 != target_job_id {
+                continue;
+            }
+        }
+        job.status = MediaEnrichmentJobStatus::Queued;
+        job.requested_at_epoch_ms = now + retried as u64;
+        job.started_at_epoch_ms = None;
+        job.completed_at_epoch_ms = None;
+        job.error_message = None;
+        database
+            .upsert_media_enrichment_job(job)
+            .map_err(|error| ApiError::internal(format!("failed to queue media retry: {error}")))?;
+        retried += 1;
+    }
+
+    if retried == 0 {
+        return Err(ApiError::bad_request("no failed media jobs matched for retry"));
+    }
+    Ok(retried)
+}
+
 struct AssetSummaryView {
     title: String,
+    series_name: Option<String>,
     path: String,
     video_url: Option<String>,
     primary_thumbnail_url: Option<String>,
     source_name: Option<String>,
+    duplicate_count: usize,
+    duplicate_paths: Vec<String>,
+    rating: Option<u8>,
     file_size_bytes: Option<u64>,
     imported_at: String,
     duration: String,
@@ -1791,10 +2290,11 @@ struct AssetSummaryView {
 }
 
 fn build_asset_detail(
+    database: &SqliteDatabase,
     asset: &VideoAsset,
     instances: &[AssetInstance],
     storage_roots: &[ghiaccio_core::domain::StorageRoot],
-) -> AssetSummaryView {
+) -> Result<AssetSummaryView, ApiError> {
     let asset_id = asset.id.0.clone();
     let preferred_instance = preferred_instance(instances);
     let title = preferred_instance
@@ -1806,6 +2306,7 @@ fn build_asset_detail(
                 .map(ToOwned::to_owned)
         })
         .unwrap_or_else(|| asset.id.0.clone());
+    let series_name = infer_series_name(&title);
     let path = preferred_instance
         .map(|instance| instance.path.to_string_lossy().to_string())
         .unwrap_or_default();
@@ -1821,9 +2322,12 @@ fn build_asset_detail(
         .and_then(|path| std::fs::metadata(path).err())
         .map(|error| describe_media_access_error(&error));
     let media_available = media_error.is_none() && media_path.is_some();
+    let duplicate_count = duplicate_count_for_instances(database, &asset.id, instances)?;
+    let duplicate_paths = duplicate_paths_for_instances(database, &asset.id, instances)?;
 
-    AssetSummaryView {
+    Ok(AssetSummaryView {
         title,
+        series_name,
         path,
         video_url: preferred_instance.map(|_| format!("/api/v1/assets/{asset_id}/video")),
         primary_thumbnail_url: asset
@@ -1831,6 +2335,9 @@ fn build_asset_detail(
             .as_ref()
             .map(|_| format!("/api/v1/assets/{asset_id}/primary-thumbnail")),
         source_name,
+        duplicate_count,
+        duplicate_paths,
+        rating: asset.rating,
         file_size_bytes: preferred_instance.map(|instance| instance.file_size_bytes),
         imported_at: format_epoch_ms(Some(asset.imported_at_epoch_ms)).unwrap_or_else(|| "-".into()),
         duration: format_duration(&asset.metadata),
@@ -1841,7 +2348,7 @@ fn build_asset_detail(
         media_health_status: format!("{:?}", asset.media_health_status),
         media_available,
         media_error,
-    }
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -1854,6 +2361,8 @@ struct AssetListSqlRow {
     id: String,
     path: Option<String>,
     source_name: Option<String>,
+    duplicate_count: usize,
+    rating: Option<u8>,
     imported_at_epoch_ms: u64,
     review_status: String,
     metadata_status: String,
@@ -1889,6 +2398,12 @@ fn query_asset_list_rows(
         ));
         params.push(placeholder.clone());
         params.push(placeholder);
+    }
+
+    if let Some(source_name) = query.source_name.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
+        let next_index = params.len() + 1;
+        where_clauses.push(format!("LOWER(COALESCE(sr.name, '')) = ?{next_index}"));
+        params.push(source_name.to_ascii_lowercase());
     }
 
     if let Some(review_status) = query.review_status.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
@@ -1930,9 +2445,19 @@ fn query_asset_list_rows(
         params.push(media_health_status.to_string());
     }
 
+    if let Some(tag) = query.tag.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
+        let next_index = params.len() + 1;
+        where_clauses.push(format!(
+            "EXISTS (SELECT 1 FROM asset_tags at WHERE at.asset_id = a.id AND LOWER(at.tag) = ?{next_index})"
+        ));
+        params.push(tag.to_ascii_lowercase());
+    }
+
     let where_sql = where_clauses.join(" AND ");
     let order_sql = match query.sort.as_deref() {
         Some("importedAtAsc") => "a.imported_at_epoch_ms ASC, a.id ASC",
+        Some("ratingDesc") => "COALESCE(a.rating, 0) DESC, a.imported_at_epoch_ms DESC, a.id DESC",
+        Some("ratingAsc") => "COALESCE(a.rating, 0) ASC, a.imported_at_epoch_ms DESC, a.id DESC",
         Some("titleAsc") => "LOWER(COALESCE(pi.path, '')) ASC, a.id ASC",
         Some("titleDesc") => "LOWER(COALESCE(pi.path, '')) DESC, a.id DESC",
         _ => "a.imported_at_epoch_ms DESC, a.id DESC",
@@ -1944,6 +2469,7 @@ fn query_asset_list_rows(
                     ai.asset_id,
                     ai.path,
                     ai.storage_root_id,
+                    ai.content_signature,
                     ROW_NUMBER() OVER (
                         PARTITION BY ai.asset_id
                         ORDER BY CASE WHEN ai.status = 'Present' THEN 0 ELSE 1 END, ai.created_at_epoch_ms ASC
@@ -1951,6 +2477,15 @@ fn query_asset_list_rows(
                 FROM asset_instances ai
             )
             WHERE row_rank = 1
+        ),
+        duplicate_signatures AS (
+            SELECT
+                ai.content_signature,
+                COUNT(DISTINCT ai.asset_id) AS duplicate_count
+            FROM asset_instances ai
+            WHERE ai.content_signature IS NOT NULL
+              AND ai.status = 'Present'
+            GROUP BY ai.content_signature
         )
     ";
 
@@ -1979,6 +2514,8 @@ fn query_asset_list_rows(
             a.id,
             pi.path,
             sr.name AS source_name,
+            COALESCE(ds.duplicate_count, 1) AS duplicate_count,
+            a.rating,
             a.imported_at_epoch_ms,
             a.review_status,
             a.metadata_status,
@@ -1988,6 +2525,7 @@ fn query_asset_list_rows(
         FROM assets a
         LEFT JOIN preferred_instances pi ON pi.asset_id = a.id
         LEFT JOIN storage_roots sr ON sr.id = pi.storage_root_id
+        LEFT JOIN duplicate_signatures ds ON ds.content_signature = pi.content_signature
         WHERE {where_sql}
         ORDER BY {order_sql}
         LIMIT ?{limit_index} OFFSET ?{offset_index}"
@@ -2003,6 +2541,8 @@ fn query_asset_list_rows(
                 id: row.get("id")?,
                 path: row.get("path")?,
                 source_name: row.get("source_name")?,
+                duplicate_count: row.get("duplicate_count")?,
+                rating: row.get("rating")?,
                 imported_at_epoch_ms: row.get("imported_at_epoch_ms")?,
                 review_status: row.get("review_status")?,
                 metadata_status: row.get("metadata_status")?,
@@ -2013,17 +2553,26 @@ fn query_asset_list_rows(
         })
         .map_err(|error| ApiError::internal(format!("failed to query asset list rows: {error}")))?;
 
-    let assets = rows
+    let rows = rows
         .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(|error| ApiError::internal(format!("failed to map asset list rows: {error}")))?
+        .map_err(|error| ApiError::internal(format!("failed to map asset list rows: {error}")))?;
+    let tag_map = load_tags_for_asset_ids(
+        database,
+        &rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+    )?;
+    let assets = rows
         .into_iter()
-        .map(asset_list_item_from_sql_row)
-        .collect();
+        .map(|row| asset_list_item_from_sql_row(database, row, &tag_map))
+        .collect::<Result<Vec<_>, _>>()?;
 
     Ok((total, assets))
 }
 
-fn asset_list_item_from_sql_row(row: AssetListSqlRow) -> AssetListItemResponse {
+fn asset_list_item_from_sql_row(
+    database: &SqliteDatabase,
+    row: AssetListSqlRow,
+    tag_map: &std::collections::HashMap<String, Vec<String>>,
+) -> Result<AssetListItemResponse, ApiError> {
     let title = row
         .path
         .as_deref()
@@ -2031,22 +2580,172 @@ fn asset_list_item_from_sql_row(row: AssetListSqlRow) -> AssetListItemResponse {
         .and_then(|value| value.to_str())
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| row.id.clone());
+    let series_name = infer_series_name(&title);
     let path = row.path.unwrap_or_default();
     let asset_id = row.id;
-    AssetListItemResponse {
+    let preview_thumbnail_urls = database
+        .list_thumbnails_for_asset(&VideoAssetId(asset_id.clone()))
+        .map_err(|error| ApiError::internal(format!("failed to load preview thumbnails for {asset_id}: {error}")))?
+        .into_iter()
+        .take(6)
+        .map(|thumbnail| format!("/api/v1/assets/{asset_id}/thumbnails/{}", thumbnail.id))
+        .collect::<Vec<_>>();
+
+    Ok(AssetListItemResponse {
         id: asset_id.clone(),
         title,
+        series_name,
         path,
         primary_thumbnail_url: row
             .has_primary_thumbnail
             .then(|| format!("/api/v1/assets/{asset_id}/primary-thumbnail")),
+        preview_thumbnail_urls,
         source_name: row.source_name,
+        duplicate_count: row.duplicate_count.saturating_sub(1),
+        rating: row.rating,
+        tags: tag_map.get(&asset_id).cloned().unwrap_or_default(),
         imported_at: format_epoch_ms(Some(row.imported_at_epoch_ms)).unwrap_or_else(|| "-".into()),
         review_status: row.review_status,
         metadata_status: row.metadata_status,
         thumbnail_status: row.thumbnail_status,
         media_health_status: row.media_health_status,
+    })
+}
+
+fn infer_series_name(title: &str) -> Option<String> {
+    let stem = title.rsplit_once('.').map(|(value, _)| value).unwrap_or(title).trim();
+    if stem.is_empty() {
+        return None;
     }
+    let mut candidate = stem.replace('_', " ").trim().to_string();
+    while matches!(candidate.chars().last(), Some(')' | ']' | '}')) {
+        let open_index = candidate
+            .rfind('(')
+            .into_iter()
+            .chain(candidate.rfind('['))
+            .chain(candidate.rfind('{'))
+            .max();
+        if let Some(open_index) = open_index {
+            if candidate[open_index..].chars().any(|ch| ch.is_ascii_digit()) {
+                candidate.truncate(open_index);
+                candidate = candidate.trim().to_string();
+                continue;
+            }
+        }
+        break;
+    }
+    for separator in [" #", " ep", " EP", " part ", " Part ", " 第"] {
+        if let Some(index) = candidate.find(separator) {
+            candidate.truncate(index);
+            candidate = candidate.trim().to_string();
+        }
+    }
+    while candidate
+        .chars()
+        .last()
+        .is_some_and(|ch| ch.is_ascii_digit() || matches!(ch, '-' | '_' | ' '))
+    {
+        candidate.pop();
+        candidate = candidate.trim_end().to_string();
+    }
+    if candidate.len() < 4 || candidate.eq_ignore_ascii_case(stem) && !candidate.contains(' ') {
+        return None;
+    }
+    Some(candidate)
+}
+
+fn duplicate_count_for_instances(
+    database: &SqliteDatabase,
+    asset_id: &VideoAssetId,
+    instances: &[AssetInstance],
+) -> Result<usize, ApiError> {
+    let Some(signature) = preferred_instance(instances).and_then(|instance| instance.content_signature.as_deref()) else {
+        return Ok(0);
+    };
+    let total: usize = database
+        .connection()
+        .query_row(
+            "SELECT COUNT(DISTINCT asset_id) FROM asset_instances WHERE content_signature = ?1 AND status = 'Present'",
+            [signature],
+            |row| row.get(0),
+        )
+        .map_err(|error| ApiError::internal(format!("failed to count duplicate assets for {}: {error}", asset_id.0)))?;
+    Ok(total.saturating_sub(1))
+}
+
+fn duplicate_paths_for_instances(
+    database: &SqliteDatabase,
+    asset_id: &VideoAssetId,
+    instances: &[AssetInstance],
+) -> Result<Vec<String>, ApiError> {
+    let Some(signature) = preferred_instance(instances).and_then(|instance| instance.content_signature.as_deref()) else {
+        return Ok(Vec::new());
+    };
+
+    let mut statement = database
+        .connection()
+        .prepare(
+            "SELECT DISTINCT path
+             FROM asset_instances
+             WHERE content_signature = ?1
+               AND status = 'Present'
+               AND asset_id <> ?2
+             ORDER BY path ASC",
+        )
+        .map_err(|error| {
+            ApiError::internal(format!(
+                "failed to prepare duplicate paths query for {}: {error}",
+                asset_id.0
+            ))
+        })?;
+
+    let rows = statement
+        .query_map([signature, asset_id.0.as_str()], |row| row.get::<_, String>(0))
+        .map_err(|error| {
+            ApiError::internal(format!(
+                "failed to query duplicate paths for {}: {error}",
+                asset_id.0
+            ))
+        })?;
+
+    rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|error| {
+        ApiError::internal(format!(
+            "failed to map duplicate paths for {}: {error}",
+            asset_id.0
+        ))
+    })
+}
+
+fn load_tags_for_asset_ids(
+    database: &SqliteDatabase,
+    asset_ids: &[&str],
+) -> Result<std::collections::HashMap<String, Vec<String>>, ApiError> {
+    let mut tags_by_asset = std::collections::HashMap::<String, Vec<String>>::new();
+    if asset_ids.is_empty() {
+        return Ok(tags_by_asset);
+    }
+
+    let placeholders = (0..asset_ids.len())
+        .map(|index| format!("?{}", index + 1))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql =
+        format!("SELECT asset_id, tag FROM asset_tags WHERE asset_id IN ({placeholders}) ORDER BY asset_id, tag");
+    let mut statement = database
+        .connection()
+        .prepare(&sql)
+        .map_err(|error| ApiError::internal(format!("failed to prepare asset tag query: {error}")))?;
+    let rows = statement
+        .query_map(params_from_iter(asset_ids.iter()), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|error| ApiError::internal(format!("failed to query asset tags: {error}")))?;
+    for row in rows {
+        let (asset_id, tag) =
+            row.map_err(|error| ApiError::internal(format!("failed to map asset tags: {error}")))?;
+        tags_by_asset.entry(asset_id).or_default().push(tag);
+    }
+    Ok(tags_by_asset)
 }
 
 fn preferred_instance(instances: &[AssetInstance]) -> Option<&AssetInstance> {

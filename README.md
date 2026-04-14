@@ -60,6 +60,20 @@ pnpm.cmd web:dev
 
 For the current migration work, treat the API server and Web UI as separate processes.
 
+Recommended fixed-path startup on Windows:
+
+```powershell
+pnpm.cmd api:fixed
+pnpm.cmd web:fixed
+```
+
+This copies the latest `ghiaccio-api.exe` and `ghiaccio-desktop.exe` into `run\` and always starts from:
+
+- `C:\Users\mail\Documents\git\ghiaccio-vault\run\ghiaccio-api.exe`
+- `C:\Users\mail\Documents\git\ghiaccio-vault\run\ghiaccio-desktop.exe`
+
+Using a stable path reduces repeated Windows firewall / SmartScreen prompts compared with launching from changing temp build directories.
+
 Recommended startup order:
 
 1. Start the local API server
@@ -107,22 +121,23 @@ On this machine, Windows may keep a previous `ghiaccio-api.exe` locked even afte
 When that happens:
 
 - do not rely on replacing the same target binary in-place
-- build the API into a fresh temp target directory
-- run that temp build on a fresh port
+- build normally into `target\debug`
+- sync the fresh binaries into `run\`
+- start from the fixed `run\` path
 
 Example:
 
 ```powershell
 $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
-cargo build -p ghiaccio-api --target-dir target-api-temp3
-Start-Process -FilePath ".\\target-api-temp3\\debug\\ghiaccio-api.exe" -ArgumentList "--port","43123"
+pnpm.cmd api:sync
+Start-Process -FilePath ".\\run\\ghiaccio-api.exe" -ArgumentList "--host","0.0.0.0","--port","43124"
 ```
 
 Then point the Web UI at that port:
 
 ```powershell
-$env:VITE_API_BASE_URL = "http://127.0.0.1:43123"
-pnpm.cmd --dir apps/web dev -- --host 0.0.0.0 --port 1424 --strictPort
+$env:VITE_API_BASE_URL = "http://127.0.0.1:43124"
+pnpm.cmd --dir apps/web dev -- --host 0.0.0.0 --port 1425 --strictPort
 ```
 
 If an older `cargo` is present earlier on `PATH`, the desktop app scripts force `C:\Users\mail\.cargo\bin` to the front so Tauri uses the `rustup`-managed toolchain.
