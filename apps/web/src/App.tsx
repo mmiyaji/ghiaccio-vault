@@ -1,5 +1,6 @@
 import { useDeferredValue, useEffect, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react'
 import flvjs from 'flv.js'
+import { IconBrandVlc } from '@tabler/icons-react'
 import {
   Funnel,
   CalendarRange,
@@ -8,6 +9,7 @@ import {
   ChevronLeft,
   ChevronRight,
   FolderKanban,
+  ChartColumnBig,
   Inbox,
   LayoutDashboard,
   ListChecks,
@@ -24,6 +26,7 @@ import {
   Sun,
   Trash2,
   Video,
+  Globe2,
   Grid2x2,
 } from 'lucide-react'
 import {
@@ -31,6 +34,9 @@ import {
   type Preset,
   resolveApiUrl,
   type AssetDetailResponse,
+  type AnalyticsBucket,
+  type AnalyticsResponse,
+  type DuplicateGroup,
   type DashboardResponse,
   type FolderTreeNode,
   type HealthResponse,
@@ -40,11 +46,13 @@ import {
   type ProfilesResponse,
   type ProfileCopyEstimateResponse,
   type SceneThumbnail,
+  type StorageAliasAnalysisResponse,
+  type StorageAliasCandidate,
   type StorageConfigurationResponse,
   type VersionResponse,
 } from './api'
 
-type Section = 'overview' | 'profiles' | 'inbox' | 'review' | 'storage' | 'jobs'
+type Section = 'overview' | 'analytics' | 'profiles' | 'inbox' | 'review' | 'storage' | 'jobs'
 
 type AssetListViewOptions = {
   search: string
@@ -64,6 +72,7 @@ type LoadState = {
   health: HealthResponse | null
   version: VersionResponse | null
   dashboard: DashboardResponse | null
+  analytics: AnalyticsResponse | null
   profiles: ProfilesResponse | null
   storage: StorageConfigurationResponse | null
   inbox: PagedAssetResponse
@@ -99,6 +108,7 @@ type ProfilePasscodeDialogState = {
 }
 
 type SectionLoadState = {
+  analytics: boolean
   storage: boolean
   inbox: boolean
   review: boolean
@@ -106,6 +116,7 @@ type SectionLoadState = {
 }
 
 type SectionLoadingState = {
+  analytics: boolean
   storage: boolean
   inbox: boolean
   review: boolean
@@ -157,6 +168,7 @@ const initialState: LoadState = {
   health: null,
   version: null,
   dashboard: null,
+  analytics: null,
   profiles: null,
   storage: null,
   inbox: { total: 0, limit: 50, offset: 0, assets: [] },
@@ -178,6 +190,12 @@ function formatBytes(value: number | null) {
     index += 1
   }
   return `${current.toFixed(index === 0 ? 0 : 1)} ${units[index]}`
+}
+
+function formatPercent(value: number) {
+  if (!Number.isFinite(value) || value <= 0) return '0%'
+  if (value >= 99.95) return '100%'
+  return `${value.toFixed(value >= 10 ? 1 : 2)}%`
 }
 
 function formatTimecode(value: number | null) {
@@ -243,6 +261,14 @@ function formatDurationSeconds(value: number) {
   return seconds === 0 ? `about ${minutes}m` : `about ${minutes}m ${seconds}s`
 }
 
+function formatDurationMs(value: number | null | undefined) {
+  if (!value || value <= 0) return '-'
+  const totalSeconds = Math.floor(value / 1000)
+  const hours = Math.floor(totalSeconds / 3600)
+  const minutes = Math.floor((totalSeconds % 3600) / 60)
+  return `${hours}h ${minutes.toString().padStart(2, '0')}m`
+}
+
 function nextRandomSeed() {
   return Date.now() + Math.floor(Math.random() * 100000)
 }
@@ -265,11 +291,35 @@ function countJobStatuses<T extends { status: string }>(jobs: T[] | null | undef
 }
 
 function jobStatusPillClass(status: string) {
-  const value = status.toLowerCase()
+  const value = normalizeStatusLabel(status).toLowerCase()
   if (value.includes('fail') || value.includes('error')) return 'pill pill--failed'
   if (value.includes('run')) return 'pill pill--running'
   if (value.includes('queue')) return 'pill'
   return 'pill pill--completed'
+}
+
+function normalizeStatusLabel(status: string) {
+  if (status === 'Faild') return 'Failed'
+  if (status.toLowerCase() === 'faild') return 'Failed'
+  return status
+}
+
+function openVideoInVlc(videoUrl: string | null) {
+  const resolvedUrl = resolveApiUrl(videoUrl)
+  if (!resolvedUrl || typeof window === 'undefined') return
+
+  const vlcUrl = `vlc-x-callback://x-callback-url/stream?url=${encodeURIComponent(resolvedUrl)}`
+  window.location.href = vlcUrl
+}
+
+function openVideoInBrowser(videoUrl: string | null) {
+  const resolvedUrl = resolveApiUrl(videoUrl)
+  if (!resolvedUrl || typeof window === 'undefined') return
+  window.open(resolvedUrl, '_blank', 'noopener,noreferrer')
+}
+
+function recordPlayback(assetId: string, source: string) {
+  void api.recordPlayback(assetId, source).catch(() => {})
 }
 
 async function loadProfilesSafely() {
@@ -341,7 +391,14 @@ function AssetVideoPreview({
   asset,
   onCurrentTimeChange,
 }: {
-  asset: { title: string; path: string; videoUrl: string | null; primaryThumbnailUrl: string | null; duration?: string }
+  asset: {
+    id: string
+    title: string
+    path: string
+    videoUrl: string | null
+    primaryThumbnailUrl: string | null
+    duration?: string
+  }
   onCurrentTimeChange?: (seconds: number) => void
 }) {
   const src = resolveApiUrl(asset.videoUrl)
@@ -427,7 +484,10 @@ function AssetVideoPreview({
       <button
         type="button"
         className="video-launcher"
-        onClick={() => setIsActivated(true)}
+        onClick={() => {
+          recordPlayback(asset.id, 'preview')
+          setIsActivated(true)
+        }}
         aria-label={`Play preview for ${asset.title}`}
       >
         <span className="video-launcher__frame">
@@ -484,6 +544,45 @@ function AssetVideoPreview({
         onTimeUpdate={(event) => onCurrentTimeChange?.(event.currentTarget.currentTime)}
       />
     </div>
+  )
+}
+
+function AnalyticsBarChart({
+  title,
+  buckets,
+  metric = 'size',
+}: {
+  title: string
+  buckets: AnalyticsBucket[]
+  metric?: 'size' | 'count'
+}) {
+  const rows = buckets.slice(0, 10)
+  const max = Math.max(1, ...rows.map((row) => (metric === 'count' ? row.assetCount : row.totalSizeBytes)))
+  return (
+    <article className="panel">
+      <div className="panel-heading">
+        <div>
+          <span className="panel-kicker">ANALYSIS</span>
+          <h3>{title}</h3>
+        </div>
+      </div>
+      <div className="analytics-bars">
+        {rows.map((row) => {
+          const value = metric === 'count' ? row.assetCount : row.totalSizeBytes
+          return (
+            <div key={row.label} className="analytics-bars__row">
+              <div className="analytics-bars__meta">
+                <strong>{row.label}</strong>
+                <span>{metric === 'count' ? `${formatCount(row.assetCount)} files` : formatBytes(row.totalSizeBytes)}</span>
+              </div>
+              <div className="analytics-bars__track">
+                <div className="analytics-bars__fill" style={{ width: `${Math.max(4, (value / max) * 100)}%` }} />
+              </div>
+            </div>
+          )
+        })}
+      </div>
+    </article>
   )
 }
 
@@ -751,10 +850,12 @@ function SceneThumbnailStrip({
   )
 }
 
-function SidebarIcon({ name }: { name: 'overview' | 'profiles' | 'inbox' | 'review' | 'storage' | 'jobs' | 'refresh' | 'scan' | 'media' | 'expand' | 'collapse' }) {
+function SidebarIcon({ name }: { name: 'overview' | 'analytics' | 'profiles' | 'inbox' | 'review' | 'storage' | 'jobs' | 'refresh' | 'scan' | 'media' | 'expand' | 'collapse' }) {
   switch (name) {
     case 'overview':
       return <LayoutDashboard aria-hidden="true" />
+    case 'analytics':
+      return <ChartColumnBig aria-hidden="true" />
     case 'profiles':
       return <UserCircle2 aria-hidden="true" />
     case 'inbox':
@@ -831,6 +932,10 @@ function ViewOptionsPanel({
             <select value={value.sort} onChange={(event) => onChange('sort', event.target.value)}>
               <option value="importedAtDesc">Newest first</option>
               <option value="importedAtAsc">Oldest first</option>
+              <option value="lastPlayedDesc">Recently played</option>
+              <option value="lastPlayedAsc">Least recently played</option>
+              <option value="playCountDesc">Most played</option>
+              <option value="playCountAsc">Least played</option>
               <option value="random">Random</option>
               <option value="ratingDesc">Favorite high to low</option>
               <option value="ratingAsc">Favorite low to high</option>
@@ -988,12 +1093,14 @@ export function App() {
     review: { ...initialState.review, limit: initialReviewLimit },
   }))
   const [loadedSections, setLoadedSections] = useState<SectionLoadState>({
+    analytics: false,
     storage: false,
     inbox: false,
     review: false,
     jobs: false,
   })
   const [sectionLoading, setSectionLoading] = useState<SectionLoadingState>({
+    analytics: false,
     storage: false,
     inbox: false,
     review: false,
@@ -1057,6 +1164,9 @@ export function App() {
     null,
   )
   const [editingStorageRootId, setEditingStorageRootId] = useState<string | null>(null)
+  const [storageAliasAnalysis, setStorageAliasAnalysis] = useState<StorageAliasAnalysisResponse | null>(null)
+  const [isRunningStorageAliasAnalysis, setIsRunningStorageAliasAnalysis] = useState(false)
+  const [applyingStorageAliasKey, setApplyingStorageAliasKey] = useState<string | null>(null)
   const [profileCreateDialog, setProfileCreateDialog] = useState<ProfileCreateDialogState>({
     open: false,
     label: '',
@@ -1254,6 +1364,55 @@ export function App() {
     }
   }
 
+  async function runStorageAliasAnalysis() {
+    setIsRunningStorageAliasAnalysis(true)
+    setError(null)
+    try {
+      const analysis = await api.storageAliasAnalysis()
+      setStorageAliasAnalysis(analysis)
+      setMessage(
+        analysis.candidates.length
+          ? `Found ${formatCount(analysis.candidates.length)} storage overlap candidate pairs`
+          : 'No high-overlap storage root pairs found',
+      )
+    } catch (nextError) {
+      setError(nextError instanceof Error ? nextError.message : String(nextError))
+    } finally {
+      setIsRunningStorageAliasAnalysis(false)
+    }
+  }
+
+  async function applyStorageAliasRemediation(candidate: StorageAliasCandidate) {
+    const key = `${candidate.rootAId}:${candidate.rootBId}`
+    setApplyingStorageAliasKey(key)
+    setError(null)
+    try {
+      const result = await api.applyStorageAliasRemediation({
+        keepRootId: candidate.recommendedKeepRootId,
+        disableRootId: candidate.recommendedDisableRootId,
+      })
+      setMessage(result.message)
+      await Promise.all([loadStorage(), runStorageAliasAnalysis(), refreshCore()])
+    } catch (nextError) {
+      setError(nextError instanceof Error ? nextError.message : String(nextError))
+    } finally {
+      setApplyingStorageAliasKey(null)
+    }
+  }
+
+  async function loadAnalytics() {
+    setSectionLoading((current) => ({ ...current, analytics: true }))
+    try {
+      const analytics = await api.analytics()
+      setState((current) => ({ ...current, analytics }))
+      setLoadedSections((current) => ({ ...current, analytics: true }))
+    } catch (nextError) {
+      setError(nextError instanceof Error ? nextError.message : String(nextError))
+    } finally {
+      setSectionLoading((current) => ({ ...current, analytics: false }))
+    }
+  }
+
   function openProfilePasscodeDialog(
     mode: ProfilePasscodeDialogState['mode'],
     profileId: string,
@@ -1303,6 +1462,7 @@ export function App() {
       setReviewViewOptions(nextReviewDefaults)
       setInboxRandomNonce(0)
       setReviewRandomNonce(0)
+      setStorageAliasAnalysis(null)
       setBulkInboxTags('')
       setBulkReviewTags('')
       setBulkInboxAction('')
@@ -1310,12 +1470,13 @@ export function App() {
       setState((current) => ({
         ...current,
         dashboard: null,
+        analytics: null,
         storage: null,
         inbox: { ...current.inbox, total: 0, offset: 0, assets: [] },
         review: { ...current.review, total: 0, offset: 0, assets: [] },
         jobs: null,
       }))
-      setLoadedSections({ storage: false, inbox: false, review: false, jobs: false })
+      setLoadedSections({ analytics: false, storage: false, inbox: false, review: false, jobs: false })
       await refreshCurrentSection()
     } catch (nextError) {
       const message = nextError instanceof Error ? nextError.message : String(nextError)
@@ -1564,6 +1725,10 @@ export function App() {
 
   async function refreshCurrentSection() {
     await refreshCore()
+    if (section === 'analytics') {
+      await loadAnalytics()
+      return
+    }
     if (section === 'storage') {
       await loadStorage()
       return
@@ -1696,6 +1861,10 @@ export function App() {
   }, [isMediaRunning, mediaSucceededCount])
 
   useEffect(() => {
+    if (section === 'analytics' && !loadedSections.analytics) {
+      void loadAnalytics()
+      return
+    }
     if (section === 'storage' && !loadedSections.storage) {
       void loadStorage()
       return
@@ -3079,6 +3248,7 @@ export function App() {
         <nav className="sidebar-nav">
           {[
             ['overview', 'Overview'],
+            ['analytics', 'Analytics'],
             ['profiles', 'Profiles'],
             ['inbox', 'Inbox'],
             ['review', 'Review'],
@@ -3388,9 +3558,9 @@ export function App() {
                     <h3>Latest scan</h3>
                   </div>
                   <span
-                    className={`pill pill--${(state.dashboard?.scanSummary.status ?? 'Idle').toLowerCase()}`}
+                    className={`pill pill--${normalizeStatusLabel(state.dashboard?.scanSummary.status ?? 'Idle').toLowerCase()}`}
                   >
-                    {state.dashboard?.scanSummary.status ?? 'Idle'}
+                    {normalizeStatusLabel(state.dashboard?.scanSummary.status ?? 'Idle')}
                   </span>
                 </div>
                   <dl className="stat-list">
@@ -3478,6 +3648,145 @@ export function App() {
                 </dl>
               </article>
             </section>
+          </>
+        ) : null}
+
+        {section === 'analytics' ? (
+          <>
+            {(() => {
+              const duplicateCoverage =
+                state.analytics && state.analytics.totalPresentAssets > 0
+                  ? (state.analytics.duplicateAssetCount / state.analytics.totalPresentAssets) * 100
+                  : 0
+              const reclaimableRatio =
+                state.analytics && state.analytics.totalSizeBytes > 0
+                  ? (state.analytics.reclaimableSizeBytesEstimate / state.analytics.totalSizeBytes) * 100
+                  : 0
+
+              return (
+                <>
+            <section className="summary-grid">
+              <article className="summary-card">
+                <span className="summary-label">Assets</span>
+                <strong>{formatCount(state.analytics?.totalAssets ?? 0)}</strong>
+                <span className="muted">{formatCount(state.analytics?.totalPresentAssets ?? 0)} present</span>
+              </article>
+              <article className="summary-card">
+                <span className="summary-label">Total size</span>
+                <strong>{formatBytes(state.analytics?.totalSizeBytes ?? 0)}</strong>
+                <span className="muted">avg {formatBytes(state.analytics?.averageSizeBytes ?? 0)}</span>
+              </article>
+              <article className="summary-card">
+                <span className="summary-label">Total duration</span>
+                <strong>{formatDurationMs(state.analytics?.totalDurationMs ?? 0)}</strong>
+                <span className="muted">avg {formatDurationMs(state.analytics?.averageDurationMs ?? 0)}</span>
+              </article>
+              <article className="summary-card">
+                <span className="summary-label">Duplicate savings</span>
+                <strong>{formatBytes(state.analytics?.reclaimableSizeBytesEstimate ?? 0)}</strong>
+                <span className="muted">{formatPercent(reclaimableRatio)} of library size</span>
+              </article>
+            </section>
+            {sectionLoading.analytics ? <p className="section-loading">Loading analytics...</p> : null}
+            {state.analytics ? (
+              <>
+                <section className="panel-grid panel-grid--dual">
+                  <AnalyticsBarChart title="Capacity by source" buckets={state.analytics.bySource} metric="size" />
+                  <AnalyticsBarChart title="Assets by import month" buckets={state.analytics.byImportMonth} metric="count" />
+                </section>
+                <section className="panel-grid panel-grid--dual">
+                  <AnalyticsBarChart title="File size bands" buckets={state.analytics.byFileSizeBand} metric="count" />
+                  <AnalyticsBarChart title="Duration bands" buckets={state.analytics.byDurationBand} metric="count" />
+                </section>
+                <section className="panel-grid panel-grid--dual">
+                  <AnalyticsBarChart title="Play count bands" buckets={state.analytics.byPlayCountBand} metric="count" />
+                  <AnalyticsBarChart title="Review status mix" buckets={state.analytics.byReviewStatus} metric="count" />
+                </section>
+                <section className="panel-grid panel-grid--dual">
+                  <AnalyticsBarChart title="Media health mix" buckets={state.analytics.byMediaHealth} metric="count" />
+                  <article className="panel">
+                    <div className="panel-heading">
+                      <div>
+                        <span className="panel-kicker">DUPLICATES</span>
+                        <h3>Duplicate pressure</h3>
+                      </div>
+                    </div>
+                    <dl className="stat-list">
+                      <div>
+                        <dt>Duplicate groups</dt>
+                        <dd>{formatCount(state.analytics.duplicateGroupCount)}</dd>
+                      </div>
+                      <div>
+                        <dt>Assets in duplicate groups</dt>
+                        <dd>{formatCount(state.analytics.duplicateAssetCount)}</dd>
+                      </div>
+                      <div>
+                        <dt>Present asset coverage</dt>
+                        <dd>{formatPercent(duplicateCoverage)}</dd>
+                      </div>
+                      <div>
+                        <dt>Library reclaim ratio</dt>
+                        <dd>{formatPercent(reclaimableRatio)}</dd>
+                      </div>
+                    </dl>
+                  </article>
+                </section>
+                <section className="panel-grid panel-grid--dual">
+                  <article className="panel">
+                    <div className="panel-heading">
+                      <div>
+                        <span className="panel-kicker">DUPLICATES</span>
+                        <h3>Duplicate impact</h3>
+                      </div>
+                    </div>
+                    <dl className="stat-list">
+                      <div>
+                        <dt>Duplicate groups</dt>
+                        <dd>{formatCount(state.analytics.duplicateGroupCount)}</dd>
+                      </div>
+                      <div>
+                        <dt>Duplicate assets</dt>
+                        <dd>{formatCount(state.analytics.duplicateAssetCount)}</dd>
+                      </div>
+                      <div>
+                        <dt>Total duplicate bytes</dt>
+                        <dd>{formatBytes(state.analytics.duplicateSizeBytes)}</dd>
+                      </div>
+                      <div>
+                        <dt>Reclaimable estimate</dt>
+                        <dd>{formatBytes(state.analytics.reclaimableSizeBytesEstimate)}</dd>
+                      </div>
+                    </dl>
+                  </article>
+                  <article className="panel">
+                    <div className="panel-heading">
+                      <div>
+                        <span className="panel-kicker">DUPLICATES</span>
+                        <h3>Top duplicate groups</h3>
+                      </div>
+                    </div>
+                    <div className="analytics-duplicates">
+                      {state.analytics.topDuplicateGroups.map((group: DuplicateGroup) => (
+                        <div key={group.signature} className="analytics-duplicates__item">
+                          <div className="analytics-duplicates__head">
+                            <strong>{formatCount(group.assetCount)} files</strong>
+                            <span>{formatBytes(group.reclaimableSizeBytes)} reclaimable</span>
+                          </div>
+                          <div className="analytics-duplicates__titles">
+                            {group.sampleTitles.map((title) => (
+                              <span key={title} className="pill">{title}</span>
+                            ))}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </article>
+                </section>
+              </>
+            ) : null}
+                </>
+              )
+            })()}
           </>
         ) : null}
 
@@ -3835,6 +4144,7 @@ export function App() {
                           {selectedAssetDetail.mediaAvailable ? (
                             <AssetVideoPreview
                               asset={{
+                                id: selectedAssetDetail.assetId,
                                 title: selectedAssetDetail.title,
                                 path: selectedAssetDetail.path,
                                 videoUrl: selectedAssetDetail.videoUrl,
@@ -3865,7 +4175,7 @@ export function App() {
                           />
                         </div>
                         <div>
-                          <div className="asset-detail-heading-row">
+                          <div className="asset-detail-heading-row asset-detail-heading-row--actions">
                             <button
                               type="button"
                               className="secondary-button icon-only-button"
@@ -3879,15 +4189,45 @@ export function App() {
                             </button>
                             <button
                               type="button"
-                              className="secondary-button destructive-button button-with-icon"
+                              className="secondary-button icon-only-button"
+                              onClick={() => {
+                                recordPlayback(selectedAssetDetail.assetId, 'vlc')
+                                openVideoInVlc(selectedAssetDetail.videoUrl)
+                              }}
+                              disabled={!selectedAssetDetail.videoUrl}
+                              title="Open in VLC"
+                              aria-label="Open in VLC"
+                            >
+                              <span className="button-icon">
+                                <IconBrandVlc aria-hidden="true" size={18} stroke={1.8} />
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              className="secondary-button icon-only-button"
+                              onClick={() => {
+                                recordPlayback(selectedAssetDetail.assetId, 'browser')
+                                openVideoInBrowser(selectedAssetDetail.videoUrl)
+                              }}
+                              disabled={!selectedAssetDetail.videoUrl}
+                              title="Open in browser instead"
+                              aria-label="Open in browser"
+                            >
+                              <span className="button-icon">
+                                <Globe2 aria-hidden="true" />
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              className="secondary-button destructive-button icon-only-button"
                               onClick={() => void deleteInboxAssets([selectedInboxAsset.id])}
                               disabled={isInboxSubmitting}
                               title="Delete asset"
+                              aria-label="Delete asset"
                             >
                               <span className="button-icon">
                                 <Trash2 aria-hidden="true" />
                               </span>
-                              <span>Delete</span>
                             </button>
                           </div>
                           <p className="asset-path">{selectedAssetDetail.path}</p>
@@ -3914,6 +4254,14 @@ export function App() {
                         <div>
                           <dt>Imported</dt>
                           <dd>{selectedAssetDetail.importedAt}</dd>
+                        </div>
+                        <div>
+                          <dt>Played</dt>
+                          <dd>{selectedAssetDetail.playCount}</dd>
+                        </div>
+                        <div>
+                          <dt>Last played</dt>
+                          <dd>{selectedAssetDetail.lastPlayedAt ?? '-'}</dd>
                         </div>
                         <div>
                           <dt>Duration</dt>
@@ -4208,6 +4556,7 @@ export function App() {
                           {selectedReviewAssetDetail.mediaAvailable ? (
                             <AssetVideoPreview
                               asset={{
+                                id: selectedReviewAssetDetail.assetId,
                                 title: selectedReviewAssetDetail.title,
                                 path: selectedReviewAssetDetail.path,
                                 videoUrl: selectedReviewAssetDetail.videoUrl,
@@ -4238,7 +4587,7 @@ export function App() {
                           />
                         </div>
                         <div>
-                          <div className="asset-detail-heading-row">
+                          <div className="asset-detail-heading-row asset-detail-heading-row--actions">
                             <button
                               type="button"
                               className="secondary-button icon-only-button"
@@ -4252,15 +4601,45 @@ export function App() {
                             </button>
                             <button
                               type="button"
-                              className="secondary-button destructive-button button-with-icon"
+                              className="secondary-button icon-only-button"
+                              onClick={() => {
+                                recordPlayback(selectedReviewAssetDetail.assetId, 'vlc')
+                                openVideoInVlc(selectedReviewAssetDetail.videoUrl)
+                              }}
+                              disabled={!selectedReviewAssetDetail.videoUrl}
+                              title="Open in VLC"
+                              aria-label="Open in VLC"
+                            >
+                              <span className="button-icon">
+                                <IconBrandVlc aria-hidden="true" size={18} stroke={1.8} />
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              className="secondary-button icon-only-button"
+                              onClick={() => {
+                                recordPlayback(selectedReviewAssetDetail.assetId, 'browser')
+                                openVideoInBrowser(selectedReviewAssetDetail.videoUrl)
+                              }}
+                              disabled={!selectedReviewAssetDetail.videoUrl}
+                              title="Open in browser instead"
+                              aria-label="Open in browser"
+                            >
+                              <span className="button-icon">
+                                <Globe2 aria-hidden="true" />
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              className="secondary-button destructive-button icon-only-button"
                               onClick={() => void deleteReviewAssets([selectedReviewAsset.id])}
                               disabled={isReviewSubmitting}
                               title="Delete asset"
+                              aria-label="Delete asset"
                             >
                               <span className="button-icon">
                                 <Trash2 aria-hidden="true" />
                               </span>
-                              <span>Delete</span>
                             </button>
                           </div>
                           <p className="asset-path">{selectedReviewAssetDetail.path}</p>
@@ -4282,6 +4661,14 @@ export function App() {
                         </div>
                       </div>
                       <dl className="stat-list">
+                        <div>
+                          <dt>Played</dt>
+                          <dd>{selectedReviewAssetDetail.playCount}</dd>
+                        </div>
+                        <div>
+                          <dt>Last played</dt>
+                          <dd>{selectedReviewAssetDetail.lastPlayedAt ?? '-'}</dd>
+                        </div>
                         <div>
                           <dt>Review status</dt>
                           <dd>{selectedReviewAssetDetail.reviewStatus}</dd>
@@ -4383,6 +4770,95 @@ export function App() {
                 <span className="pill">{formatCount(state.storage?.watchFolders.length ?? 0)} watch folders</span>
                 <span className="pill">{formatCount(state.storage?.presets.length ?? 0)} presets</span>
               </div>
+            </section>
+
+            <section className="panel">
+              <div className="panel-heading">
+                <div>
+                  <span className="panel-kicker">ALIAS CHECK</span>
+                  <h3>Check for roots that may point to the same underlying folders</h3>
+                </div>
+                <button type="button" className="secondary-button" onClick={() => void runStorageAliasAnalysis()} disabled={isRunningStorageAliasAnalysis}>
+                  {isRunningStorageAliasAnalysis ? 'Checking...' : 'Check duplicate roots'}
+                </button>
+              </div>
+              <p className="muted section-note">
+                This compares indexed file signatures and relative paths across roots to detect NAS aliases, external disk remounts,
+                and duplicated scan scopes without a full rescan.
+              </p>
+              {storageAliasAnalysis ? (
+                <div className="storage-alias-results">
+                  <div className="storage-alias-results__summary">
+                    <span className="pill">{formatCount(storageAliasAnalysis.scannedRootCount)} roots checked</span>
+                    <span className="pill">{formatCount(storageAliasAnalysis.candidates.length)} candidate pairs</span>
+                    <span className="muted">Generated {storageAliasAnalysis.generatedAt}</span>
+                  </div>
+                  {storageAliasAnalysis.candidates.length ? (
+                    <div className="storage-alias-results__list">
+                      {storageAliasAnalysis.candidates.map((candidate: StorageAliasCandidate) => (
+                        <article key={`${candidate.rootAId}:${candidate.rootBId}`} className="storage-alias-card">
+                          <div className="storage-alias-card__header">
+                            <div>
+                              <h4>{candidate.rootAName} / {candidate.rootBName}</h4>
+                              <p className="muted section-note">{candidate.assessment}</p>
+                            </div>
+                            <div className="storage-alias-card__badges">
+                              <span className="pill pill--warning">Score {candidate.confidenceScore}</span>
+                              <span className="pill">{formatPercent(candidate.smallerRootOverlapRatio * 100)} overlap</span>
+                            </div>
+                          </div>
+                          <div className="storage-alias-card__proposal">
+                            <strong>Suggested fix</strong>
+                            <span>
+                              Keep <strong>{candidate.recommendedKeepRootName}</strong> as canonical and disable Inbox watch folders on{' '}
+                              <strong>{candidate.recommendedDisableRootName}</strong>.
+                            </span>
+                          </div>
+                          <dl className="storage-alias-card__facts">
+                            <div><dt>Root A</dt><dd className="path">{candidate.rootAPath}</dd></div>
+                            <div><dt>Root B</dt><dd className="path">{candidate.rootBPath}</dd></div>
+                            <div><dt>Shared signatures</dt><dd>{formatCount(candidate.sharedSignatureCount)}</dd></div>
+                            <div><dt>Shared relative paths</dt><dd>{formatCount(candidate.sharedRelativePathCount)}</dd></div>
+                            <div><dt>Overlap bytes</dt><dd>{formatBytes(candidate.overlapBytesEstimate)}</dd></div>
+                            <div><dt>Shared file estimate</dt><dd>{formatCount(candidate.sharedInstanceEstimate)}</dd></div>
+                          </dl>
+                          {candidate.sampleRelativePaths.length ? (
+                            <div className="storage-root-card__summary">
+                              {candidate.sampleRelativePaths.map((relativePath) => (
+                                <span key={relativePath} className="pill">{relativePath}</span>
+                              ))}
+                            </div>
+                          ) : null}
+                          <div className="storage-alias-card__recommendations">
+                            {candidate.recommendations.map((item) => (
+                              <p key={item}>{item}</p>
+                            ))}
+                          </div>
+                          <div className="storage-alias-card__actions">
+                            <button
+                              type="button"
+                              onClick={() => void applyStorageAliasRemediation(candidate)}
+                              disabled={
+                                isSavingStorage ||
+                                isRunningStorageAliasAnalysis ||
+                                applyingStorageAliasKey === `${candidate.rootAId}:${candidate.rootBId}`
+                              }
+                            >
+                              {applyingStorageAliasKey === `${candidate.rootAId}:${candidate.rootBId}`
+                                ? 'Applying...'
+                                : `Apply fix to ${candidate.recommendedDisableRootName}`}
+                            </button>
+                          </div>
+                        </article>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="table-note">No high-overlap root pairs were detected in the current profile.</p>
+                  )}
+                </div>
+              ) : (
+                <p className="table-note">Run the check to see likely alias roots and cleanup guidance.</p>
+              )}
             </section>
 
             <section className="panel">
@@ -5073,7 +5549,7 @@ export function App() {
                         <tr key={job.id}>
                           <td>{job.assetId ?? job.id}</td>
                           <td>{job.action ?? '-'}</td>
-                          <td><span className={jobStatusPillClass(job.status)}>{job.status}</span></td>
+                          <td><span className={jobStatusPillClass(job.status)}>{normalizeStatusLabel(job.status)}</span></td>
                           <td>{formatEpochMs(job.requestedAtEpochMs)}</td>
                           <td>{job.errorMessage ?? '-'}</td>
                           <td>
@@ -5127,7 +5603,7 @@ export function App() {
                       {state.jobs?.mediaJobs.slice(0, 100).map((job) => (
                         <tr key={job.id}>
                           <td>{job.assetId ?? job.id}</td>
-                          <td><span className={jobStatusPillClass(job.status)}>{job.status}</span></td>
+                          <td><span className={jobStatusPillClass(job.status)}>{normalizeStatusLabel(job.status)}</span></td>
                           <td>{formatEpochMs(job.requestedAtEpochMs)}</td>
                           <td>{job.errorMessage ?? '-'}</td>
                           <td>

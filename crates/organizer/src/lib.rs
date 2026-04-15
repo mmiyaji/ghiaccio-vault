@@ -93,6 +93,8 @@ mod tests {
             review_status: ReviewStatus::New,
             retention_class: RetentionClass::Normal,
             imported_at_epoch_ms: 1_744_292_400_000,
+            play_count: 0,
+            last_played_at_epoch_ms: None,
             last_reviewed_at_epoch_ms: None,
             metadata_status: MetadataStatus::Ready,
             thumbnail_status: ThumbnailStatus::Ready,

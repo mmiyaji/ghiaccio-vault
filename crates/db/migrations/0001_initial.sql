@@ -38,6 +38,8 @@ CREATE TABLE IF NOT EXISTS assets (
   review_status TEXT NOT NULL,
   retention_class TEXT NOT NULL,
   imported_at_epoch_ms INTEGER NOT NULL,
+  play_count INTEGER NOT NULL DEFAULT 0,
+  last_played_at_epoch_ms INTEGER,
   last_reviewed_at_epoch_ms INTEGER,
   metadata_status TEXT NOT NULL,
   thumbnail_status TEXT NOT NULL,

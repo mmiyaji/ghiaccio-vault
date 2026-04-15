@@ -23,6 +23,8 @@ const THUMBNAIL_PINS_MIGRATION_VERSION: &str = "0005_thumbnail_pins";
 const THUMBNAIL_PINS_MIGRATION_SQL: &str = include_str!("../migrations/0005_thumbnail_pins.sql");
 const SOFT_DELETE_MIGRATION_VERSION: &str = "0006_soft_delete";
 const SOFT_DELETE_MIGRATION_SQL: &str = include_str!("../migrations/0006_soft_delete.sql");
+const PLAYBACK_STATS_MIGRATION_VERSION: &str = "0007_playback_stats";
+const PLAYBACK_STATS_MIGRATION_SQL: &str = include_str!("../migrations/0007_playback_stats.sql");
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DatabaseLocation {
@@ -93,6 +95,8 @@ impl SqliteDatabase {
             .context("failed to apply thumbnail pins migration")?;
         self.apply_migration(SOFT_DELETE_MIGRATION_VERSION, SOFT_DELETE_MIGRATION_SQL)
             .context("failed to apply soft delete migration")?;
+        self.apply_migration(PLAYBACK_STATS_MIGRATION_VERSION, PLAYBACK_STATS_MIGRATION_SQL)
+            .context("failed to apply playback stats migration")?;
 
         Ok(())
     }
@@ -239,6 +243,8 @@ fn row_to_asset(row: &Row<'_>, tags: Vec<String>) -> rusqlite::Result<VideoAsset
         review_status: text_to_enum(row.get("review_status")?).map_err(to_sql_err)?,
         retention_class: text_to_enum(row.get("retention_class")?).map_err(to_sql_err)?,
         imported_at_epoch_ms: row.get("imported_at_epoch_ms")?,
+        play_count: row.get("play_count")?,
+        last_played_at_epoch_ms: row.get("last_played_at_epoch_ms")?,
         last_reviewed_at_epoch_ms: row.get("last_reviewed_at_epoch_ms")?,
         metadata_status: text_to_enum(row.get("metadata_status")?).map_err(to_sql_err)?,
         thumbnail_status: text_to_enum(row.get("thumbnail_status")?).map_err(to_sql_err)?,
@@ -552,16 +558,19 @@ impl AssetRepository for SqliteDatabase {
         tx.execute(
             "INSERT INTO assets (
                 id, area, review_status, retention_class, imported_at_epoch_ms, last_reviewed_at_epoch_ms,
+                play_count, last_played_at_epoch_ms,
                 metadata_status, thumbnail_status, media_health_status, media_health_note,
                 metadata_json, primary_thumbnail_id, rating, comment, created_at_epoch_ms, updated_at_epoch_ms
                 , deleted_at_epoch_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
              ON CONFLICT(id) DO UPDATE SET
                 area = excluded.area,
                 review_status = excluded.review_status,
                 retention_class = excluded.retention_class,
                 imported_at_epoch_ms = excluded.imported_at_epoch_ms,
                 last_reviewed_at_epoch_ms = excluded.last_reviewed_at_epoch_ms,
+                play_count = excluded.play_count,
+                last_played_at_epoch_ms = excluded.last_played_at_epoch_ms,
                 metadata_status = excluded.metadata_status,
                 thumbnail_status = excluded.thumbnail_status,
                 media_health_status = excluded.media_health_status,
@@ -579,6 +588,8 @@ impl AssetRepository for SqliteDatabase {
                 enum_to_text(&asset.retention_class)?,
                 asset.imported_at_epoch_ms,
                 asset.last_reviewed_at_epoch_ms,
+                asset.play_count,
+                asset.last_played_at_epoch_ms,
                 enum_to_text(&asset.metadata_status)?,
                 enum_to_text(&asset.thumbnail_status)?,
                 enum_to_text(&asset.media_health_status)?,
@@ -1208,6 +1219,8 @@ mod tests {
             review_status: ReviewStatus::New,
             retention_class: RetentionClass::Normal,
             imported_at_epoch_ms: 10,
+            play_count: 0,
+            last_played_at_epoch_ms: None,
             last_reviewed_at_epoch_ms: None,
             metadata_status: MetadataStatus::Ready,
             thumbnail_status: ThumbnailStatus::Ready,

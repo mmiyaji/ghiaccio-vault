@@ -24,10 +24,11 @@ use axum::{Json, Router};
 use chrono::{Local, TimeZone};
 use ghiaccio_core::domain::{
     AssetArea, AssetInstance, AssetInstanceKind, AssetInstanceStatus, MediaEnrichmentJobStatus,
+    MediaHealthStatus,
     OrganizationActionKind, OrganizationJob, OrganizationJobId, OrganizationJobStatus,
     OrganizationPreset, OrganizationPresetId, RetentionClass, ReviewStatus, ScanMode,
     ScanSessionStatus, StorageAvailability, StorageRole, StorageRootId, StorageType,
-    ThumbnailKind, ThumbnailSource, VideoAsset, VideoAssetId, VideoMetadata, WatchFolder,
+    ThumbnailKind, ThumbnailSource, ThumbnailStatus, VideoAsset, VideoAssetId, VideoMetadata, WatchFolder,
     WatchFolderId,
 };
 use ghiaccio_db::{
@@ -36,7 +37,7 @@ use ghiaccio_db::{
     SqliteDatabase, StorageRepository, ThumbnailRepository,
 };
 use ghiaccio_organizer::{plan_destination_relative_path, plan_organization};
-use rusqlite::params_from_iter;
+use rusqlite::{OptionalExtension, params, params_from_iter};
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -133,6 +134,48 @@ pub struct DashboardResponse {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AnalyticsResponse {
+    total_assets: usize,
+    total_present_assets: usize,
+    total_size_bytes: u64,
+    total_duration_ms: u64,
+    average_size_bytes: u64,
+    average_duration_ms: u64,
+    duplicate_group_count: usize,
+    duplicate_asset_count: usize,
+    duplicate_size_bytes: u64,
+    reclaimable_size_bytes_estimate: u64,
+    by_source: Vec<AnalyticsBucketResponse>,
+    by_review_status: Vec<AnalyticsBucketResponse>,
+    by_media_health: Vec<AnalyticsBucketResponse>,
+    by_file_size_band: Vec<AnalyticsBucketResponse>,
+    by_import_month: Vec<AnalyticsBucketResponse>,
+    by_duration_band: Vec<AnalyticsBucketResponse>,
+    by_play_count_band: Vec<AnalyticsBucketResponse>,
+    top_duplicate_groups: Vec<DuplicateGroupResponse>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnalyticsBucketResponse {
+    label: String,
+    asset_count: usize,
+    total_size_bytes: u64,
+    total_duration_ms: u64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DuplicateGroupResponse {
+    signature: String,
+    asset_count: usize,
+    total_size_bytes: u64,
+    reclaimable_size_bytes: u64,
+    sample_titles: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct JobQueueSummaryResponse {
     queued: usize,
     running: usize,
@@ -185,6 +228,8 @@ pub struct AssetListItemResponse {
     source_name: Option<String>,
     duplicate_count: usize,
     rating: Option<u8>,
+    play_count: u64,
+    last_played_at: Option<String>,
     tags: Vec<String>,
     imported_at: String,
     review_status: String,
@@ -207,6 +252,40 @@ pub struct StorageConfigurationResponse {
     watch_folders: Vec<WatchFolderResponse>,
     presets: Vec<PresetResponse>,
     runtime_settings: RuntimeSettingsResponse,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageAliasAnalysisResponse {
+    generated_at: String,
+    scanned_root_count: usize,
+    candidates: Vec<StorageAliasCandidateResponse>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageAliasCandidateResponse {
+    root_a_id: String,
+    root_a_name: String,
+    root_a_path: String,
+    root_b_id: String,
+    root_b_name: String,
+    root_b_path: String,
+    shared_signature_count: usize,
+    shared_instance_estimate: usize,
+    shared_relative_path_count: usize,
+    overlap_bytes_estimate: u64,
+    root_a_present_instance_count: usize,
+    root_b_present_instance_count: usize,
+    smaller_root_overlap_ratio: f64,
+    confidence_score: u8,
+    assessment: String,
+    recommended_keep_root_id: String,
+    recommended_keep_root_name: String,
+    recommended_disable_root_id: String,
+    recommended_disable_root_name: String,
+    recommendations: Vec<String>,
+    sample_relative_paths: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -290,6 +369,8 @@ pub struct AssetDetailResponse {
     duplicate_count: usize,
     duplicate_paths: Vec<String>,
     rating: Option<u8>,
+    play_count: u64,
+    last_played_at: Option<String>,
     tags: Vec<String>,
     file_size_bytes: Option<u64>,
     imported_at: String,
@@ -448,6 +529,13 @@ struct RemoveProfileLockRequest {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct ApplyStorageAliasRemediationRequest {
+    keep_root_id: String,
+    disable_root_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ListQuery {
     limit: Option<usize>,
     offset: Option<usize>,
@@ -460,6 +548,12 @@ struct ListQuery {
     thumbnail_status: Option<String>,
     media_health_status: Option<String>,
     tag: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RecordPlaybackRequest {
+    source: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -565,6 +659,7 @@ pub async fn run_server(config: ApiServerConfig) -> anyhow::Result<()> {
         .route("/health", get(health))
         .route("/version", get(version))
         .route("/api/v1/dashboard", get(dashboard))
+        .route("/api/v1/analytics", get(analytics))
         .route("/api/v1/inbox", get(inbox))
         .route("/api/v1/jobs", get(jobs))
         .route("/api/v1/operation-lock", get(operation_lock))
@@ -573,6 +668,8 @@ pub async fn run_server(config: ApiServerConfig) -> anyhow::Result<()> {
         .route("/api/v1/profiles/switch", post(switch_profile))
         .route("/api/v1/profiles/{profile_id}/lock", post(set_profile_lock).delete(remove_profile_lock))
         .route("/api/v1/storage", get(storage_configuration))
+        .route("/api/v1/storage-alias-analysis", get(storage_alias_analysis))
+        .route("/api/v1/storage-alias-analysis/remediate", post(apply_storage_alias_remediation))
         .route("/api/v1/tags", get(list_tags))
         .route("/api/v1/runtime-settings", post(save_runtime_settings))
         .route("/api/v1/storage-roots", post(save_storage_root))
@@ -587,6 +684,7 @@ pub async fn run_server(config: ApiServerConfig) -> anyhow::Result<()> {
         .route("/api/v1/review-queue", get(review_queue))
         .route("/api/v1/assets/{asset_id}", get(asset_detail).delete(delete_asset))
         .route("/api/v1/assets/{asset_id}/video", get(asset_video))
+        .route("/api/v1/assets/{asset_id}/playback", post(record_playback))
         .route("/api/v1/assets/{asset_id}/primary-thumbnail", get(primary_thumbnail))
         .route("/api/v1/assets/{asset_id}/thumbnails/{thumbnail_id}", get(asset_thumbnail))
         .route(
@@ -1639,6 +1737,292 @@ async fn dashboard(State(state): State<ApiState>) -> Result<Json<DashboardRespon
     }))
 }
 
+#[derive(Default, Clone)]
+struct AnalyticsAccumulator {
+    asset_count: usize,
+    total_size_bytes: u64,
+    total_duration_ms: u64,
+}
+
+async fn analytics(State(state): State<ApiState>) -> Result<Json<AnalyticsResponse>, ApiError> {
+    let database = open_database_for_state(&state)?;
+    let assets = database
+        .list_inbox_assets()
+        .map_err(|error| ApiError::internal(format!("failed to load inbox assets: {error}")))?;
+    let instances = database
+        .list_all_instances()
+        .map_err(|error| ApiError::internal(format!("failed to load asset instances: {error}")))?;
+    let storage_roots = database
+        .list_storage_roots()
+        .map_err(|error| ApiError::internal(format!("failed to load storage roots: {error}")))?;
+
+    let roots_by_id = storage_roots
+        .iter()
+        .map(|root| (root.id.0.clone(), root.name.clone()))
+        .collect::<HashMap<_, _>>();
+
+    let mut preferred_by_asset = HashMap::<String, AssetInstance>::new();
+    for instance in instances.iter().filter(|instance| instance.status == AssetInstanceStatus::Present) {
+        preferred_by_asset
+            .entry(instance.asset_id.0.clone())
+            .and_modify(|current| {
+                let current_rank = if current.kind == AssetInstanceKind::Primary { 0 } else { 1 };
+                let next_rank = if instance.kind == AssetInstanceKind::Primary { 0 } else { 1 };
+                if next_rank < current_rank || (next_rank == current_rank && instance.created_at_epoch_ms < current.created_at_epoch_ms) {
+                    *current = instance.clone();
+                }
+            })
+            .or_insert_with(|| instance.clone());
+    }
+
+    let mut by_source = std::collections::BTreeMap::<String, AnalyticsAccumulator>::new();
+    let mut by_review_status = std::collections::BTreeMap::<String, AnalyticsAccumulator>::new();
+    let mut by_media_health = std::collections::BTreeMap::<String, AnalyticsAccumulator>::new();
+    let mut by_file_size_band = std::collections::BTreeMap::<String, AnalyticsAccumulator>::new();
+    let mut by_import_month = std::collections::BTreeMap::<String, AnalyticsAccumulator>::new();
+    let mut by_duration_band = std::collections::BTreeMap::<String, AnalyticsAccumulator>::new();
+    let mut by_play_count_band = std::collections::BTreeMap::<String, AnalyticsAccumulator>::new();
+
+    let mut total_size_bytes = 0u64;
+    let mut total_duration_ms = 0u64;
+    let mut total_present_assets = 0usize;
+
+    for asset in &assets {
+        let duration_ms = asset.metadata.as_ref().and_then(|metadata| metadata.duration_ms).unwrap_or(0);
+        let maybe_instance = preferred_by_asset.get(&asset.id.0);
+        let size_bytes = maybe_instance.map(|instance| instance.file_size_bytes).unwrap_or(0);
+        if maybe_instance.is_some() {
+            total_present_assets += 1;
+        }
+        total_size_bytes = total_size_bytes.saturating_add(size_bytes);
+        total_duration_ms = total_duration_ms.saturating_add(duration_ms);
+
+        let source_label = maybe_instance
+            .and_then(|instance| roots_by_id.get(&instance.storage_root_id.0))
+            .cloned()
+            .unwrap_or_else(|| "Unknown".into());
+        increment_bucket(&mut by_source, &source_label, size_bytes, duration_ms);
+        increment_bucket(&mut by_review_status, &format!("{:?}", asset.review_status), size_bytes, duration_ms);
+        increment_bucket(&mut by_media_health, &format!("{:?}", asset.media_health_status), size_bytes, duration_ms);
+        increment_bucket(&mut by_file_size_band, file_size_band_label(size_bytes), size_bytes, duration_ms);
+        increment_bucket(&mut by_import_month, &format_import_month(asset.imported_at_epoch_ms), size_bytes, duration_ms);
+        increment_bucket(&mut by_duration_band, duration_band_label(duration_ms), size_bytes, duration_ms);
+        increment_bucket(&mut by_play_count_band, play_count_band_label(asset.play_count), size_bytes, duration_ms);
+    }
+
+    let mut duplicate_groups = HashMap::<String, Vec<(&VideoAsset, &AssetInstance)>>::new();
+    for asset in &assets {
+        let Some(instance) = preferred_by_asset.get(&asset.id.0) else { continue };
+        let Some(signature) = instance.content_signature.as_deref() else { continue };
+        duplicate_groups.entry(signature.to_string()).or_default().push((asset, instance));
+    }
+
+    let mut top_duplicate_groups = Vec::new();
+    let mut duplicate_group_count = 0usize;
+    let mut duplicate_asset_count = 0usize;
+    let mut duplicate_size_bytes = 0u64;
+    let mut reclaimable_size_bytes_estimate = 0u64;
+    for (signature, entries) in duplicate_groups {
+        if entries.len() < 2 {
+            continue;
+        }
+        duplicate_group_count += 1;
+        duplicate_asset_count += entries.len();
+        let group_total_size = entries.iter().map(|(_, instance)| instance.file_size_bytes).sum::<u64>();
+        let min_keep_size = entries.iter().map(|(_, instance)| instance.file_size_bytes).min().unwrap_or(0);
+        let reclaimable = group_total_size.saturating_sub(min_keep_size);
+        duplicate_size_bytes = duplicate_size_bytes.saturating_add(group_total_size);
+        reclaimable_size_bytes_estimate = reclaimable_size_bytes_estimate.saturating_add(reclaimable);
+        top_duplicate_groups.push(DuplicateGroupResponse {
+            signature,
+            asset_count: entries.len(),
+            total_size_bytes: group_total_size,
+            reclaimable_size_bytes: reclaimable,
+            sample_titles: entries
+                .iter()
+                .take(3)
+                .map(|(asset, _)| infer_series_name_from_asset(asset, preferred_by_asset.get(&asset.id.0)).unwrap_or_else(|| asset.id.0.clone()))
+                .collect(),
+        });
+    }
+    top_duplicate_groups.sort_by(|left, right| {
+        right
+            .reclaimable_size_bytes
+            .cmp(&left.reclaimable_size_bytes)
+            .then_with(|| right.asset_count.cmp(&left.asset_count))
+    });
+    top_duplicate_groups.truncate(12);
+
+    let total_assets = assets.len();
+    Ok(Json(AnalyticsResponse {
+        total_assets,
+        total_present_assets,
+        total_size_bytes,
+        total_duration_ms,
+        average_size_bytes: if total_present_assets > 0 { total_size_bytes / total_present_assets as u64 } else { 0 },
+        average_duration_ms: if total_assets > 0 { total_duration_ms / total_assets as u64 } else { 0 },
+        duplicate_group_count,
+        duplicate_asset_count,
+        duplicate_size_bytes,
+        reclaimable_size_bytes_estimate,
+        by_source: buckets_from_map(by_source, 12),
+        by_review_status: buckets_from_map(by_review_status, 12),
+        by_media_health: buckets_from_map(by_media_health, 12),
+        by_file_size_band: ordered_buckets_from_map(
+            by_file_size_band,
+            &["Unknown", "<100MB", "100-500MB", "500MB-1GB", "1-4GB", "4-16GB", "16GB+"],
+        ),
+        by_import_month: month_buckets_from_map(by_import_month, 12),
+        by_duration_band: ordered_buckets_from_map(
+            by_duration_band,
+            &["Unknown", "<5m", "5-15m", "15-30m", "30-60m", "1-2h", "2h+"],
+        ),
+        by_play_count_band: ordered_buckets_from_map(
+            by_play_count_band,
+            &["0 plays", "1 play", "2-3 plays", "4-9 plays", "10+ plays"],
+        ),
+        top_duplicate_groups,
+    }))
+}
+
+fn increment_bucket(
+    buckets: &mut std::collections::BTreeMap<String, AnalyticsAccumulator>,
+    label: &str,
+    size_bytes: u64,
+    duration_ms: u64,
+) {
+    let entry = buckets.entry(label.to_string()).or_default();
+    entry.asset_count += 1;
+    entry.total_size_bytes = entry.total_size_bytes.saturating_add(size_bytes);
+    entry.total_duration_ms = entry.total_duration_ms.saturating_add(duration_ms);
+}
+
+fn buckets_from_map(
+    buckets: std::collections::BTreeMap<String, AnalyticsAccumulator>,
+    limit: usize,
+) -> Vec<AnalyticsBucketResponse> {
+    let mut rows = buckets
+        .into_iter()
+        .map(|(label, acc)| AnalyticsBucketResponse {
+            label,
+            asset_count: acc.asset_count,
+            total_size_bytes: acc.total_size_bytes,
+            total_duration_ms: acc.total_duration_ms,
+        })
+        .collect::<Vec<_>>();
+    rows.sort_by(|left, right| right.total_size_bytes.cmp(&left.total_size_bytes).then_with(|| right.asset_count.cmp(&left.asset_count)));
+    rows.truncate(limit);
+    rows
+}
+
+fn ordered_buckets_from_map(
+    mut buckets: std::collections::BTreeMap<String, AnalyticsAccumulator>,
+    order: &[&str],
+) -> Vec<AnalyticsBucketResponse> {
+    order
+        .iter()
+        .filter_map(|label| {
+            buckets.remove(*label).map(|acc| AnalyticsBucketResponse {
+                label: (*label).to_string(),
+                asset_count: acc.asset_count,
+                total_size_bytes: acc.total_size_bytes,
+                total_duration_ms: acc.total_duration_ms,
+            })
+        })
+        .collect()
+}
+
+fn month_buckets_from_map(
+    buckets: std::collections::BTreeMap<String, AnalyticsAccumulator>,
+    limit: usize,
+) -> Vec<AnalyticsBucketResponse> {
+    let mut rows = buckets
+        .into_iter()
+        .map(|(label, acc)| AnalyticsBucketResponse {
+            label,
+            asset_count: acc.asset_count,
+            total_size_bytes: acc.total_size_bytes,
+            total_duration_ms: acc.total_duration_ms,
+        })
+        .collect::<Vec<_>>();
+    rows.sort_by(|left, right| left.label.cmp(&right.label));
+    if rows.len() > limit {
+        rows = rows.split_off(rows.len() - limit);
+    }
+    rows
+}
+
+fn file_size_band_label(size_bytes: u64) -> &'static str {
+    match size_bytes {
+        0 => "Unknown",
+        1..=104_857_599 => "<100MB",
+        104_857_600..=524_287_999 => "100-500MB",
+        524_288_000..=1_073_741_823 => "500MB-1GB",
+        1_073_741_824..=4_294_967_295 => "1-4GB",
+        4_294_967_296..=17_179_869_183 => "4-16GB",
+        _ => "16GB+",
+    }
+}
+
+fn play_count_band_label(play_count: u64) -> &'static str {
+    match play_count {
+        0 => "0 plays",
+        1 => "1 play",
+        2..=3 => "2-3 plays",
+        4..=9 => "4-9 plays",
+        _ => "10+ plays",
+    }
+}
+
+fn duration_band_label(duration_ms: u64) -> &'static str {
+    match duration_ms {
+        0 => "Unknown",
+        1..=299_999 => "<5m",
+        300_000..=899_999 => "5-15m",
+        900_000..=1_799_999 => "15-30m",
+        1_800_000..=3_599_999 => "30-60m",
+        3_600_000..=7_199_999 => "1-2h",
+        _ => "2h+",
+    }
+}
+
+fn format_import_month(epoch_ms: u64) -> String {
+    chrono::Local
+        .timestamp_millis_opt(epoch_ms as i64)
+        .single()
+        .map(|dt| dt.format("%Y-%m").to_string())
+        .unwrap_or_else(|| "Unknown".into())
+}
+
+fn infer_series_name_from_asset(asset: &VideoAsset, instance: Option<&AssetInstance>) -> Option<String> {
+    let title = instance
+        .and_then(|i| i.path.file_name().and_then(|v| v.to_str()).map(|s| s.to_string()))
+        .unwrap_or_else(|| asset.id.0.clone());
+    infer_series_name(&title)
+}
+
+fn normalize_alias_relative_path(path: &Path) -> String {
+    path.components()
+        .map(|component| component.as_os_str().to_string_lossy().to_lowercase())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn format_bytes_human(value: u64) -> String {
+    let units = ["B", "KB", "MB", "GB", "TB"];
+    let mut current = value as f64;
+    let mut index = 0usize;
+    while current >= 1024.0 && index < units.len() - 1 {
+        current /= 1024.0;
+        index += 1;
+    }
+    if index == 0 {
+        format!("{current:.0} {}", units[index])
+    } else {
+        format!("{current:.1} {}", units[index])
+    }
+}
+
 async fn inbox(
     State(state): State<ApiState>,
     Query(query): Query<ListQuery>,
@@ -1806,6 +2190,201 @@ async fn storage_configuration(
             })
             .collect(),
         runtime_settings,
+    }))
+}
+
+async fn storage_alias_analysis(
+    State(state): State<ApiState>,
+) -> Result<Json<StorageAliasAnalysisResponse>, ApiError> {
+    let database = open_database_for_state(&state)?;
+    let storage_roots = database
+        .list_storage_roots()
+        .map_err(|error| ApiError::internal(format!("failed to load storage roots: {error}")))?;
+    let watch_folders = database
+        .list_watch_folders()
+        .map_err(|error| ApiError::internal(format!("failed to load watch folders: {error}")))?;
+    let asset_instances = database
+        .list_all_instances()
+        .map_err(|error| ApiError::internal(format!("failed to load asset instances: {error}")))?;
+
+    #[derive(Default)]
+    struct RootAnalysis {
+        signature_bytes: HashMap<String, u64>,
+        signature_counts: HashMap<String, usize>,
+        relative_paths: HashMap<String, u64>,
+        present_instance_count: usize,
+        total_present_bytes: u64,
+    }
+
+    let active_inbox_root_ids = watch_folders
+        .iter()
+        .filter(|folder| folder.area == AssetArea::Inbox && folder.enabled)
+        .map(|folder| folder.storage_root_id.0.clone())
+        .collect::<HashSet<_>>();
+    let roots_by_id = storage_roots
+        .iter()
+        .filter(|root| active_inbox_root_ids.contains(&root.id.0))
+        .map(|root| (root.id.0.clone(), root))
+        .collect::<HashMap<_, _>>();
+    let mut per_root = HashMap::<String, RootAnalysis>::new();
+
+    for instance in asset_instances.iter().filter(|instance| instance.status == AssetInstanceStatus::Present) {
+        let Some(root) = roots_by_id.get(&instance.storage_root_id.0) else { continue };
+        let analysis = per_root.entry(root.id.0.clone()).or_default();
+        analysis.present_instance_count += 1;
+        analysis.total_present_bytes = analysis.total_present_bytes.saturating_add(instance.file_size_bytes);
+        if let Some(signature) = instance.content_signature.as_ref() {
+            *analysis.signature_bytes.entry(signature.clone()).or_insert(0) += instance.file_size_bytes;
+            *analysis.signature_counts.entry(signature.clone()).or_insert(0) += 1;
+        }
+        if let Ok(relative) = instance.path.strip_prefix(&root.root_path) {
+            let relative_label = normalize_alias_relative_path(relative);
+            if !relative_label.is_empty() {
+                analysis
+                    .relative_paths
+                    .entry(relative_label)
+                    .or_insert(instance.file_size_bytes);
+            }
+        }
+    }
+
+    let mut candidates = Vec::new();
+    for left_index in 0..storage_roots.len() {
+        for right_index in (left_index + 1)..storage_roots.len() {
+            let left = &storage_roots[left_index];
+            let right = &storage_roots[right_index];
+            let Some(left_analysis) = per_root.get(&left.id.0) else { continue };
+            let Some(right_analysis) = per_root.get(&right.id.0) else { continue };
+            if left_analysis.present_instance_count == 0 || right_analysis.present_instance_count == 0 {
+                continue;
+            }
+
+            let mut shared_signature_count = 0usize;
+            let mut shared_instance_estimate = 0usize;
+            let mut overlap_bytes_estimate = 0u64;
+            for (signature, left_count) in &left_analysis.signature_counts {
+                let Some(right_count) = right_analysis.signature_counts.get(signature) else { continue };
+                shared_signature_count += 1;
+                shared_instance_estimate += (*left_count).min(*right_count);
+                let left_bytes = left_analysis.signature_bytes.get(signature).copied().unwrap_or(0);
+                let right_bytes = right_analysis.signature_bytes.get(signature).copied().unwrap_or(0);
+                overlap_bytes_estimate = overlap_bytes_estimate.saturating_add(left_bytes.min(right_bytes));
+            }
+
+            let mut sample_relative_paths = left_analysis
+                .relative_paths
+                .iter()
+                .filter_map(|(relative_path, left_size)| {
+                    right_analysis
+                        .relative_paths
+                        .get(relative_path)
+                        .filter(|right_size| **right_size == *left_size)
+                        .map(|_| relative_path.clone())
+                })
+                .collect::<Vec<_>>();
+            sample_relative_paths.sort();
+            let shared_relative_path_count = sample_relative_paths.len();
+            sample_relative_paths.truncate(5);
+
+            let smaller_root_instance_count = left_analysis.present_instance_count.min(right_analysis.present_instance_count);
+            let smaller_root_bytes = left_analysis.total_present_bytes.min(right_analysis.total_present_bytes);
+            let signature_overlap_ratio = if smaller_root_bytes > 0 {
+                overlap_bytes_estimate as f64 / smaller_root_bytes as f64
+            } else {
+                0.0
+            };
+            let path_overlap_ratio = if smaller_root_instance_count > 0 {
+                shared_relative_path_count as f64 / smaller_root_instance_count as f64
+            } else {
+                0.0
+            };
+            let smaller_root_overlap_ratio = signature_overlap_ratio.max(path_overlap_ratio).clamp(0.0, 1.0);
+            if shared_signature_count < 8 && shared_relative_path_count < 8 && overlap_bytes_estimate < 8 * 1024 * 1024 * 1024 {
+                continue;
+            }
+
+            let confidence_score = ((signature_overlap_ratio * 70.0) + (path_overlap_ratio * 30.0))
+                .round()
+                .clamp(0.0, 100.0) as u8;
+            let (recommended_keep_root, recommended_disable_root) =
+                if left_analysis.present_instance_count >= right_analysis.present_instance_count {
+                    (left, right)
+                } else {
+                    (right, left)
+                };
+            let assessment = if confidence_score >= 85 || (signature_overlap_ratio >= 0.8 && path_overlap_ratio >= 0.5) {
+                "Likely the same underlying folder exposed through different mounts".to_string()
+            } else if confidence_score >= 60 || signature_overlap_ratio >= 0.5 {
+                "Strong overlap. This may be a mirrored or doubly-mounted dataset".to_string()
+            } else {
+                "Partial overlap detected. Verify before cleanup".to_string()
+            };
+
+            let mut recommendations = Vec::new();
+            recommendations.push(format!(
+                "Compare mount configuration for {} and {} before adding new watch folders.",
+                left.name, right.name
+            ));
+            recommendations.push(format!(
+                "Recommended default: keep {} as the canonical scan root and disable Inbox watch folders on {}.",
+                recommended_keep_root.name, recommended_disable_root.name
+            ));
+            if confidence_score >= 80 {
+                recommendations.push(
+                    "Treat one root as canonical, then remove the duplicate watch scope or retire the alias root."
+                        .to_string(),
+                );
+            } else {
+                recommendations.push(
+                    "Review the sample relative paths and a few shared signatures to distinguish alias mounts from intentional mirrors."
+                        .to_string(),
+                );
+            }
+            if overlap_bytes_estimate > 0 {
+                recommendations.push(format!(
+                    "If both roots are scanned today, deduplicating overlap could avoid re-indexing roughly {}.",
+                    format_bytes_human(overlap_bytes_estimate)
+                ));
+            }
+
+            candidates.push(StorageAliasCandidateResponse {
+                root_a_id: left.id.0.clone(),
+                root_a_name: left.name.clone(),
+                root_a_path: left.root_path.to_string_lossy().to_string(),
+                root_b_id: right.id.0.clone(),
+                root_b_name: right.name.clone(),
+                root_b_path: right.root_path.to_string_lossy().to_string(),
+                shared_signature_count,
+                shared_instance_estimate,
+                shared_relative_path_count,
+                overlap_bytes_estimate,
+                root_a_present_instance_count: left_analysis.present_instance_count,
+                root_b_present_instance_count: right_analysis.present_instance_count,
+                smaller_root_overlap_ratio,
+                confidence_score,
+                assessment,
+                recommended_keep_root_id: recommended_keep_root.id.0.clone(),
+                recommended_keep_root_name: recommended_keep_root.name.clone(),
+                recommended_disable_root_id: recommended_disable_root.id.0.clone(),
+                recommended_disable_root_name: recommended_disable_root.name.clone(),
+                recommendations,
+                sample_relative_paths,
+            });
+        }
+    }
+
+    candidates.sort_by(|left, right| {
+        right
+            .confidence_score
+            .cmp(&left.confidence_score)
+            .then_with(|| right.overlap_bytes_estimate.cmp(&left.overlap_bytes_estimate))
+            .then_with(|| right.shared_relative_path_count.cmp(&left.shared_relative_path_count))
+    });
+
+    Ok(Json(StorageAliasAnalysisResponse {
+        generated_at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+        scanned_root_count: per_root.len(),
+        candidates,
     }))
 }
 
@@ -2060,6 +2639,335 @@ async fn save_storage_root_folder_selection(
     ))
 }
 
+async fn apply_storage_alias_remediation(
+    State(state): State<ApiState>,
+    Json(input): Json<ApplyStorageAliasRemediationRequest>,
+) -> Result<(StatusCode, Json<OperationResponse>), ApiError> {
+    let database = open_database_for_state(&state)?;
+    if input.keep_root_id == input.disable_root_id {
+        return Err(ApiError::bad_request("keep_root_id and disable_root_id must differ"));
+    }
+    let keep_root = find_storage_root(&database, &input.keep_root_id)?;
+    let disable_root = find_storage_root(&database, &input.disable_root_id)?;
+    let (merged_asset_count, merged_group_count) =
+        merge_duplicate_assets_for_root_pair(&database, &keep_root.id, &disable_root.id)?;
+    let watch_folders = database
+        .list_watch_folders()
+        .map_err(|error| ApiError::internal(format!("failed to load watch folders: {error}")))?;
+    let managed_watch_folders = watch_folders
+        .iter()
+        .filter(|folder| folder.storage_root_id == disable_root.id && folder.area == AssetArea::Inbox)
+        .cloned()
+        .collect::<Vec<_>>();
+    for folder in &managed_watch_folders {
+        database
+            .delete_watch_folder(&folder.id)
+            .map_err(|error| ApiError::internal(format!("failed to delete watch folder: {error}")))?;
+    }
+
+    Ok((
+        StatusCode::OK,
+        Json(OperationResponse {
+            accepted: true,
+            message: format!(
+                "Merged {} duplicate asset(s) across {} signature group(s), then disabled {} Inbox watch folder(s) on {}. Keep using {} as the canonical root.",
+                merged_asset_count,
+                merged_group_count,
+                managed_watch_folders.len(),
+                disable_root.name,
+                keep_root.name
+            ),
+        }),
+    ))
+}
+
+fn merge_duplicate_assets_for_root_pair(
+    database: &SqliteDatabase,
+    keep_root_id: &StorageRootId,
+    disable_root_id: &StorageRootId,
+) -> Result<(usize, usize), ApiError> {
+    let assets = database
+        .list_inbox_assets()
+        .map_err(|error| ApiError::internal(format!("failed to load inbox assets: {error}")))?;
+    let instances = database
+        .list_all_instances()
+        .map_err(|error| ApiError::internal(format!("failed to load asset instances: {error}")))?;
+    let asset_map = assets
+        .iter()
+        .map(|asset| (asset.id.0.clone(), asset.clone()))
+        .collect::<HashMap<_, _>>();
+
+    let mut keep_by_signature = HashMap::<String, Vec<String>>::new();
+    let mut disable_by_signature = HashMap::<String, Vec<String>>::new();
+    for instance in instances.iter().filter(|instance| instance.status == AssetInstanceStatus::Present) {
+        if !asset_map.contains_key(&instance.asset_id.0) {
+            continue;
+        }
+        let Some(signature) = instance.content_signature.as_ref() else { continue };
+        if &instance.storage_root_id == keep_root_id {
+            keep_by_signature
+                .entry(signature.clone())
+                .or_default()
+                .push(instance.asset_id.0.clone());
+        } else if &instance.storage_root_id == disable_root_id {
+            disable_by_signature
+                .entry(signature.clone())
+                .or_default()
+                .push(instance.asset_id.0.clone());
+        }
+    }
+
+    let mut merged_assets = 0usize;
+    let mut merged_groups = 0usize;
+    for (signature, disable_asset_ids) in disable_by_signature {
+        let Some(keep_asset_ids) = keep_by_signature.get(&signature) else { continue };
+        let Some(target_asset_id) = choose_canonical_asset_id(keep_asset_ids, &asset_map) else { continue };
+        let mut merged_in_group = false;
+        let mut seen_source_ids = HashSet::new();
+        for source_asset_id in disable_asset_ids {
+            if source_asset_id == target_asset_id || !seen_source_ids.insert(source_asset_id.clone()) {
+                continue;
+            }
+            merge_asset_into_canonical(database, &source_asset_id, &target_asset_id, keep_root_id, disable_root_id)?;
+            merged_assets += 1;
+            merged_in_group = true;
+        }
+        if merged_in_group {
+            merged_groups += 1;
+        }
+    }
+
+    Ok((merged_assets, merged_groups))
+}
+
+fn choose_canonical_asset_id(candidate_ids: &[String], asset_map: &HashMap<String, VideoAsset>) -> Option<String> {
+    candidate_ids
+        .iter()
+        .filter_map(|asset_id| asset_map.get(asset_id).map(|asset| (asset_id, asset)))
+        .max_by(|(_, left), (_, right)| compare_asset_merge_priority(left, right))
+        .map(|(asset_id, _)| asset_id.clone())
+}
+
+fn compare_asset_merge_priority(left: &VideoAsset, right: &VideoAsset) -> std::cmp::Ordering {
+    left.play_count
+        .cmp(&right.play_count)
+        .then_with(|| left.last_played_at_epoch_ms.cmp(&right.last_played_at_epoch_ms))
+        .then_with(|| left.rating.unwrap_or(0).cmp(&right.rating.unwrap_or(0)))
+        .then_with(|| review_status_rank(left.review_status).cmp(&review_status_rank(right.review_status)))
+        .then_with(|| left.tags.len().cmp(&right.tags.len()))
+        .then_with(|| right.imported_at_epoch_ms.cmp(&left.imported_at_epoch_ms))
+}
+
+fn merge_asset_into_canonical(
+    database: &SqliteDatabase,
+    source_asset_id: &str,
+    target_asset_id: &str,
+    keep_root_id: &StorageRootId,
+    disable_root_id: &StorageRootId,
+) -> Result<(), ApiError> {
+    if source_asset_id == target_asset_id {
+        return Ok(());
+    }
+    let mut target = find_asset(database, target_asset_id)?;
+    let source = find_asset(database, source_asset_id)?;
+
+    target.play_count = target.play_count.saturating_add(source.play_count);
+    target.last_played_at_epoch_ms = max_option_u64(target.last_played_at_epoch_ms, source.last_played_at_epoch_ms);
+    target.rating = match (target.rating, source.rating) {
+        (Some(left), Some(right)) => Some(left.max(right)),
+        (Some(left), None) => Some(left),
+        (None, Some(right)) => Some(right),
+        (None, None) => None,
+    };
+    target.imported_at_epoch_ms = target.imported_at_epoch_ms.min(source.imported_at_epoch_ms);
+    target.last_reviewed_at_epoch_ms =
+        max_option_u64(target.last_reviewed_at_epoch_ms, source.last_reviewed_at_epoch_ms);
+    if review_status_rank(source.review_status) > review_status_rank(target.review_status) {
+        target.review_status = source.review_status;
+    }
+    if retention_class_rank(source.retention_class) > retention_class_rank(target.retention_class) {
+        target.retention_class = source.retention_class;
+    }
+    if metadata_status_rank(source.metadata_status) > metadata_status_rank(target.metadata_status) {
+        target.metadata_status = source.metadata_status;
+        if target.metadata.is_none() {
+            target.metadata = source.metadata.clone();
+        }
+    } else if target.metadata.is_none() && source.metadata.is_some() {
+        target.metadata = source.metadata.clone();
+    }
+    if thumbnail_status_rank(source.thumbnail_status) > thumbnail_status_rank(target.thumbnail_status) {
+        target.thumbnail_status = source.thumbnail_status;
+    }
+    if media_health_rank(source.media_health_status) > media_health_rank(target.media_health_status) {
+        target.media_health_status = source.media_health_status;
+        if target.media_health_note.is_none() {
+            target.media_health_note = source.media_health_note.clone();
+        }
+    }
+    if target.primary_thumbnail_id.is_none() {
+        target.primary_thumbnail_id = source.primary_thumbnail_id.clone();
+    }
+    if target.comment.is_none() {
+        target.comment = source.comment.clone();
+    }
+    let mut merged_tags = target.tags.clone();
+    for tag in source.tags {
+        if !merged_tags.iter().any(|existing| existing == &tag) {
+            merged_tags.push(tag);
+        }
+    }
+    merged_tags.sort();
+    merged_tags.dedup();
+    target.tags = merged_tags;
+    database
+        .upsert_asset(&target)
+        .map_err(|error| ApiError::internal(format!("failed to save merged asset {target_asset_id}: {error}")))?;
+
+    let tx = database
+        .connection()
+        .unchecked_transaction()
+        .map_err(|error| ApiError::internal(format!("failed to open merge transaction: {error}")))?;
+    tx.execute(
+        "UPDATE asset_instances
+         SET asset_id = ?1,
+             kind = CASE
+                 WHEN kind = 'Primary' AND storage_root_id = ?3 THEN 'Backup'
+                 ELSE kind
+             END
+         WHERE asset_id = ?2",
+        params![target_asset_id, source_asset_id, disable_root_id.0.as_str()],
+    )
+    .map_err(|error| ApiError::internal(format!("failed to move asset instances: {error}")))?;
+    tx.execute(
+        "UPDATE thumbnails SET asset_id = ?1 WHERE asset_id = ?2",
+        params![target_asset_id, source_asset_id],
+    )
+    .map_err(|error| ApiError::internal(format!("failed to move thumbnails: {error}")))?;
+    tx.execute(
+        "UPDATE media_enrichment_jobs SET asset_id = ?1 WHERE asset_id = ?2",
+        params![target_asset_id, source_asset_id],
+    )
+    .map_err(|error| ApiError::internal(format!("failed to move media jobs: {error}")))?;
+    tx.execute(
+        "UPDATE organization_jobs SET asset_id = ?1 WHERE asset_id = ?2",
+        params![target_asset_id, source_asset_id],
+    )
+    .map_err(|error| ApiError::internal(format!("failed to move organization jobs: {error}")))?;
+    tx.commit()
+        .map_err(|error| ApiError::internal(format!("failed to commit merge transaction: {error}")))?;
+
+    promote_keep_root_primary_instance(database, target_asset_id, keep_root_id, disable_root_id)?;
+    database
+        .soft_delete_asset(&VideoAssetId(source_asset_id.to_string()))
+        .map_err(|error| ApiError::internal(format!("failed to delete merged source asset {source_asset_id}: {error}")))?;
+    Ok(())
+}
+
+fn promote_keep_root_primary_instance(
+    database: &SqliteDatabase,
+    target_asset_id: &str,
+    keep_root_id: &StorageRootId,
+    disable_root_id: &StorageRootId,
+) -> Result<(), ApiError> {
+    let tx = database
+        .connection()
+        .unchecked_transaction()
+        .map_err(|error| ApiError::internal(format!("failed to open primary instance transaction: {error}")))?;
+    tx.execute(
+        "UPDATE asset_instances
+         SET kind = 'Backup'
+         WHERE asset_id = ?1 AND storage_root_id = ?2 AND kind = 'Primary'",
+        params![target_asset_id, disable_root_id.0.as_str()],
+    )
+    .map_err(|error| ApiError::internal(format!("failed to demote disable-root primary instances: {error}")))?;
+    let keep_root_primary_count: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM asset_instances WHERE asset_id = ?1 AND storage_root_id = ?2 AND kind = 'Primary'",
+            params![target_asset_id, keep_root_id.0.as_str()],
+            |row| row.get(0),
+        )
+        .map_err(|error| ApiError::internal(format!("failed to count keep-root primary instances: {error}")))?;
+    if keep_root_primary_count == 0 {
+        let candidate_id = tx
+            .query_row(
+                "SELECT id FROM asset_instances
+                 WHERE asset_id = ?1 AND storage_root_id = ?2
+                 ORDER BY CASE kind WHEN 'Primary' THEN 0 WHEN 'FavoriteCopy' THEN 1 ELSE 2 END,
+                          created_at_epoch_ms ASC
+                 LIMIT 1",
+                params![target_asset_id, keep_root_id.0.as_str()],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|error| ApiError::internal(format!("failed to find keep-root instance candidate: {error}")))?;
+        if let Some(candidate_id) = candidate_id {
+            tx.execute(
+                "UPDATE asset_instances SET kind = 'Primary' WHERE id = ?1",
+                [candidate_id],
+            )
+            .map_err(|error| ApiError::internal(format!("failed to promote keep-root primary instance: {error}")))?;
+        }
+    }
+    tx.commit()
+        .map_err(|error| ApiError::internal(format!("failed to commit primary instance transaction: {error}")))?;
+    Ok(())
+}
+
+fn max_option_u64(left: Option<u64>, right: Option<u64>) -> Option<u64> {
+    match (left, right) {
+        (Some(left), Some(right)) => Some(left.max(right)),
+        (Some(left), None) => Some(left),
+        (None, Some(right)) => Some(right),
+        (None, None) => None,
+    }
+}
+
+fn review_status_rank(status: ReviewStatus) -> u8 {
+    match status {
+        ReviewStatus::New => 0,
+        ReviewStatus::Deferred => 1,
+        ReviewStatus::Triaged => 2,
+        ReviewStatus::Organized => 3,
+    }
+}
+
+fn retention_class_rank(class: RetentionClass) -> u8 {
+    match class {
+        RetentionClass::Normal => 0,
+        RetentionClass::Favorite => 1,
+        RetentionClass::Archive => 2,
+    }
+}
+
+fn metadata_status_rank(status: ghiaccio_core::domain::MetadataStatus) -> u8 {
+    match status {
+        ghiaccio_core::domain::MetadataStatus::Missing => 0,
+        ghiaccio_core::domain::MetadataStatus::Queued => 1,
+        ghiaccio_core::domain::MetadataStatus::Failed => 2,
+        ghiaccio_core::domain::MetadataStatus::Ready => 3,
+    }
+}
+
+fn thumbnail_status_rank(status: ThumbnailStatus) -> u8 {
+    match status {
+        ThumbnailStatus::Missing => 0,
+        ThumbnailStatus::Queued => 1,
+        ThumbnailStatus::Failed => 2,
+        ThumbnailStatus::Ready => 3,
+    }
+}
+
+fn media_health_rank(status: MediaHealthStatus) -> u8 {
+    match status {
+        MediaHealthStatus::Unreadable => 0,
+        MediaHealthStatus::ProbeFailed => 1,
+        MediaHealthStatus::ThumbnailFailed => 2,
+        MediaHealthStatus::SuspectedCorrupt => 3,
+        MediaHealthStatus::Healthy => 4,
+    }
+}
+
 async fn save_preset(
     State(state): State<ApiState>,
     Json(input): Json<SavePresetRequest>,
@@ -2185,6 +3093,8 @@ async fn asset_detail(
         duplicate_count: detail.duplicate_count,
         duplicate_paths: detail.duplicate_paths,
         rating: detail.rating,
+        play_count: asset.play_count,
+        last_played_at: format_epoch_ms(asset.last_played_at_epoch_ms),
         tags: asset.tags.clone(),
         file_size_bytes: detail.file_size_bytes,
         imported_at: detail.imported_at,
@@ -2209,6 +3119,16 @@ async fn asset_detail(
             })
             .collect(),
     }))
+}
+
+async fn record_playback(
+    State(state): State<ApiState>,
+    AxumPath(asset_id): AxumPath<String>,
+    Json(input): Json<RecordPlaybackRequest>,
+) -> Result<(StatusCode, Json<OperationResponse>), ApiError> {
+    let database = open_database_for_state(&state)?;
+    let result = record_playback_internal(&database, &asset_id, input.source.as_deref())?;
+    Ok((StatusCode::OK, Json(result)))
 }
 
 async fn delete_asset(
@@ -2440,6 +3360,24 @@ async fn regenerate_non_primary_thumbnails(
     .await
     .map_err(|error| ApiError::internal(format!("thumbnail regeneration task failed: {error}")))?
     .map_err(ApiError::internal)?;
+
+    let database = open_database_for_state(&state)?;
+    let asset = find_asset(&database, &asset_id)?;
+    let thumbnails = database
+        .list_thumbnails_for_asset(&asset.id)
+        .map_err(|error| ApiError::internal(format!("failed to load regenerated thumbnails: {error}")))?;
+    let has_non_primary_scene = thumbnails.iter().any(|thumbnail| {
+        thumbnail.kind == ThumbnailKind::Scene
+    });
+    if asset.thumbnail_status != ThumbnailStatus::Ready || !has_non_primary_scene {
+        let reason = asset
+            .media_health_note
+            .clone()
+            .unwrap_or_else(|| "thumbnail regeneration completed without producing scene thumbnails".into());
+        return Err(ApiError::bad_request(format!(
+            "thumbnail regeneration did not succeed for {asset_id}: {reason}"
+        )));
+    }
 
     Ok((
         StatusCode::OK,
@@ -3290,6 +4228,8 @@ struct AssetListSqlRow {
     source_name: Option<String>,
     duplicate_count: usize,
     rating: Option<u8>,
+    play_count: u64,
+    last_played_at_epoch_ms: Option<u64>,
     imported_at_epoch_ms: u64,
     review_status: String,
     metadata_status: String,
@@ -3307,6 +4247,31 @@ fn seeded_random_order_key(asset_id: &str, imported_at_epoch_ms: u64, seed: u64)
         hash = hash.rotate_left(13).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     }
     hash ^ imported_at_epoch_ms.wrapping_mul(0x94D0_49BB_1331_11EB)
+}
+
+fn record_playback_internal(
+    database: &SqliteDatabase,
+    asset_id: &str,
+    source: Option<&str>,
+) -> Result<OperationResponse, ApiError> {
+    let mut asset = find_asset(database, asset_id)?;
+    let now = now_epoch_ms();
+    asset.play_count = asset.play_count.saturating_add(1);
+    asset.last_played_at_epoch_ms = Some(now);
+    database
+        .upsert_asset(&asset)
+        .map_err(|error| ApiError::internal(format!("failed to save playback stats for {asset_id}: {error}")))?;
+    database
+        .record_history_event(
+            &asset.id,
+            "asset_playback_recorded",
+            Some(&serde_json::json!({ "source": source.unwrap_or("unknown"), "playedAtEpochMs": now }).to_string()),
+        )
+        .map_err(|error| ApiError::internal(format!("failed to record playback history for {asset_id}: {error}")))?;
+    Ok(OperationResponse {
+        accepted: true,
+        message: format!("Recorded playback for {asset_id}"),
+    })
 }
 
 fn query_asset_list_rows(
@@ -3415,6 +4380,10 @@ fn query_asset_list_rows(
         Some("random") => "a.id ASC",
         Some("ratingDesc") => "COALESCE(a.rating, 0) DESC, a.imported_at_epoch_ms DESC, a.id DESC",
         Some("ratingAsc") => "COALESCE(a.rating, 0) ASC, a.imported_at_epoch_ms DESC, a.id DESC",
+        Some("playCountDesc") => "COALESCE(a.play_count, 0) DESC, COALESCE(a.last_played_at_epoch_ms, 0) DESC, a.id DESC",
+        Some("playCountAsc") => "COALESCE(a.play_count, 0) ASC, COALESCE(a.last_played_at_epoch_ms, 0) DESC, a.id DESC",
+        Some("lastPlayedDesc") => "COALESCE(a.last_played_at_epoch_ms, 0) DESC, COALESCE(a.play_count, 0) DESC, a.id DESC",
+        Some("lastPlayedAsc") => "COALESCE(a.last_played_at_epoch_ms, 0) ASC, COALESCE(a.play_count, 0) DESC, a.id DESC",
         Some("fileSizeDesc") => "COALESCE(pi.file_size_bytes, 0) DESC, a.imported_at_epoch_ms DESC, a.id DESC",
         Some("fileSizeAsc") => "COALESCE(pi.file_size_bytes, 0) ASC, a.imported_at_epoch_ms DESC, a.id DESC",
         Some("titleAsc") => "LOWER(COALESCE(pi.path, '')) ASC, a.id ASC",
@@ -3480,6 +4449,8 @@ fn query_asset_list_rows(
             sr.name AS source_name,
             COALESCE(ds.duplicate_count, 1) AS duplicate_count,
             a.rating,
+            a.play_count,
+            a.last_played_at_epoch_ms,
             a.imported_at_epoch_ms,
             a.review_status,
             a.metadata_status,
@@ -3507,6 +4478,8 @@ fn query_asset_list_rows(
                 source_name: row.get("source_name")?,
                 duplicate_count: row.get("duplicate_count")?,
                 rating: row.get("rating")?,
+                play_count: row.get("play_count")?,
+                last_played_at_epoch_ms: row.get("last_played_at_epoch_ms")?,
                 imported_at_epoch_ms: row.get("imported_at_epoch_ms")?,
                 review_status: row.get("review_status")?,
                 metadata_status: row.get("metadata_status")?,
@@ -3586,6 +4559,8 @@ fn asset_list_item_from_sql_row(
         source_name: row.source_name,
         duplicate_count: row.duplicate_count.saturating_sub(1),
         rating: row.rating,
+        play_count: row.play_count,
+        last_played_at: format_epoch_ms(row.last_played_at_epoch_ms),
         tags: tag_map.get(&asset_id).cloned().unwrap_or_default(),
         imported_at: format_epoch_ms(Some(row.imported_at_epoch_ms)).unwrap_or_else(|| "-".into()),
         review_status: row.review_status,

@@ -235,6 +235,8 @@ pub struct VideoAsset {
     pub review_status: ReviewStatus,
     pub retention_class: RetentionClass,
     pub imported_at_epoch_ms: u64,
+    pub play_count: u64,
+    pub last_played_at_epoch_ms: Option<u64>,
     pub last_reviewed_at_epoch_ms: Option<u64>,
     pub metadata_status: MetadataStatus,
     pub thumbnail_status: ThumbnailStatus,

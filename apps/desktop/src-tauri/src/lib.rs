@@ -1084,6 +1084,8 @@ fn seed_demo_state(database: &SqliteDatabase, app_data_dir: &Path) -> Result<(),
                 review_status: ReviewStatus::New,
                 retention_class: RetentionClass::Normal,
                 imported_at_epoch_ms: 1_744_292_400_000,
+                play_count: 0,
+                last_played_at_epoch_ms: None,
                 last_reviewed_at_epoch_ms: None,
                 metadata_status: MetadataStatus::Ready,
                 thumbnail_status: ThumbnailStatus::Ready,
@@ -1129,6 +1131,8 @@ fn seed_demo_state(database: &SqliteDatabase, app_data_dir: &Path) -> Result<(),
                 review_status: ReviewStatus::Deferred,
                 retention_class: RetentionClass::Favorite,
                 imported_at_epoch_ms: 1_744_295_100_000,
+                play_count: 0,
+                last_played_at_epoch_ms: None,
                 last_reviewed_at_epoch_ms: Some(1_744_295_900_000),
                 metadata_status: MetadataStatus::Ready,
                 thumbnail_status: ThumbnailStatus::Ready,
@@ -1174,6 +1178,8 @@ fn seed_demo_state(database: &SqliteDatabase, app_data_dir: &Path) -> Result<(),
                 review_status: ReviewStatus::Triaged,
                 retention_class: RetentionClass::Normal,
                 imported_at_epoch_ms: 1_744_300_500_000,
+                play_count: 0,
+                last_played_at_epoch_ms: None,
                 last_reviewed_at_epoch_ms: Some(1_744_301_000_000),
                 metadata_status: MetadataStatus::Ready,
                 thumbnail_status: ThumbnailStatus::Queued,
@@ -1436,6 +1442,44 @@ fn media_inspector_from_settings(database: &SqliteDatabase) -> Result<FfmpegInsp
     Ok(FfmpegInspector::new(FfmpegPaths {
         ffmpeg_path: (!config.ffmpeg_path.trim().is_empty()).then(|| PathBuf::from(config.ffmpeg_path)),
         ffprobe_path: (!config.ffprobe_path.trim().is_empty()).then(|| PathBuf::from(config.ffprobe_path)),
+    }))
+}
+
+fn resolve_media_tool_path(app_data_dir: &Path, configured_path: &str) -> Option<PathBuf> {
+    let trimmed = configured_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let configured = PathBuf::from(trimmed);
+    if configured.exists() {
+        return Some(configured);
+    }
+
+    let components = configured
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy().to_string())
+        .collect::<Vec<_>>();
+    let third_party_index = components
+        .iter()
+        .position(|component| component.eq_ignore_ascii_case("third-party"))?;
+
+    let mut rebased = app_data_dir.join("third-party");
+    for component in components.iter().skip(third_party_index + 1) {
+        rebased.push(component);
+    }
+
+    rebased.exists().then_some(rebased)
+}
+
+fn media_inspector_from_settings_for_dir(
+    database: &SqliteDatabase,
+    app_data_dir: &Path,
+) -> Result<FfmpegInspector, String> {
+    let config = read_media_tools_config(database)?;
+    Ok(FfmpegInspector::new(FfmpegPaths {
+        ffmpeg_path: resolve_media_tool_path(app_data_dir, &config.ffmpeg_path),
+        ffprobe_path: resolve_media_tool_path(app_data_dir, &config.ffprobe_path),
     }))
 }
 
@@ -2076,6 +2120,10 @@ fn content_signature(file_path: &Path, file_size_bytes: u64) -> Result<String, S
     ))
 }
 
+fn is_fp1_signature(signature: Option<&str>) -> bool {
+    signature.is_some_and(|value| value.starts_with("fp1:"))
+}
+
 fn queue_media_enrichment_job(
     database: &SqliteDatabase,
     asset_id: &VideoAssetId,
@@ -2122,12 +2170,22 @@ fn inventory_video_file(
         )
     })?;
     let modified_at_epoch_ms = modified_epoch_ms(&file_metadata);
-    let signature = content_signature(file_path, file_metadata.len())?;
+    let file_size_bytes = file_metadata.len();
 
     if let Some(existing_instance) = existing_instances_by_path.get(file_path) {
         let previous_signature = existing_instance.content_signature.clone();
+        let signature = if existing_instance.file_size_bytes == file_size_bytes
+            && existing_instance.modified_at_epoch_ms == modified_at_epoch_ms
+            && is_fp1_signature(previous_signature.as_deref())
+        {
+            previous_signature
+                .clone()
+                .expect("fp1 signature presence already checked")
+        } else {
+            content_signature(file_path, file_size_bytes)?
+        };
         let mut instance = existing_instance.clone();
-        instance.file_size_bytes = file_metadata.len();
+        instance.file_size_bytes = file_size_bytes;
         instance.modified_at_epoch_ms = modified_at_epoch_ms;
         instance.content_signature = Some(signature.clone());
         instance.last_seen_scan_session_id = Some(scan_session_id.clone());
@@ -2195,6 +2253,7 @@ fn inventory_video_file(
         return Ok("unchanged");
     }
 
+    let signature = content_signature(file_path, file_size_bytes)?;
     let asset_id = VideoAssetId(make_id("asset", &format!("{file_stem}-{}", now_epoch_ms())));
 
     let asset = VideoAsset {
@@ -2203,6 +2262,8 @@ fn inventory_video_file(
         review_status: ReviewStatus::New,
         retention_class: RetentionClass::Normal,
         imported_at_epoch_ms: now_epoch_ms(),
+        play_count: 0,
+        last_played_at_epoch_ms: None,
         last_reviewed_at_epoch_ms: None,
         metadata_status: MetadataStatus::Queued,
         thumbnail_status: ThumbnailStatus::Queued,
@@ -2221,7 +2282,7 @@ fn inventory_video_file(
         storage_root_id: watch_folder.storage_root_id.clone(),
         watch_folder_id: Some(watch_folder.id.clone()),
         path: file_path.to_path_buf(),
-        file_size_bytes: file_metadata.len(),
+        file_size_bytes,
         kind: AssetInstanceKind::Primary,
         status: AssetInstanceStatus::Present,
         discovered_at_epoch_ms: now_epoch_ms(),
@@ -2504,7 +2565,7 @@ fn regenerate_asset_media_internal(
     app_data_dir: &Path,
     asset_id: &str,
 ) -> Result<OperationResult, String> {
-    let inspector = media_inspector_from_settings(database)?;
+    let inspector = media_inspector_from_settings_for_dir(database, app_data_dir)?;
     let mut asset = find_asset(database, asset_id)?;
     let primary_instance = primary_instance_for_asset(database, &asset.id)?;
 
@@ -2792,7 +2853,7 @@ fn generate_thumbnail_at_internal(
     asset_id: &str,
     time_seconds: u64,
 ) -> Result<OperationResult, String> {
-    let inspector = media_inspector_from_settings(database)?;
+    let inspector = media_inspector_from_settings_for_dir(database, app_data_dir)?;
     let asset = find_asset(database, asset_id)?;
     let primary_instance = primary_instance_for_asset(database, &asset.id)?;
     let thumbnail_dir = app_data_dir.join("thumbnails").join(&asset.id.0);
@@ -2871,7 +2932,7 @@ fn regenerate_non_primary_thumbnails_random_internal(
     app_data_dir: &Path,
     asset_id: &str,
 ) -> Result<OperationResult, String> {
-    let inspector = media_inspector_from_settings(database)?;
+    let inspector = media_inspector_from_settings_for_dir(database, app_data_dir)?;
     let asset = find_asset(database, asset_id)?;
     let primary_instance = primary_instance_for_asset(database, &asset.id)?;
     let thumbnails = database
@@ -2947,8 +3008,8 @@ fn regenerate_non_primary_thumbnails_random_internal(
 #[cfg(test)]
 mod tests {
     use super::{
-        available_scene_alt_slots, content_signature, parse_scene_alt_slot, split_primary_thumbnail,
-        FULL_FINGERPRINT_LIMIT_BYTES,
+        available_scene_alt_slots, content_signature, is_fp1_signature, parse_scene_alt_slot,
+        split_primary_thumbnail, FULL_FINGERPRINT_LIMIT_BYTES,
     };
     use ghiaccio_core::domain::{
         ThumbnailArtifact, ThumbnailKind, ThumbnailSource, VideoAssetId,
@@ -3103,6 +3164,13 @@ mod tests {
         assert_eq!(first, second);
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn fp1_signature_detection_is_prefix_based() {
+        assert!(is_fp1_signature(Some("fp1:123:full:abcd")));
+        assert!(!is_fp1_signature(Some("123:1775991545329")));
+        assert!(!is_fp1_signature(None));
     }
 }
 

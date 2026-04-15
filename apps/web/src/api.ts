@@ -74,6 +74,42 @@ export type DashboardResponse = {
   mediaSummary: MediaSummary
 }
 
+export type AnalyticsBucket = {
+  label: string
+  assetCount: number
+  totalSizeBytes: number
+  totalDurationMs: number
+}
+
+export type DuplicateGroup = {
+  signature: string
+  assetCount: number
+  totalSizeBytes: number
+  reclaimableSizeBytes: number
+  sampleTitles: string[]
+}
+
+export type AnalyticsResponse = {
+  totalAssets: number
+  totalPresentAssets: number
+  totalSizeBytes: number
+  totalDurationMs: number
+  averageSizeBytes: number
+  averageDurationMs: number
+  duplicateGroupCount: number
+  duplicateAssetCount: number
+  duplicateSizeBytes: number
+  reclaimableSizeBytesEstimate: number
+  bySource: AnalyticsBucket[]
+  byReviewStatus: AnalyticsBucket[]
+  byMediaHealth: AnalyticsBucket[]
+  byFileSizeBand: AnalyticsBucket[]
+  byImportMonth: AnalyticsBucket[]
+  byDurationBand: AnalyticsBucket[]
+  byPlayCountBand: AnalyticsBucket[]
+  topDuplicateGroups: DuplicateGroup[]
+}
+
 export type InboxAsset = {
   id: string
   title: string
@@ -85,6 +121,8 @@ export type InboxAsset = {
   sourceName: string | null
   duplicateCount: number
   rating: number | null
+  playCount: number
+  lastPlayedAt: string | null
   tags: string[]
   importedAt: string
   reviewStatus: string
@@ -197,6 +235,36 @@ export type StorageConfigurationResponse = {
   }
 }
 
+export type StorageAliasCandidate = {
+  rootAId: string
+  rootAName: string
+  rootAPath: string
+  rootBId: string
+  rootBName: string
+  rootBPath: string
+  sharedSignatureCount: number
+  sharedInstanceEstimate: number
+  sharedRelativePathCount: number
+  overlapBytesEstimate: number
+  rootAPresentInstanceCount: number
+  rootBPresentInstanceCount: number
+  smallerRootOverlapRatio: number
+  confidenceScore: number
+  assessment: string
+  recommendedKeepRootId: string
+  recommendedKeepRootName: string
+  recommendedDisableRootId: string
+  recommendedDisableRootName: string
+  recommendations: string[]
+  sampleRelativePaths: string[]
+}
+
+export type StorageAliasAnalysisResponse = {
+  generatedAt: string
+  scannedRootCount: number
+  candidates: StorageAliasCandidate[]
+}
+
 export type SceneThumbnail = {
   id: string
   imageUrl: string
@@ -218,6 +286,8 @@ export type AssetDetailResponse = {
   duplicateCount: number
   duplicatePaths: string[]
   rating: number | null
+  playCount: number
+  lastPlayedAt: string | null
   tags: string[]
   fileSizeBytes: number | null
   importedAt: string
@@ -325,6 +395,7 @@ export const api = {
   health: () => request<HealthResponse>('/health'),
   version: () => request<VersionResponse>('/version'),
   dashboard: () => request<DashboardResponse>('/api/v1/dashboard'),
+  analytics: () => request<AnalyticsResponse>('/api/v1/analytics'),
   inbox: (input?: AssetListQuery, init?: RequestInit) =>
     request<PagedAssetResponse>(withPaging('/api/v1/inbox', input), init),
   jobs: () => request<JobsResponse>('/api/v1/jobs'),
@@ -356,6 +427,12 @@ export const api = {
       body: JSON.stringify(input),
     }),
   storage: () => request<StorageConfigurationResponse>('/api/v1/storage'),
+  storageAliasAnalysis: () => request<StorageAliasAnalysisResponse>('/api/v1/storage-alias-analysis'),
+  applyStorageAliasRemediation: (input: { keepRootId: string; disableRootId: string }) =>
+    request<OperationResponse>('/api/v1/storage-alias-analysis/remediate', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
   tags: () => request<TagSuggestionsResponse>('/api/v1/tags'),
   reviewQueue: (input?: AssetListQuery) =>
     request<PagedAssetResponse>(withPaging('/api/v1/review-queue', input)),
@@ -376,6 +453,11 @@ export const api = {
     request<OperationResponse>(`/api/v1/assets/${assetId}/thumbnails/current`, {
       method: 'POST',
       body: JSON.stringify({ timeSeconds }),
+    }),
+  recordPlayback: (assetId: string, source: string) =>
+    request<OperationResponse>(`/api/v1/assets/${assetId}/playback`, {
+      method: 'POST',
+      body: JSON.stringify({ source }),
     }),
   updateAssetRating: (assetId: string, rating: number | null) =>
     request<OperationResponse>(`/api/v1/assets/${assetId}/rating`, {
