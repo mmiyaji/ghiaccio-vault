@@ -1,7 +1,7 @@
 ﻿use std::collections::HashSet;
 use std::env;
 use std::fs;
-use std::io;
+use std::io::{self, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1117,7 +1117,7 @@ fn seed_demo_state(database: &SqliteDatabase, app_data_dir: &Path) -> Result<(),
                 discovered_at_epoch_ms: 1_744_292_400_000,
                 created_at_epoch_ms: 1_744_292_400_000,
                 modified_at_epoch_ms: Some(1_744_292_400_000),
-                content_signature: Some("154000000:1744292400000".into()),
+                content_signature: Some("fp1:154000000:sample:1048576:00f68e0999f5c0fd:1af8458318a4eaf9:7a4c6f5316379489".into()),
                 last_seen_scan_session_id: None,
             },
         ),
@@ -1162,7 +1162,7 @@ fn seed_demo_state(database: &SqliteDatabase, app_data_dir: &Path) -> Result<(),
                 discovered_at_epoch_ms: 1_744_295_100_000,
                 created_at_epoch_ms: 1_744_295_100_000,
                 modified_at_epoch_ms: Some(1_744_295_100_000),
-                content_signature: Some("460000000:1744295100000".into()),
+                content_signature: Some("fp1:460000000:sample:1048576:2ce667922b2ca983:e8f2317f4ddd1251:413b0f5319a7098e".into()),
                 last_seen_scan_session_id: None,
             },
         ),
@@ -1207,7 +1207,7 @@ fn seed_demo_state(database: &SqliteDatabase, app_data_dir: &Path) -> Result<(),
                 discovered_at_epoch_ms: 1_744_300_500_000,
                 created_at_epoch_ms: 1_744_300_500_000,
                 modified_at_epoch_ms: Some(1_744_300_500_000),
-                content_signature: Some("1800000000:1744300500000".into()),
+                content_signature: Some("fp1:1800000000:sample:1048576:08e345ee9d27b703:d0dc6505277f1d54:9b7dd64d9c28235d".into()),
                 last_seen_scan_session_id: None,
             },
         ),
@@ -2012,8 +2012,68 @@ fn modified_epoch_ms(metadata: &fs::Metadata) -> Option<u64> {
         .map(|value| value.as_millis() as u64)
 }
 
-fn content_signature(file_size_bytes: u64, modified_at_epoch_ms: Option<u64>) -> String {
-    format!("{file_size_bytes}:{}", modified_at_epoch_ms.unwrap_or(0))
+const FULL_FINGERPRINT_LIMIT_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_SIGNATURE_SAMPLE_BYTES: usize = 1024 * 1024;
+const FNV1A_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
+const FNV1A_PRIME: u64 = 0x100000001b3;
+
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut hash = FNV1A_OFFSET_BASIS;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(FNV1A_PRIME);
+    }
+    hash
+}
+
+fn read_signature_chunk(file: &mut fs::File, offset: u64, length: usize) -> Result<Vec<u8>, String> {
+    file.seek(io::SeekFrom::Start(offset))
+        .map_err(|error| format!("failed to seek while fingerprinting: {error}"))?;
+    let mut buffer = vec![0; length];
+    file.read_exact(&mut buffer)
+        .map_err(|error| format!("failed to read fingerprint chunk: {error}"))?;
+    Ok(buffer)
+}
+
+fn content_signature(file_path: &Path, file_size_bytes: u64) -> Result<String, String> {
+    let mut file = fs::File::open(file_path).map_err(|error| {
+        format!(
+            "failed to open {} for fingerprinting: {error}",
+            file_path.display()
+        )
+    })?;
+
+    if file_size_bytes <= FULL_FINGERPRINT_LIMIT_BYTES {
+        let mut bytes = Vec::with_capacity(file_size_bytes as usize);
+        file.read_to_end(&mut bytes).map_err(|error| {
+            format!(
+                "failed to read {} for fingerprinting: {error}",
+                file_path.display()
+            )
+        })?;
+        return Ok(format!(
+            "fp1:{file_size_bytes}:full:{:016x}",
+            hash_bytes(&bytes)
+        ));
+    }
+
+    let sample_len = usize::try_from((file_size_bytes / 4).max(1))
+        .unwrap_or(MAX_SIGNATURE_SAMPLE_BYTES)
+        .min(MAX_SIGNATURE_SAMPLE_BYTES);
+    let sample_len_u64 = sample_len as u64;
+    let mid_offset = (file_size_bytes / 2).saturating_sub(sample_len_u64 / 2);
+    let tail_offset = file_size_bytes.saturating_sub(sample_len_u64);
+
+    let head = read_signature_chunk(&mut file, 0, sample_len)?;
+    let middle = read_signature_chunk(&mut file, mid_offset, sample_len)?;
+    let tail = read_signature_chunk(&mut file, tail_offset, sample_len)?;
+
+    Ok(format!(
+        "fp1:{file_size_bytes}:sample:{sample_len}:{:016x}:{:016x}:{:016x}",
+        hash_bytes(&head),
+        hash_bytes(&middle),
+        hash_bytes(&tail)
+    ))
 }
 
 fn queue_media_enrichment_job(
@@ -2062,11 +2122,10 @@ fn inventory_video_file(
         )
     })?;
     let modified_at_epoch_ms = modified_epoch_ms(&file_metadata);
-    let signature = content_signature(file_metadata.len(), modified_at_epoch_ms);
+    let signature = content_signature(file_path, file_metadata.len())?;
 
     if let Some(existing_instance) = existing_instances_by_path.get(file_path) {
         let previous_signature = existing_instance.content_signature.clone();
-        let previous_modified_at = existing_instance.modified_at_epoch_ms;
         let mut instance = existing_instance.clone();
         instance.file_size_bytes = file_metadata.len();
         instance.modified_at_epoch_ms = modified_at_epoch_ms;
@@ -2077,8 +2136,7 @@ fn inventory_video_file(
             .upsert_instance(&instance)
             .map_err(|error| format!("failed to update existing asset instance: {error}"))?;
 
-        let is_changed = previous_signature.as_deref() != Some(signature.as_str())
-            || previous_modified_at != modified_at_epoch_ms;
+        let is_changed = previous_signature.as_deref() != Some(signature.as_str());
 
         let asset = find_asset(database, &existing_instance.asset_id.0)?;
         let thumbnail_count = database
@@ -2888,11 +2946,21 @@ fn regenerate_non_primary_thumbnails_random_internal(
 
 #[cfg(test)]
 mod tests {
-    use super::{available_scene_alt_slots, parse_scene_alt_slot, split_primary_thumbnail};
+    use super::{
+        available_scene_alt_slots, content_signature, parse_scene_alt_slot, split_primary_thumbnail,
+        FULL_FINGERPRINT_LIMIT_BYTES,
+    };
     use ghiaccio_core::domain::{
         ThumbnailArtifact, ThumbnailKind, ThumbnailSource, VideoAssetId,
     };
+    use std::fs;
+    use std::io::{Seek, Write};
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::thread;
+    use std::time::Duration;
+
+    static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     fn scene_thumbnail(asset_id: &VideoAssetId, slot: usize) -> ThumbnailArtifact {
         ThumbnailArtifact {
@@ -2907,6 +2975,17 @@ mod tests {
             score: None,
             generated_at_epoch_ms: 1,
         }
+    }
+
+    fn unique_temp_dir(prefix: &str) -> PathBuf {
+        let suffix = TEST_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "ghiaccio-vault-{prefix}-{}-{suffix}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        path
     }
 
     #[test]
@@ -2948,6 +3027,82 @@ mod tests {
         assert_eq!(remaining.len(), 2);
         assert!(remaining.iter().any(|thumbnail| thumbnail.id == pinned_scene.id));
         assert!(remaining.iter().any(|thumbnail| thumbnail.id == regular_scene.id));
+    }
+
+    #[test]
+    fn full_fingerprint_changes_when_small_file_bytes_change() {
+        let root = unique_temp_dir("fingerprint-small");
+        let file_path = root.join("clip.bin");
+        fs::write(&file_path, b"abcdef").unwrap();
+
+        let first = content_signature(&file_path, fs::metadata(&file_path).unwrap().len()).unwrap();
+        fs::write(&file_path, b"abcdeg").unwrap();
+        let second = content_signature(&file_path, fs::metadata(&file_path).unwrap().len()).unwrap();
+
+        assert_ne!(first, second);
+        assert!(first.starts_with("fp1:6:full:"));
+        assert!(second.starts_with("fp1:6:full:"));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn sampled_fingerprint_changes_when_sampled_region_changes() {
+        let root = unique_temp_dir("fingerprint-large");
+        let file_path = root.join("clip.bin");
+        let file_len = FULL_FINGERPRINT_LIMIT_BYTES + 1024;
+        let mut bytes = vec![0u8; file_len as usize];
+        let mid_index = (file_len / 2) as usize;
+        bytes[mid_index] = 7;
+        fs::write(&file_path, &bytes).unwrap();
+
+        let first = content_signature(&file_path, file_len).unwrap();
+        bytes[mid_index] = 8;
+        fs::write(&file_path, &bytes).unwrap();
+        let second = content_signature(&file_path, file_len).unwrap();
+
+        assert_ne!(first, second);
+        assert!(first.starts_with("fp1:8389632:sample:"));
+        assert!(second.starts_with("fp1:8389632:sample:"));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn fingerprint_matches_for_identical_bytes_in_different_paths() {
+        let root = unique_temp_dir("fingerprint-paths");
+        let first_path = root.join("clip-a.bin");
+        let second_path = root.join("clip-b.bin");
+        let bytes = b"same bytes every time";
+        fs::write(&first_path, bytes).unwrap();
+        fs::write(&second_path, bytes).unwrap();
+
+        let first = content_signature(&first_path, fs::metadata(&first_path).unwrap().len()).unwrap();
+        let second =
+            content_signature(&second_path, fs::metadata(&second_path).unwrap().len()).unwrap();
+
+        assert_eq!(first, second);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn fingerprint_ignores_mtime_only_changes() {
+        let root = unique_temp_dir("fingerprint-mtime");
+        let file_path = root.join("clip.bin");
+        fs::write(&file_path, b"stable bytes").unwrap();
+
+        let first = content_signature(&file_path, fs::metadata(&file_path).unwrap().len()).unwrap();
+        thread::sleep(Duration::from_millis(20));
+        let mut file = fs::OpenOptions::new().write(true).open(&file_path).unwrap();
+        file.seek(std::io::SeekFrom::Start(0)).unwrap();
+        file.write_all(b"stable bytes").unwrap();
+        file.flush().unwrap();
+
+        let second = content_signature(&file_path, fs::metadata(&file_path).unwrap().len()).unwrap();
+        assert_eq!(first, second);
+
+        let _ = fs::remove_dir_all(root);
     }
 }
 

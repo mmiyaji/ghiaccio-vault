@@ -89,18 +89,18 @@ Each visited file is classified as one of:
 
 ### Recommended Change Detection
 
-Do not compute a full content hash during normal scans.
-Use a lightweight signature first:
+Do not compute a full-file hash for every file during normal scans.
+Use a stable versioned fingerprint instead:
 
-- normalized path
-- file size
-- modified time
-- optionally created time
+- `fp1:{size}:full:{hash}` for small files
+- `fp1:{size}:sample:{sample_len}:{head_hash}:{mid_hash}:{tail_hash}` for large files
+- fingerprint depends only on file bytes and size
+- modified time remains metadata, not the duplicate/change key
 
 Recommended rules:
 
-- same path + same size + same modified time => `unchanged`
-- same path + size changed or modified time changed => `changed`
+- same path + same fingerprint => `unchanged`
+- same path + fingerprint changed => `changed`
 - path not in DB => `new`
 - DB record not seen in current scan => `missing`
 

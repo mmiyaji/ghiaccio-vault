@@ -11,6 +11,7 @@ export type ProfileSummary = {
   id: string
   label: string
   locked: boolean
+  unlockRequired: boolean
   appDataDir: string
   createdAtEpochMs: number
   lastOpenedAtEpochMs: number | null
@@ -339,10 +340,20 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ sourceProfileId }),
     }),
-  switchProfile: (profileId: string) =>
+  switchProfile: (profileId: string, passcode?: string) =>
     request<OperationResponse>('/api/v1/profiles/switch', {
       method: 'POST',
-      body: JSON.stringify({ profileId }),
+      body: JSON.stringify({ profileId, passcode }),
+    }),
+  setProfileLock: (profileId: string, input: { passcode: string; currentPasscode?: string }) =>
+    request<ProfilesResponse>(`/api/v1/profiles/${profileId}/lock`, {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  removeProfileLock: (profileId: string, input: { currentPasscode: string }) =>
+    request<ProfilesResponse>(`/api/v1/profiles/${profileId}/lock`, {
+      method: 'DELETE',
+      body: JSON.stringify(input),
     }),
   storage: () => request<StorageConfigurationResponse>('/api/v1/storage'),
   tags: () => request<TagSuggestionsResponse>('/api/v1/tags'),

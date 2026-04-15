@@ -1,8 +1,13 @@
 target/
 target-api-temp/
+target-api-temp*/
 run/
 dist/
 node_modules/
 .turbo/
+test-results/
+apps/web/test-results/
+web-*.log
+apps/web/*-check.cjs
 .DS_Store
 Thumbs.db

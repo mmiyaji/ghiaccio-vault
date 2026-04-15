@@ -120,7 +120,7 @@ mod tests {
             discovered_at_epoch_ms: 1,
             created_at_epoch_ms: 1,
             modified_at_epoch_ms: Some(1),
-            content_signature: Some("10:1".into()),
+            content_signature: Some("fp1:10:full:0000000000000000".into()),
             last_seen_scan_session_id: None,
         }
     }

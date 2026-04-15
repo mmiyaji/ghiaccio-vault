@@ -8,8 +8,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
+use std::collections::{HashMap, HashSet};
 
 use anyhow::Context;
+use argon2::{
+    Argon2, PasswordHash, PasswordHasher, PasswordVerifier,
+    password_hash::SaltString,
+};
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -32,6 +37,7 @@ use ghiaccio_db::{
 };
 use ghiaccio_organizer::{plan_destination_relative_path, plan_organization};
 use rusqlite::params_from_iter;
+use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
@@ -51,6 +57,8 @@ pub struct ApiServerConfig {
 struct ApiState {
     app_root_dir: PathBuf,
     current_profile_id: Arc<Mutex<String>>,
+    unlocked_profile_ids: Arc<Mutex<HashSet<String>>>,
+    profile_unlock_failures: Arc<Mutex<HashMap<String, ProfileUnlockFailureState>>>,
     operation_lock: Arc<Mutex<Option<OperationLockState>>>,
     desktop_worker_executable: PathBuf,
     scan_active: Arc<AtomicBool>,
@@ -70,7 +78,10 @@ struct ProfilesFile {
 struct ProfileRecord {
     id: String,
     label: String,
+    #[serde(default)]
     locked: bool,
+    #[serde(default)]
+    passcode_hash: Option<String>,
     created_at_epoch_ms: u64,
     last_opened_at_epoch_ms: Option<u64>,
 }
@@ -80,6 +91,12 @@ struct OperationLockState {
     kind: String,
     message: String,
     started_at_epoch_ms: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ProfileUnlockFailureState {
+    failed_attempts: u32,
+    blocked_until_epoch_ms: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -361,6 +378,7 @@ pub struct ProfileSummaryResponse {
     id: String,
     label: String,
     locked: bool,
+    unlock_required: bool,
     app_data_dir: String,
     created_at_epoch_ms: u64,
     last_opened_at_epoch_ms: Option<u64>,
@@ -404,6 +422,13 @@ struct CreateProfileRequest {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct SetProfileLockRequest {
+    passcode: String,
+    current_passcode: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ProfileCopyEstimateRequest {
     source_profile_id: String,
 }
@@ -412,6 +437,13 @@ struct ProfileCopyEstimateRequest {
 #[serde(rename_all = "camelCase")]
 struct SwitchProfileRequest {
     profile_id: String,
+    passcode: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoveProfileLockRequest {
+    current_passcode: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -520,6 +552,8 @@ pub async fn run_server(config: ApiServerConfig) -> anyhow::Result<()> {
     let state = ApiState {
         app_root_dir: config.app_data_dir,
         current_profile_id: Arc::new(Mutex::new(profiles.current_profile_id)),
+        unlocked_profile_ids: Arc::new(Mutex::new(HashSet::new())),
+        profile_unlock_failures: Arc::new(Mutex::new(HashMap::new())),
         operation_lock: Arc::new(Mutex::new(None)),
         desktop_worker_executable: config.desktop_worker_executable,
         scan_active: Arc::new(AtomicBool::new(false)),
@@ -537,6 +571,7 @@ pub async fn run_server(config: ApiServerConfig) -> anyhow::Result<()> {
         .route("/api/v1/profiles", get(list_profiles).post(create_profile))
         .route("/api/v1/profiles/copy-estimate", post(estimate_profile_copy))
         .route("/api/v1/profiles/switch", post(switch_profile))
+        .route("/api/v1/profiles/{profile_id}/lock", post(set_profile_lock).delete(remove_profile_lock))
         .route("/api/v1/storage", get(storage_configuration))
         .route("/api/v1/tags", get(list_tags))
         .route("/api/v1/runtime-settings", post(save_runtime_settings))
@@ -736,6 +771,7 @@ fn default_profile_record() -> anyhow::Result<ProfileRecord> {
         id: "default".into(),
         label: "Default".into(),
         locked: false,
+        passcode_hash: None,
         created_at_epoch_ms: now_epoch_ms(),
         last_opened_at_epoch_ms: None,
     })
@@ -819,6 +855,13 @@ fn prepare_profiles(app_root_dir: &Path) -> anyhow::Result<ProfilesFile> {
         profiles.profiles.insert(0, default_profile_record()?);
     }
 
+    for profile in &mut profiles.profiles {
+        if profile.passcode_hash.as_deref().is_none_or(|value| value.trim().is_empty()) {
+            profile.passcode_hash = None;
+            profile.locked = false;
+        }
+    }
+
     if !profiles
         .profiles
         .iter()
@@ -843,6 +886,92 @@ fn current_profile_id(state: &ApiState) -> String {
         .lock()
         .expect("profile mutex poisoned")
         .clone()
+}
+
+fn profile_unlock_required(profile: &ProfileRecord) -> bool {
+    profile.locked && profile.passcode_hash.as_deref().is_some_and(|value| !value.trim().is_empty())
+}
+
+fn hash_profile_passcode(passcode: &str) -> anyhow::Result<String> {
+    let salt = SaltString::generate(&mut OsRng);
+    Argon2::default()
+        .hash_password(passcode.as_bytes(), &salt)
+        .map(|hash| hash.to_string())
+        .map_err(|error| anyhow::anyhow!("failed to hash profile passcode: {error}"))
+}
+
+fn verify_profile_passcode(passcode_hash: &str, passcode: &str) -> bool {
+    let Ok(parsed) = PasswordHash::new(passcode_hash) else {
+        return false;
+    };
+    Argon2::default()
+        .verify_password(passcode.as_bytes(), &parsed)
+        .is_ok()
+}
+
+fn clear_profile_unlock(state: &ApiState, profile_id: &str) {
+    state
+        .unlocked_profile_ids
+        .lock()
+        .expect("unlock state mutex poisoned")
+        .remove(profile_id);
+}
+
+fn mark_profile_unlocked(state: &ApiState, profile_id: &str) {
+    state
+        .unlocked_profile_ids
+        .lock()
+        .expect("unlock state mutex poisoned")
+        .insert(profile_id.to_string());
+}
+
+fn profile_is_unlocked(state: &ApiState, profile_id: &str) -> bool {
+    state
+        .unlocked_profile_ids
+        .lock()
+        .expect("unlock state mutex poisoned")
+        .contains(profile_id)
+}
+
+fn register_unlock_failure(state: &ApiState, profile_id: &str) -> u64 {
+    let now = now_epoch_ms();
+    let mut failures = state
+        .profile_unlock_failures
+        .lock()
+        .expect("unlock failure mutex poisoned");
+    let entry = failures.entry(profile_id.to_string()).or_default();
+    entry.failed_attempts = entry.failed_attempts.saturating_add(1);
+    let exponent = entry.failed_attempts.saturating_sub(1).min(5);
+    let delay_seconds = 2_u64.saturating_pow(exponent);
+    entry.blocked_until_epoch_ms = now.saturating_add(delay_seconds.saturating_mul(1000));
+    delay_seconds
+}
+
+fn clear_unlock_failures(state: &ApiState, profile_id: &str) {
+    state
+        .profile_unlock_failures
+        .lock()
+        .expect("unlock failure mutex poisoned")
+        .remove(profile_id);
+}
+
+fn check_unlock_throttle(state: &ApiState, profile_id: &str) -> Result<(), ApiError> {
+    let now = now_epoch_ms();
+    let failures = state
+        .profile_unlock_failures
+        .lock()
+        .expect("unlock failure mutex poisoned");
+    let Some(entry) = failures.get(profile_id) else {
+        return Ok(());
+    };
+    if entry.blocked_until_epoch_ms <= now {
+        return Ok(());
+    }
+    let remaining_seconds = ((entry.blocked_until_epoch_ms - now) / 1000).max(1);
+    Err(ApiError {
+        status: StatusCode::TOO_MANY_REQUESTS,
+        message: format!("too many failed passcode attempts, retry in {remaining_seconds}s"),
+    })
 }
 
 fn current_app_data_dir(state: &ApiState) -> PathBuf {
@@ -1045,6 +1174,19 @@ fn open_database(app_data_dir: &Path) -> Result<SqliteDatabase, ApiError> {
 }
 
 fn open_database_for_state(state: &ApiState) -> Result<SqliteDatabase, ApiError> {
+    let profiles = load_profiles_from_state(state)?;
+    let current_profile = current_profile_id(state);
+    if profiles
+        .profiles
+        .iter()
+        .find(|profile| profile.id == current_profile)
+        .is_some_and(|profile| profile_unlock_required(profile) && !profile_is_unlocked(state, &profile.id))
+    {
+        return Err(ApiError {
+            status: StatusCode::LOCKED,
+            message: "current profile is locked; unlock it from the Profiles tab".into(),
+        });
+    }
     open_database(&current_app_data_dir(state))
 }
 
@@ -1069,7 +1211,8 @@ fn profile_summary(app_root_dir: &Path, profile: &ProfileRecord) -> ProfileSumma
     ProfileSummaryResponse {
         id: profile.id.clone(),
         label: profile.label.clone(),
-        locked: profile.locked,
+        locked: profile_unlock_required(profile),
+        unlock_required: profile_unlock_required(profile),
         app_data_dir: profile_app_data_dir(app_root_dir, &profile.id).to_string_lossy().to_string(),
         created_at_epoch_ms: profile.created_at_epoch_ms,
         last_opened_at_epoch_ms: profile.last_opened_at_epoch_ms,
@@ -1111,6 +1254,19 @@ async fn estimate_profile_copy(
     State(state): State<ApiState>,
     Json(input): Json<ProfileCopyEstimateRequest>,
 ) -> Result<Json<ProfileCopyEstimateResponse>, ApiError> {
+    let profiles = load_profiles_from_state(&state)?;
+    let Some(profile) = profiles
+        .profiles
+        .iter()
+        .find(|profile| profile.id == input.source_profile_id.trim()) else {
+        return Err(ApiError::bad_request(format!("profile not found: {}", input.source_profile_id.trim())));
+    };
+    if profile_unlock_required(profile) && !profile_is_unlocked(&state, &profile.id) {
+        return Err(ApiError {
+            status: StatusCode::LOCKED,
+            message: format!("profile is locked: {}", profile.id),
+        });
+    }
     Ok(Json(estimate_profile_copy_internal(
         &state.app_root_dir,
         input.source_profile_id.trim(),
@@ -1155,9 +1311,14 @@ async fn create_profile(
         if source_profile_id == profile_id {
             return Err(ApiError::bad_request("copy source and destination profile must differ"));
         }
-        let source_exists = profiles.profiles.iter().any(|profile| profile.id == source_profile_id);
-        if !source_exists {
+        let Some(source_profile) = profiles.profiles.iter().find(|profile| profile.id == source_profile_id) else {
             return Err(ApiError::bad_request(format!("profile not found: {source_profile_id}")));
+        };
+        if profile_unlock_required(source_profile) && !profile_is_unlocked(&state, &source_profile.id) {
+            return Err(ApiError {
+                status: StatusCode::LOCKED,
+                message: format!("profile is locked: {}", source_profile.id),
+            });
         }
         let _guard = acquire_operation_lock(
             &state,
@@ -1179,6 +1340,7 @@ async fn create_profile(
         id: profile_id.clone(),
         label: label.into(),
         locked: false,
+        passcode_hash: None,
         created_at_epoch_ms: now,
         last_opened_at_epoch_ms: None,
     });
@@ -1209,17 +1371,40 @@ async fn switch_profile(
         .find(|profile| profile.id == input.profile_id) else {
         return Err(ApiError::bad_request(format!("profile not found: {}", input.profile_id)));
     };
-    if profile.locked {
-        return Err(ApiError::conflict(format!("profile is locked: {}", profile.id)));
+    if profile_unlock_required(profile) {
+        check_unlock_throttle(&state, &profile.id)?;
+        let Some(passcode) = input.passcode.as_deref() else {
+            return Err(ApiError {
+                status: StatusCode::LOCKED,
+                message: format!("profile is locked: {}", profile.id),
+            });
+        };
+        let Some(passcode_hash) = profile.passcode_hash.as_deref() else {
+            return Err(ApiError {
+                status: StatusCode::LOCKED,
+                message: format!("profile is locked: {}", profile.id),
+            });
+        };
+        if !verify_profile_passcode(passcode_hash, passcode) {
+            let delay_seconds = register_unlock_failure(&state, &profile.id);
+            return Err(ApiError {
+                status: StatusCode::FORBIDDEN,
+                message: format!("incorrect passcode; retry in {delay_seconds}s"),
+            });
+        }
+        clear_unlock_failures(&state, &profile.id);
+        mark_profile_unlocked(&state, &profile.id);
     }
 
     let now = now_epoch_ms();
+    let previous_profile_id = profiles.current_profile_id.clone();
     profile.last_opened_at_epoch_ms = Some(now);
     let profile_id = profile.id.clone();
     let profile_label = profile.label.clone();
     profiles.current_profile_id = profile_id.clone();
     write_profiles_file(&state.app_root_dir, &profiles)
         .map_err(|error| ApiError::internal(format!("failed to save profiles: {error}")))?;
+    clear_profile_unlock(&state, &previous_profile_id);
     *state
         .current_profile_id
         .lock()
@@ -1232,6 +1417,109 @@ async fn switch_profile(
         Json(OperationResponse {
             accepted: true,
             message: format!("Switched to profile {profile_label}"),
+        }),
+    ))
+}
+
+async fn set_profile_lock(
+    State(state): State<ApiState>,
+    AxumPath(profile_id): AxumPath<String>,
+    Json(input): Json<SetProfileLockRequest>,
+) -> Result<(StatusCode, Json<ProfilesResponse>), ApiError> {
+    let passcode = input.passcode.trim();
+    if passcode.len() < 4 {
+        return Err(ApiError::bad_request("passcode must be at least 4 characters"));
+    }
+
+    let mut profiles = load_profiles_from_state(&state)?;
+    let Some(profile) = profiles.profiles.iter_mut().find(|profile| profile.id == profile_id) else {
+        return Err(ApiError::bad_request(format!("profile not found: {profile_id}")));
+    };
+
+    if profile_unlock_required(profile) {
+        let Some(current_passcode) = input.current_passcode.as_deref() else {
+            return Err(ApiError::bad_request("current passcode is required to change this lock"));
+        };
+        let Some(passcode_hash) = profile.passcode_hash.as_deref() else {
+            return Err(ApiError::conflict("profile lock metadata is incomplete"));
+        };
+        if !verify_profile_passcode(passcode_hash, current_passcode) {
+            return Err(ApiError {
+                status: StatusCode::FORBIDDEN,
+                message: "current passcode is incorrect".into(),
+            });
+        }
+    }
+
+    profile.passcode_hash = Some(
+        hash_profile_passcode(passcode)
+            .map_err(|error| ApiError::internal(format!("failed to hash passcode: {error}")))?,
+    );
+    profile.locked = true;
+    let target_profile_id = profile.id.clone();
+    write_profiles_file(&state.app_root_dir, &profiles)
+        .map_err(|error| ApiError::internal(format!("failed to save profiles: {error}")))?;
+    if current_profile_id(&state) == target_profile_id {
+        mark_profile_unlocked(&state, &target_profile_id);
+    } else {
+        clear_profile_unlock(&state, &target_profile_id);
+    }
+    clear_unlock_failures(&state, &target_profile_id);
+
+    Ok((
+        StatusCode::OK,
+        Json(ProfilesResponse {
+            current_profile_id: profiles.current_profile_id.clone(),
+            profiles: profiles
+                .profiles
+                .iter()
+                .map(|profile| profile_summary(&state.app_root_dir, profile))
+                .collect(),
+        }),
+    ))
+}
+
+async fn remove_profile_lock(
+    State(state): State<ApiState>,
+    AxumPath(profile_id): AxumPath<String>,
+    Json(input): Json<RemoveProfileLockRequest>,
+) -> Result<(StatusCode, Json<ProfilesResponse>), ApiError> {
+    let current_passcode = input.current_passcode.trim();
+    if current_passcode.is_empty() {
+        return Err(ApiError::bad_request("current passcode is required"));
+    }
+
+    let mut profiles = load_profiles_from_state(&state)?;
+    let Some(profile) = profiles.profiles.iter_mut().find(|profile| profile.id == profile_id) else {
+        return Err(ApiError::bad_request(format!("profile not found: {profile_id}")));
+    };
+    let Some(passcode_hash) = profile.passcode_hash.as_deref() else {
+        return Err(ApiError::bad_request("profile is not locked"));
+    };
+    if !verify_profile_passcode(passcode_hash, current_passcode) {
+        return Err(ApiError {
+            status: StatusCode::FORBIDDEN,
+            message: "current passcode is incorrect".into(),
+        });
+    }
+
+    profile.locked = false;
+    profile.passcode_hash = None;
+    let target_profile_id = profile.id.clone();
+    write_profiles_file(&state.app_root_dir, &profiles)
+        .map_err(|error| ApiError::internal(format!("failed to save profiles: {error}")))?;
+    clear_profile_unlock(&state, &target_profile_id);
+    clear_unlock_failures(&state, &target_profile_id);
+
+    Ok((
+        StatusCode::OK,
+        Json(ProfilesResponse {
+            current_profile_id: profiles.current_profile_id.clone(),
+            profiles: profiles
+                .profiles
+                .iter()
+                .map(|profile| profile_summary(&state.app_root_dir, profile))
+                .collect(),
         }),
     ))
 }
@@ -3699,7 +3987,10 @@ fn now_epoch_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{prepare_profiles, profile_app_data_dir, profiles_metadata_path};
+    use super::{
+        hash_profile_passcode, prepare_profiles, profile_app_data_dir, profile_summary,
+        profiles_metadata_path, verify_profile_passcode,
+    };
     use std::fs;
     use std::path::PathBuf;
 
@@ -3736,6 +4027,29 @@ mod tests {
             fs::read(profile_app_data_dir(&root, "default").join("ghiaccio-vault.sqlite3")).unwrap(),
             b"legacy-db"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn profile_passcode_hash_round_trip_verifies() {
+        let hash = hash_profile_passcode("1234").unwrap();
+        assert!(verify_profile_passcode(&hash, "1234"));
+        assert!(!verify_profile_passcode(&hash, "9999"));
+    }
+
+    #[test]
+    fn profile_summary_marks_unlock_required_when_hash_exists() {
+        let root = unique_temp_dir("profiles-summary");
+        fs::create_dir_all(&root).unwrap();
+        let mut profiles = prepare_profiles(&root).unwrap();
+        let profile = profiles.profiles.iter_mut().find(|profile| profile.id == "default").unwrap();
+        profile.locked = true;
+        profile.passcode_hash = Some(hash_profile_passcode("5678").unwrap());
+
+        let summary = profile_summary(&root, profile);
+        assert!(summary.locked);
+        assert!(summary.unlock_required);
 
         let _ = fs::remove_dir_all(&root);
     }

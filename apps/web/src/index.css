@@ -562,6 +562,7 @@ code {
 }
 
 .page-size-select select,
+.bulk-action-bar select,
 .bulk-action-bar input {
   border: 1px solid var(--border-strong);
   border-radius: 8px;
@@ -584,6 +585,81 @@ code {
 
 .bulk-action-bar input {
   min-width: min(320px, 100%);
+}
+
+.bulk-action-bar select {
+  min-width: 220px;
+}
+
+.profile-layout {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 16px;
+}
+
+.profile-card {
+  display: grid;
+  gap: 12px;
+  padding: 18px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--panel-muted);
+}
+
+.profile-card h4 {
+  margin: 0;
+}
+
+.profile-select {
+  display: grid;
+  gap: 8px;
+}
+
+.profile-select select {
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  padding: 9px 10px;
+  background: var(--panel);
+  color: var(--text);
+}
+
+.profile-list {
+  display: grid;
+  gap: 10px;
+}
+
+.profile-list__item {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  align-items: start;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel);
+}
+
+.profile-list__item--active {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  background: var(--accent-soft);
+}
+
+.profile-list__item strong,
+.profile-list__item span {
+  display: block;
+}
+
+.profile-list__meta {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.storage-root-card--empty {
+  display: grid;
+  gap: 16px;
+  align-content: start;
 }
 
 .search-input {

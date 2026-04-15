@@ -1244,7 +1244,7 @@ mod tests {
             discovered_at_epoch_ms: 10,
             created_at_epoch_ms: 10,
             modified_at_epoch_ms: Some(10),
-            content_signature: Some("12345:10".into()),
+            content_signature: Some("fp1:12345:full:0000000000000000".into()),
             last_seen_scan_session_id: None,
         }
     }

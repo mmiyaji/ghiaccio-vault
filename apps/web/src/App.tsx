@@ -16,6 +16,7 @@ import {
   Pin,
   PanelRightClose,
   PanelRightOpen,
+  UserCircle2,
   RefreshCw,
   Search,
   Shuffle,
@@ -43,7 +44,7 @@ import {
   type VersionResponse,
 } from './api'
 
-type Section = 'overview' | 'inbox' | 'review' | 'storage' | 'jobs'
+type Section = 'overview' | 'profiles' | 'inbox' | 'review' | 'storage' | 'jobs'
 
 type AssetListViewOptions = {
   search: string
@@ -57,6 +58,7 @@ type AssetListViewOptions = {
 }
 
 type AssetViewMode = 'list' | 'grid'
+type BulkAssetAction = '' | 'regenerateThumbnails' | 'deleteSelected'
 
 type LoadState = {
   health: HealthResponse | null
@@ -82,6 +84,17 @@ type ProfileCreateDialogState = {
   sourceProfileId: string
   estimate: ProfileCopyEstimateResponse | null
   estimating: boolean
+  submitting: boolean
+}
+
+type ProfilePasscodeDialogState = {
+  open: boolean
+  mode: 'set' | 'change' | 'remove' | 'unlock'
+  profileId: string
+  profileLabel: string
+  passcode: string
+  confirmPasscode: string
+  currentPasscode: string
   submitting: boolean
 }
 
@@ -738,10 +751,12 @@ function SceneThumbnailStrip({
   )
 }
 
-function SidebarIcon({ name }: { name: 'overview' | 'inbox' | 'review' | 'storage' | 'jobs' | 'refresh' | 'scan' | 'media' | 'expand' | 'collapse' }) {
+function SidebarIcon({ name }: { name: 'overview' | 'profiles' | 'inbox' | 'review' | 'storage' | 'jobs' | 'refresh' | 'scan' | 'media' | 'expand' | 'collapse' }) {
   switch (name) {
     case 'overview':
       return <LayoutDashboard aria-hidden="true" />
+    case 'profiles':
+      return <UserCircle2 aria-hidden="true" />
     case 'inbox':
       return <Inbox aria-hidden="true" />
     case 'review':
@@ -1026,6 +1041,8 @@ export function App() {
   const [selectedReviewAssetIds, setSelectedReviewAssetIds] = useState<Set<string>>(new Set())
   const [bulkInboxTags, setBulkInboxTags] = useState('')
   const [bulkReviewTags, setBulkReviewTags] = useState('')
+  const [bulkInboxAction, setBulkInboxAction] = useState<BulkAssetAction>('')
+  const [bulkReviewAction, setBulkReviewAction] = useState<BulkAssetAction>('')
   const [isInboxDetailOpen, setIsInboxDetailOpen] = useState(true)
   const [inboxDetailWidth, setInboxDetailWidth] = useState(480)
   const [isResizingInboxDetail, setIsResizingInboxDetail] = useState(false)
@@ -1047,6 +1064,16 @@ export function App() {
     sourceProfileId: '',
     estimate: null,
     estimating: false,
+    submitting: false,
+  })
+  const [profilePasscodeDialog, setProfilePasscodeDialog] = useState<ProfilePasscodeDialogState>({
+    open: false,
+    mode: 'set',
+    profileId: '',
+    profileLabel: '',
+    passcode: '',
+    confirmPasscode: '',
+    currentPasscode: '',
     submitting: false,
   })
   const [storageRootForm, setStorageRootForm] = useState({
@@ -1189,7 +1216,7 @@ export function App() {
     setIsRefreshing(true)
     setError(null)
     try {
-      const [health, version, dashboard, profiles] = await Promise.all([
+      const [health, version, dashboard, profiles] = await Promise.allSettled([
         api.health(),
         api.version(),
         api.dashboard(),
@@ -1197,11 +1224,15 @@ export function App() {
       ])
       setState((current) => ({
         ...current,
-        health,
-        version,
-        dashboard,
-        profiles,
+        health: health.status === 'fulfilled' ? health.value : current.health,
+        version: version.status === 'fulfilled' ? version.value : current.version,
+        dashboard: dashboard.status === 'fulfilled' ? dashboard.value : null,
+        profiles: profiles.status === 'fulfilled' ? profiles.value : current.profiles,
       }))
+      const firstError = [health, version, dashboard, profiles].find((result) => result.status === 'rejected')
+      if (firstError?.status === 'rejected') {
+        setError(firstError.reason instanceof Error ? firstError.reason.message : String(firstError.reason))
+      }
     } catch (nextError) {
       setError(nextError instanceof Error ? nextError.message : String(nextError))
     } finally {
@@ -1223,22 +1254,59 @@ export function App() {
     }
   }
 
-  async function switchProfile(profileId: string) {
-    const activeProfileId = state.profiles?.currentProfileId ?? state.health?.currentProfileId ?? 'default'
+  function openProfilePasscodeDialog(
+    mode: ProfilePasscodeDialogState['mode'],
+    profileId: string,
+    profileLabel: string,
+  ) {
+    setProfilePasscodeDialog({
+      open: true,
+      mode,
+      profileId,
+      profileLabel,
+      passcode: '',
+      confirmPasscode: '',
+      currentPasscode: '',
+      submitting: false,
+    })
+  }
+
+  function closeProfilePasscodeDialog() {
+    setProfilePasscodeDialog((current) => ({
+      ...current,
+      open: false,
+      passcode: '',
+      confirmPasscode: '',
+      currentPasscode: '',
+      submitting: false,
+    }))
+  }
+
+  async function switchProfile(profileId: string, passcode?: string) {
     if (!profileId || profileId === activeProfileId) {
       return
     }
     setIsRefreshing(true)
     setError(null)
     try {
-      const result = await api.switchProfile(profileId)
+      const result = await api.switchProfile(profileId, passcode)
       setMessage(result.message)
+      const nextInboxDefaults = defaultAssetListViewOptions()
+      const nextReviewDefaults = { ...defaultAssetListViewOptions(), reviewStatus: 'New' }
       setSelectedInboxAssetId(null)
       setSelectedReviewAssetId(null)
       setSelectedAssetDetail(null)
       setSelectedReviewAssetDetail(null)
       setSelectedInboxAssetIds(new Set())
       setSelectedReviewAssetIds(new Set())
+      setInboxViewOptions(nextInboxDefaults)
+      setReviewViewOptions(nextReviewDefaults)
+      setInboxRandomNonce(0)
+      setReviewRandomNonce(0)
+      setBulkInboxTags('')
+      setBulkReviewTags('')
+      setBulkInboxAction('')
+      setBulkReviewAction('')
       setState((current) => ({
         ...current,
         dashboard: null,
@@ -1250,7 +1318,13 @@ export function App() {
       setLoadedSections({ storage: false, inbox: false, review: false, jobs: false })
       await refreshCurrentSection()
     } catch (nextError) {
-      setError(nextError instanceof Error ? nextError.message : String(nextError))
+      const message = nextError instanceof Error ? nextError.message : String(nextError)
+      if (message.includes('profile is locked')) {
+        const targetProfile = state.profiles?.profiles.find((profile) => profile.id === profileId)
+        openProfilePasscodeDialog('unlock', profileId, targetProfile?.label ?? profileId)
+      } else {
+        setError(message)
+      }
     } finally {
       setIsRefreshing(false)
     }
@@ -1319,6 +1393,71 @@ export function App() {
       setGlobalOverlay({ visible: false, title: '', detail: '' })
       setProfileCreateDialog((current) => ({ ...current, submitting: false }))
       setIsRefreshing(false)
+    }
+  }
+
+  async function submitProfilePasscodeDialog() {
+    const profileId = profilePasscodeDialog.profileId
+    if (!profileId) {
+      return
+    }
+
+    const passcode = profilePasscodeDialog.passcode.trim()
+    const confirmPasscode = profilePasscodeDialog.confirmPasscode.trim()
+    const currentPasscode = profilePasscodeDialog.currentPasscode.trim()
+    const mode = profilePasscodeDialog.mode
+
+    if (mode === 'unlock') {
+      if (!passcode) {
+        setError('Passcode is required')
+        return
+      }
+    } else if (mode === 'remove') {
+      if (!currentPasscode) {
+        setError('Current passcode is required')
+        return
+      }
+    } else {
+      if (passcode.length < 4) {
+        setError('Passcode must be at least 4 characters')
+        return
+      }
+      if (passcode !== confirmPasscode) {
+        setError('Passcode confirmation does not match')
+        return
+      }
+      if (mode === 'change' && !currentPasscode) {
+        setError('Current passcode is required')
+        return
+      }
+    }
+
+    setProfilePasscodeDialog((current) => ({ ...current, submitting: true }))
+    setError(null)
+    try {
+      if (mode === 'unlock') {
+        await switchProfile(profileId, passcode)
+      } else if (mode === 'remove') {
+        const profiles = await api.removeProfileLock(profileId, { currentPasscode })
+        setState((current) => ({ ...current, profiles }))
+        setMessage(`Removed passcode lock from ${profilePasscodeDialog.profileLabel}`)
+      } else {
+        const profiles = await api.setProfileLock(profileId, {
+          passcode,
+          currentPasscode: mode === 'change' ? currentPasscode : undefined,
+        })
+        setState((current) => ({ ...current, profiles }))
+        setMessage(
+          mode === 'change'
+            ? `Updated passcode lock for ${profilePasscodeDialog.profileLabel}`
+            : `Locked ${profilePasscodeDialog.profileLabel} with a passcode`,
+        )
+      }
+      closeProfilePasscodeDialog()
+      await refreshCore()
+    } catch (nextError) {
+      setError(nextError instanceof Error ? nextError.message : String(nextError))
+      setProfilePasscodeDialog((current) => ({ ...current, submitting: false }))
     }
   }
 
@@ -1451,6 +1590,9 @@ export function App() {
   const reviewPresets = state.storage?.presets ?? []
   const selectedReviewPreset =
     reviewPresets.find((preset) => preset.id === selectedReviewPresetId) ?? reviewPresets[0] ?? null
+  const activeProfileId = state.profiles?.currentProfileId ?? state.health?.currentProfileId ?? 'default'
+  const activeProfile =
+    state.profiles?.profiles.find((profile) => profile.id === activeProfileId) ?? null
   const inputRoots = (state.storage?.storageRoots ?? []).filter((root) => root.role === 'InboxSource')
   const activeFolderSelectionCount = includeRootSelection ? 1 : folderSelection.size
   const scanStatus = state.dashboard?.scanSummary.status ?? 'Idle'
@@ -1960,6 +2102,28 @@ export function App() {
     }))
   }
 
+  function patchInboxAssets(assetIds: string[], updater: (asset: InboxAsset) => InboxAsset) {
+    const updatedIds = new Set(assetIds)
+    setState((current) => ({
+      ...current,
+      inbox: {
+        ...current.inbox,
+        assets: current.inbox.assets.map((asset) => (updatedIds.has(asset.id) ? updater(asset) : asset)),
+      },
+    }))
+  }
+
+  function patchReviewAssets(assetIds: string[], updater: (asset: InboxAsset) => InboxAsset) {
+    const updatedIds = new Set(assetIds)
+    setState((current) => ({
+      ...current,
+      review: {
+        ...current.review,
+        assets: current.review.assets.map((asset) => (updatedIds.has(asset.id) ? updater(asset) : asset)),
+      },
+    }))
+  }
+
   async function withGlobalOverlay<T>(title: string, detail: string, task: () => Promise<T>) {
     setGlobalOverlay({ visible: true, title, detail })
     try {
@@ -2442,6 +2606,92 @@ export function App() {
     }
   }
 
+  async function regenerateInboxAssetsThumbnails(assetIds: string[]) {
+    if (assetIds.length === 0) return
+    const confirmed = window.confirm(
+      `Regenerate non-primary thumbnails for ${assetIds.length} selected asset(s)?\n\nThe screen will stay locked until the requests are queued.`,
+    )
+    if (!confirmed) return
+
+    setIsInboxSubmitting(true)
+    setError(null)
+    try {
+      const results = await withGlobalOverlay(
+        'Regenerating thumbnails',
+        `The screen is locked until thumbnail regeneration is queued for ${assetIds.length} selected asset(s).`,
+        () => Promise.all(assetIds.map((assetId) => api.regenerateNonPrimaryThumbnails(assetId))),
+      )
+      setMessage(results.at(-1)?.message ?? 'Thumbnail regeneration queued')
+      setBulkInboxAction('')
+      patchInboxAssets(assetIds, (asset) => ({ ...asset, thumbnailStatus: 'Queued' }))
+      if (selectedInboxAssetId && assetIds.includes(selectedInboxAssetId)) {
+        setSelectedAssetDetail((current) =>
+          current && current.assetId === selectedInboxAssetId ? { ...current, thumbnailStatus: 'Queued' } : current,
+        )
+      }
+      await refreshCore()
+    } catch (nextError) {
+      setError(nextError instanceof Error ? nextError.message : String(nextError))
+    } finally {
+      setIsInboxSubmitting(false)
+    }
+  }
+
+  async function regenerateReviewAssetsThumbnails(assetIds: string[]) {
+    if (assetIds.length === 0) return
+    const confirmed = window.confirm(
+      `Regenerate non-primary thumbnails for ${assetIds.length} selected asset(s)?\n\nThe screen will stay locked until the requests are queued.`,
+    )
+    if (!confirmed) return
+
+    setIsReviewSubmitting(true)
+    setError(null)
+    try {
+      const results = await withGlobalOverlay(
+        'Regenerating thumbnails',
+        `The screen is locked until thumbnail regeneration is queued for ${assetIds.length} selected asset(s).`,
+        () => Promise.all(assetIds.map((assetId) => api.regenerateNonPrimaryThumbnails(assetId))),
+      )
+      setMessage(results.at(-1)?.message ?? 'Thumbnail regeneration queued')
+      setBulkReviewAction('')
+      patchReviewAssets(assetIds, (asset) => ({ ...asset, thumbnailStatus: 'Queued' }))
+      if (selectedReviewAssetId && assetIds.includes(selectedReviewAssetId)) {
+        setSelectedReviewAssetDetail((current) =>
+          current && current.assetId === selectedReviewAssetId ? { ...current, thumbnailStatus: 'Queued' } : current,
+        )
+      }
+      await refreshCore()
+    } catch (nextError) {
+      setError(nextError instanceof Error ? nextError.message : String(nextError))
+    } finally {
+      setIsReviewSubmitting(false)
+    }
+  }
+
+  async function runInboxBulkAction() {
+    const assetIds = Array.from(selectedInboxAssetIds)
+    if (assetIds.length === 0 || !bulkInboxAction) return
+    if (bulkInboxAction === 'regenerateThumbnails') {
+      await regenerateInboxAssetsThumbnails(assetIds)
+      return
+    }
+    if (bulkInboxAction === 'deleteSelected') {
+      await deleteInboxAssets(assetIds)
+    }
+  }
+
+  async function runReviewBulkAction() {
+    const assetIds = Array.from(selectedReviewAssetIds)
+    if (assetIds.length === 0 || !bulkReviewAction) return
+    if (bulkReviewAction === 'regenerateThumbnails') {
+      await regenerateReviewAssetsThumbnails(assetIds)
+      return
+    }
+    if (bulkReviewAction === 'deleteSelected') {
+      await deleteReviewAssets(assetIds)
+    }
+  }
+
   function loadPreviousInboxPage() {
     void loadInbox(Math.max(0, state.inbox.offset - state.inbox.limit), state.inbox.limit)
   }
@@ -2813,35 +3063,6 @@ export function App() {
         ) : null}
         {!isSidebarCollapsed ? (
           <div className="sidebar-card">
-            <strong>Profile</strong>
-            <select
-              value={state.profiles?.currentProfileId ?? state.health?.currentProfileId ?? 'default'}
-              onChange={(event) => void switchProfile(event.target.value)}
-              disabled={isRefreshing || (!state.profiles && !state.health)}
-            >
-              {(state.profiles?.profiles ?? [{
-                id: state.health?.currentProfileId ?? 'default',
-                label: state.health?.currentProfileId ?? 'default',
-                locked: false,
-                appDataDir: state.health?.appDataDir ?? '',
-                createdAtEpochMs: null,
-                lastOpenedAtEpochMs: null,
-              }]).map((profile) => (
-                <option key={profile.id} value={profile.id}>
-                  {profile.label}{profile.locked ? ' (Locked)' : ''}
-                </option>
-              ))}
-            </select>
-            <span className="sidebar-status-note">
-              {state.health?.appDataDir ?? 'profile data not loaded'}
-            </span>
-            <button type="button" className="secondary-button" onClick={openCreateProfileDialog} disabled={isRefreshing}>
-              New profile
-            </button>
-          </div>
-        ) : null}
-        {!isSidebarCollapsed ? (
-          <div className="sidebar-card">
             <strong>Status</strong>
             <span>{isRefreshing ? 'refreshing' : state.health?.status ?? 'connecting'}</span>
             {hasActiveWork ? (
@@ -2858,6 +3079,7 @@ export function App() {
         <nav className="sidebar-nav">
           {[
             ['overview', 'Overview'],
+            ['profiles', 'Profiles'],
             ['inbox', 'Inbox'],
             ['review', 'Review'],
             ['storage', 'Storage'],
@@ -3058,6 +3280,7 @@ export function App() {
               </span>
               <span>{theme === 'dark' ? 'Light' : 'Dark'}</span>
             </button>
+            <span>Profile {state.profiles?.currentProfileId ?? state.health?.currentProfileId ?? 'default'}</span>
             <span>API {state.version?.apiVersion ?? '-'}</span>
             <span>App {state.version?.appVersion ?? '-'}</span>
             <span>Schema {state.version?.dbSchemaVersion ?? '-'}</span>
@@ -3258,6 +3481,125 @@ export function App() {
           </>
         ) : null}
 
+        {section === 'profiles' ? (
+          <section className="panel">
+            <div className="panel-heading">
+              <div>
+                <span className="panel-kicker">PROFILES</span>
+                <h3>Profile management</h3>
+              </div>
+              <div className="panel-heading-actions">
+                <button type="button" className="secondary-button" onClick={openCreateProfileDialog} disabled={isRefreshing}>
+                  New profile
+                </button>
+              </div>
+            </div>
+            <div className="profile-layout">
+              <article className="profile-card">
+                <span className="panel-kicker">ACTIVE</span>
+                <h4>{activeProfile?.label ?? activeProfileId}</h4>
+                <label className="profile-select">
+                  <span className="muted">Switch profile</span>
+                  <select
+                    value={activeProfileId}
+                    onChange={(event) => void switchProfile(event.target.value)}
+                    disabled={isRefreshing || (!state.profiles && !state.health)}
+                  >
+                    {(state.profiles?.profiles ?? [{
+                      id: activeProfileId,
+                      label: activeProfileId,
+                      locked: false,
+                      unlockRequired: false,
+                      appDataDir: state.health?.appDataDir ?? '',
+                      createdAtEpochMs: 0,
+                      lastOpenedAtEpochMs: null,
+                    }]).map((profile) => (
+                      <option key={profile.id} value={profile.id}>
+                        {profile.label}{profile.unlockRequired ? ' (Locked)' : ''}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <dl className="stat-list">
+                  <div>
+                    <dt>Current profile ID</dt>
+                    <dd>{activeProfileId}</dd>
+                  </div>
+                  <div>
+                    <dt>Lock status</dt>
+                    <dd>{activeProfile?.unlockRequired ? 'Passcode required' : 'Unlocked'}</dd>
+                  </div>
+                  <div>
+                    <dt>App data</dt>
+                    <dd className="path">{state.health?.appDataDir ?? '-'}</dd>
+                  </div>
+                  <div>
+                    <dt>API status</dt>
+                    <dd>{state.health?.status ?? '-'}</dd>
+                  </div>
+                </dl>
+              </article>
+              <article className="profile-card">
+                <span className="panel-kicker">AVAILABLE</span>
+                <h4>All profiles</h4>
+                <div className="profile-list">
+                  {(state.profiles?.profiles ?? []).map((profile) => {
+                    const active = profile.id === activeProfileId
+                    return (
+                      <div key={profile.id} className={`profile-list__item ${active ? 'profile-list__item--active' : ''}`}>
+                        <div>
+                          <strong>{profile.label}</strong>
+                          <span className="muted">{profile.id}</span>
+                          <span className="muted">{profile.appDataDir}</span>
+                        </div>
+                        <div className="profile-list__meta">
+                          {profile.unlockRequired ? <span className="pill pill--warning">Locked</span> : null}
+                          {active ? <span className="pill pill--completed">Active</span> : null}
+                          {!active ? (
+                            <button
+                              type="button"
+                              className="secondary-button"
+                              onClick={() => void switchProfile(profile.id)}
+                              disabled={isRefreshing}
+                            >
+                              {profile.unlockRequired ? 'Unlock & switch' : 'Switch'}
+                            </button>
+                          ) : null}
+                          <button
+                            type="button"
+                            className="secondary-button"
+                            onClick={() =>
+                              openProfilePasscodeDialog(
+                                profile.unlockRequired ? 'change' : 'set',
+                                profile.id,
+                                profile.label,
+                              )
+                            }
+                            disabled={isRefreshing}
+                          >
+                            {profile.unlockRequired ? 'Change code' : 'Set code'}
+                          </button>
+                          {profile.unlockRequired ? (
+                            <button
+                              type="button"
+                              className="secondary-button"
+                              onClick={() => openProfilePasscodeDialog('remove', profile.id, profile.label)}
+                              disabled={isRefreshing}
+                            >
+                              Remove code
+                            </button>
+                          ) : null}
+                        </div>
+                      </div>
+                    )
+                  })}
+                  {!(state.profiles?.profiles?.length) ? <p className="table-note">Profiles are still loading.</p> : null}
+                </div>
+              </article>
+            </div>
+          </section>
+        ) : null}
+
         {section === 'inbox' ? (
           <>
             <section className="panel">
@@ -3371,30 +3713,37 @@ export function App() {
                   >
                     Select all on page
                   </button>
-                  <input
-                    value={bulkInboxTags}
-                    onChange={(event) => setBulkInboxTags(event.target.value)}
-                    placeholder="Add tags to selected assets"
-                  />
-                  <button type="button" onClick={() => void applyBulkInboxTags()} disabled={isInboxSubmitting}>
-                    Apply tags
-                  </button>
-                  <button
-                    type="button"
-                    className="secondary-button destructive-button button-with-icon"
-                    onClick={() => void deleteInboxAssets(Array.from(selectedInboxAssetIds))}
-                    disabled={isInboxSubmitting}
-                  >
-                    <span className="button-icon">
-                      <Trash2 aria-hidden="true" />
-                    </span>
-                    <span>Delete selected</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="secondary-button"
-                    onClick={() => setSelectedInboxAssetIds(new Set())}
-                  >
+                <input
+                  value={bulkInboxTags}
+                  onChange={(event) => setBulkInboxTags(event.target.value)}
+                  placeholder="Add tags to selected assets"
+                />
+                <button type="button" onClick={() => void applyBulkInboxTags()} disabled={isInboxSubmitting}>
+                  Apply tags
+                </button>
+                <select
+                  value={bulkInboxAction}
+                  onChange={(event) => setBulkInboxAction(event.target.value as BulkAssetAction)}
+                  disabled={isInboxSubmitting}
+                  aria-label="Other actions for selected inbox assets"
+                >
+                  <option value="">Other actions</option>
+                  <option value="regenerateThumbnails">Regenerate thumbnails</option>
+                  <option value="deleteSelected">Delete selected</option>
+                </select>
+                <button
+                  type="button"
+                  className="secondary-button"
+                  onClick={() => void runInboxBulkAction()}
+                  disabled={isInboxSubmitting || !bulkInboxAction}
+                >
+                  Run action
+                </button>
+                <button
+                  type="button"
+                  className="secondary-button"
+                  onClick={() => setSelectedInboxAssetIds(new Set())}
+                >
                     Clear
                   </button>
                 </div>
@@ -3745,16 +4094,23 @@ export function App() {
                 <button type="button" onClick={() => void applyBulkReviewTags()} disabled={isReviewSubmitting}>
                   Apply tags
                 </button>
+                <select
+                  value={bulkReviewAction}
+                  onChange={(event) => setBulkReviewAction(event.target.value as BulkAssetAction)}
+                  disabled={isReviewSubmitting}
+                  aria-label="Other actions for selected review assets"
+                >
+                  <option value="">Other actions</option>
+                  <option value="regenerateThumbnails">Regenerate thumbnails</option>
+                  <option value="deleteSelected">Delete selected</option>
+                </select>
                 <button
                   type="button"
-                  className="secondary-button destructive-button button-with-icon"
-                  onClick={() => void deleteReviewAssets(Array.from(selectedReviewAssetIds))}
-                  disabled={isReviewSubmitting}
+                  className="secondary-button"
+                  onClick={() => void runReviewBulkAction()}
+                  disabled={isReviewSubmitting || !bulkReviewAction}
                 >
-                  <span className="button-icon">
-                    <Trash2 aria-hidden="true" />
-                  </span>
-                  <span>Delete selected</span>
+                  Run action
                 </button>
                 <button
                   type="button"
@@ -4182,6 +4538,27 @@ export function App() {
                     </article>
                   )
                 })}
+                {inputRoots.length === 0 ? (
+                  <article className="storage-root-card storage-root-card--empty">
+                    <div className="storage-root-card__header">
+                      <div>
+                        <span className="panel-kicker">INPUT ROOTS</span>
+                        <h3>No inbox source roots in this profile</h3>
+                        <p className="muted section-note">
+                          The current profile has no `InboxSource` storage root yet, so scan folder selection is not available.
+                        </p>
+                      </div>
+                    </div>
+                    <div className="storage-root-card__actions">
+                      <button type="button" className="secondary-button" onClick={() => setSection('profiles')}>
+                        Open Profiles
+                      </button>
+                      <button type="button" onClick={beginCreateStorageRoot}>
+                        Create root
+                      </button>
+                    </div>
+                  </article>
+                ) : null}
               </div>
             </section>
 
@@ -4907,6 +5284,102 @@ export function App() {
               </button>
               <button type="button" className="secondary-button" onClick={() => void createProfile()} disabled={profileCreateDialog.submitting}>
                 {profileCreateDialog.submitting ? 'Creating...' : 'Create profile'}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+      {profilePasscodeDialog.open ? (
+        <div className="app-modal-backdrop" role="presentation">
+          <div className="app-modal" role="dialog" aria-modal="true" aria-label="Profile passcode">
+            <div className="app-modal__header">
+              <h2>
+                {profilePasscodeDialog.mode === 'unlock'
+                  ? `Unlock ${profilePasscodeDialog.profileLabel}`
+                  : profilePasscodeDialog.mode === 'remove'
+                    ? `Remove code from ${profilePasscodeDialog.profileLabel}`
+                    : profilePasscodeDialog.mode === 'change'
+                      ? `Change code for ${profilePasscodeDialog.profileLabel}`
+                      : `Lock ${profilePasscodeDialog.profileLabel}`}
+              </h2>
+              <button
+                type="button"
+                className="ghost-button"
+                onClick={closeProfilePasscodeDialog}
+                disabled={profilePasscodeDialog.submitting}
+              >
+                Close
+              </button>
+            </div>
+            {(profilePasscodeDialog.mode === 'change' || profilePasscodeDialog.mode === 'remove') ? (
+              <label className="field">
+                <span>Current passcode</span>
+                <input
+                  type="password"
+                  value={profilePasscodeDialog.currentPasscode}
+                  onChange={(event) =>
+                    setProfilePasscodeDialog((current) => ({ ...current, currentPasscode: event.target.value }))
+                  }
+                  placeholder="Current code"
+                  disabled={profilePasscodeDialog.submitting}
+                />
+              </label>
+            ) : null}
+            {profilePasscodeDialog.mode !== 'remove' ? (
+              <label className="field">
+                <span>{profilePasscodeDialog.mode === 'unlock' ? 'Passcode' : 'New passcode'}</span>
+                <input
+                  type="password"
+                  value={profilePasscodeDialog.passcode}
+                  onChange={(event) =>
+                    setProfilePasscodeDialog((current) => ({ ...current, passcode: event.target.value }))
+                  }
+                  placeholder="At least 4 characters"
+                  disabled={profilePasscodeDialog.submitting}
+                />
+              </label>
+            ) : null}
+            {(profilePasscodeDialog.mode === 'set' || profilePasscodeDialog.mode === 'change') ? (
+              <label className="field">
+                <span>Confirm passcode</span>
+                <input
+                  type="password"
+                  value={profilePasscodeDialog.confirmPasscode}
+                  onChange={(event) =>
+                    setProfilePasscodeDialog((current) => ({ ...current, confirmPasscode: event.target.value }))
+                  }
+                  placeholder="Repeat the passcode"
+                  disabled={profilePasscodeDialog.submitting}
+                />
+              </label>
+            ) : null}
+            <p className="table-note">
+              Locked profiles require the correct passcode before the local API will switch into them.
+            </p>
+            <div className="app-modal__actions">
+              <button
+                type="button"
+                className="ghost-button"
+                onClick={closeProfilePasscodeDialog}
+                disabled={profilePasscodeDialog.submitting}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="secondary-button"
+                onClick={() => void submitProfilePasscodeDialog()}
+                disabled={profilePasscodeDialog.submitting}
+              >
+                {profilePasscodeDialog.submitting
+                  ? 'Working...'
+                  : profilePasscodeDialog.mode === 'unlock'
+                    ? 'Unlock profile'
+                    : profilePasscodeDialog.mode === 'remove'
+                      ? 'Remove code'
+                      : profilePasscodeDialog.mode === 'change'
+                        ? 'Save new code'
+                        : 'Lock profile'}
               </button>
             </div>
           </div>
