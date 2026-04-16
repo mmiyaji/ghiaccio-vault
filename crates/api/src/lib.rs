@@ -4145,9 +4145,13 @@ fn versioned_primary_thumbnail_url(
         .find(|thumbnail| thumbnail.id == primary_thumbnail_id)
         .map(|thumbnail| thumbnail.generated_at_epoch_ms)
         .unwrap_or(0);
+    let primary_key = primary_thumbnail_id
+        .bytes()
+        .map(|value| format!("{value:02x}"))
+        .collect::<String>();
     Ok(Some(format!(
-        "/api/v1/assets/{}/primary-thumbnail?v={version}",
-        asset_id.0
+        "/api/v1/assets/{}/primary-thumbnail?v={version}&p={primary_key}",
+        asset_id.0,
     )))
 }
 

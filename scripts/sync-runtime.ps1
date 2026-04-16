@@ -15,6 +15,7 @@ New-Item -ItemType Directory -Force -Path $runDir | Out-Null
 
 Push-Location $repoRoot
 try {
+  & pnpm.cmd --dir apps/desktop build
   cargo build -p ghiaccio-api
   cargo build -p ghiaccio-desktop
 

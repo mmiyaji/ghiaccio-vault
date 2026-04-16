@@ -2,6 +2,7 @@ import { useDeferredValue, useEffect, useRef, useState, type CSSProperties, type
 import flvjs from 'flv.js'
 import { IconBrandVlc } from '@tabler/icons-react'
 import {
+  Activity,
   Funnel,
   CalendarRange,
   Camera,
@@ -28,6 +29,8 @@ import {
   Video,
   Globe2,
   Grid2x2,
+  Server,
+  Vault,
 } from 'lucide-react'
 import {
   api,
@@ -198,6 +201,44 @@ function formatPercent(value: number) {
   return `${value.toFixed(value >= 10 ? 1 : 2)}%`
 }
 
+function sectionTitle(section: Section) {
+  switch (section) {
+    case 'overview':
+      return 'Overview'
+    case 'analytics':
+      return 'Analytics'
+    case 'profiles':
+      return 'Profiles'
+    case 'inbox':
+      return 'Inbox'
+    case 'review':
+      return 'Review'
+    case 'storage':
+      return 'Storage'
+    case 'jobs':
+      return 'Jobs'
+  }
+}
+
+function sectionDescription(section: Section) {
+  switch (section) {
+    case 'overview':
+      return 'Operational summary and current queue state.'
+    case 'analytics':
+      return 'Library shape, duplicate pressure, and usage trends.'
+    case 'profiles':
+      return 'Profile switching, creation, and lock management.'
+    case 'inbox':
+      return 'Browse indexed assets and triage incoming items.'
+    case 'review':
+      return 'Review queue and decision workflow.'
+    case 'storage':
+      return 'Roots, scan scope, and duplicate mount maintenance.'
+    case 'jobs':
+      return 'Scan, media, and organization job history.'
+  }
+}
+
 function formatTimecode(value: number | null) {
   if (value == null) return '--:--'
   const totalSeconds = Math.max(0, Math.floor(value / 1000))
@@ -343,6 +384,7 @@ function AssetThumbnail({ asset, compact = false }: { asset: InboxAsset; compact
     <div className={`asset-thumb-frame ${compact ? 'asset-thumb-frame--compact' : ''}`}>
       {src ? (
         <img
+          key={src}
           className={`asset-thumb ${compact ? 'asset-thumb--compact' : ''}`}
           src={src}
           alt={asset.title}
@@ -465,7 +507,7 @@ function AssetVideoPreview({
       <div className="video-fallback">
         {poster ? (
           <div className="video-launcher__frame">
-            <img className="video-launcher__poster" src={poster} alt={asset.title} loading="lazy" />
+            <img key={poster} className="video-launcher__poster" src={poster} alt={asset.title} loading="lazy" />
             <span className="asset-duration-badge asset-duration-badge--video">{asset.duration || '--:--'}</span>
           </div>
         ) : (
@@ -492,7 +534,7 @@ function AssetVideoPreview({
       >
         <span className="video-launcher__frame">
           {poster ? (
-            <img className="video-launcher__poster" src={poster} alt={asset.title} loading="lazy" />
+            <img key={poster} className="video-launcher__poster" src={poster} alt={asset.title} loading="lazy" />
           ) : (
             <div className="video-launcher__poster video-launcher__poster--empty">No preview image</div>
           )}
@@ -1383,6 +1425,20 @@ export function App() {
   }
 
   async function applyStorageAliasRemediation(candidate: StorageAliasCandidate) {
+    const confirmed = window.confirm(
+      [
+        `Apply the suggested fix to ${candidate.recommendedDisableRootName}?`,
+        '',
+        `Keep root: ${candidate.recommendedKeepRootName}`,
+        `Disable watch root: ${candidate.recommendedDisableRootName}`,
+        `Estimated overlap: ${formatBytes(candidate.overlapBytesEstimate)}`,
+        '',
+        'This will merge duplicate metadata into the keep root, soft-delete duplicate assets that were merged, and remove Inbox watch folders from the disable root.',
+        'Files on disk are not deleted by this action.',
+      ].join('\n'),
+    )
+    if (!confirmed) return
+
     const key = `${candidate.rootAId}:${candidate.rootBId}`
     setApplyingStorageAliasKey(key)
     setError(null)
@@ -1770,6 +1826,13 @@ export function App() {
   const mediaSucceededCount = state.dashboard?.mediaSummary.succeeded ?? 0
   const isMediaRunning = mediaRunningCount > 0
   const hasActiveWork = isScanRunning || isMediaRunning || isOrganizationRunning
+  const headerActivityLabel = isScanRunning
+    ? 'Scan running'
+    : isOrganizationRunning
+      ? `Sorting ${organizationRunningCount}`
+      : isMediaRunning
+        ? `Media ${mediaRunningCount}`
+        : 'Idle'
   const mediaEtaSeconds =
     isMediaRunning &&
     mediaProgressSample &&
@@ -3219,32 +3282,11 @@ export function App() {
           </button>
         </div>
         <div className="sidebar-brand">
-          <div>
+          <div className="sidebar-brand__identity">
+            <Vault aria-hidden="true" size={18} />
             <span className="sidebar-kicker">GHIACCIO VAULT</span>
-            {!isSidebarCollapsed ? <h1>Local Web Console</h1> : null}
           </div>
         </div>
-        {!isSidebarCollapsed ? (
-          <div className="sidebar-card">
-            <strong>API</strong>
-            <span>{api.baseUrl}</span>
-          </div>
-        ) : null}
-        {!isSidebarCollapsed ? (
-          <div className="sidebar-card">
-            <strong>Status</strong>
-            <span>{isRefreshing ? 'refreshing' : state.health?.status ?? 'connecting'}</span>
-            {hasActiveWork ? (
-              <span className="sidebar-status-note">
-                {isScanRunning
-                  ? 'scan in progress'
-                  : isOrganizationRunning
-                    ? `sorting jobs running: ${organizationRunningCount}`
-                    : `media jobs running: ${mediaRunningCount}`}
-              </span>
-            ) : null}
-          </div>
-        ) : null}
         <nav className="sidebar-nav">
           {[
             ['overview', 'Overview'],
@@ -3280,151 +3322,100 @@ export function App() {
         <div className="sidebar-actions">
           <button
             type="button"
+            className="secondary-button icon-only-button"
             onClick={() => void refreshCurrentSection()}
             disabled={isRefreshing}
-            title="Refresh"
+            aria-label={isRefreshing ? 'Refreshing current view' : 'Refresh current view'}
+            title={isRefreshing ? 'Refreshing current view' : 'Refresh current view'}
+          >
+            <span className="button-icon">
+              <SidebarIcon name="refresh" />
+            </span>
+          </button>
+          <button
+            type="button"
+            className={isSidebarCollapsed ? 'secondary-button icon-only-button' : 'secondary-button'}
+            onClick={() => void startScan()}
+            disabled={isStartingScan || isScanRunning}
+            aria-label={isStartingScan ? 'Starting scan' : isScanRunning ? 'Scan running' : 'Start scan'}
+            title={isStartingScan ? 'Starting scan' : isScanRunning ? 'Scan running' : 'Start scan'}
           >
             {isSidebarCollapsed ? (
               <span className="button-icon">
-                <SidebarIcon name="refresh" />
+                <SidebarIcon name="scan" />
               </span>
             ) : (
               <span className="button-with-icon">
                 <span className="button-icon">
-                  <SidebarIcon name="refresh" />
+                  <SidebarIcon name="scan" />
                 </span>
-                <span>{isRefreshing ? 'Refreshing...' : 'Refresh'}</span>
+                <span>{isStartingScan ? 'Starting...' : isScanRunning ? 'Scan running' : 'Start scan'}</span>
               </span>
             )}
           </button>
           <button
             type="button"
-            onClick={() => void startScan()}
-            disabled={isStartingScan || isScanRunning}
-            title="Start scan"
-          >
-            {isSidebarCollapsed
-              ? (
-                <span className="button-icon">
-                  <SidebarIcon name="scan" />
-                </span>
-              )
-              : (
-                <span className="button-with-icon">
-                  <span className="button-icon">
-                    <SidebarIcon name="scan" />
-                  </span>
-                  <span>
-                    {isStartingScan
-                      ? 'Starting scan...'
-                      : isScanRunning
-                        ? 'Scan running...'
-                        : 'Start scan'}
-                  </span>
-                </span>
-              )}
-          </button>
-          <button
-            type="button"
+            className={isSidebarCollapsed ? 'secondary-button icon-only-button' : 'secondary-button'}
             onClick={() => void startMediaQueue()}
             disabled={isStartingMedia || isMediaRunning}
-            title="Process media queue"
+            aria-label={
+              isStartingMedia ? 'Starting media queue' : isMediaRunning ? `Media running ${mediaRunningCount}` : 'Process media queue'
+            }
+            title={
+              isStartingMedia ? 'Starting media queue' : isMediaRunning ? `Media running ${mediaRunningCount}` : 'Process media queue'
+            }
           >
-            {isStartingMedia
-              ? isSidebarCollapsed
-                ? (
-                  <span className="button-icon">
-                    <SidebarIcon name="media" />
-                  </span>
-                )
-                : (
-                  <span className="button-with-icon">
-                    <span className="button-icon">
-                      <SidebarIcon name="media" />
-                    </span>
-                    <span>Starting media...</span>
-                  </span>
-                )
-              : isMediaRunning
-                ? isSidebarCollapsed
-                  ? (
-                    <span className="button-icon">
-                      <SidebarIcon name="media" />
-                    </span>
-                  )
-                  : (
-                    <span className="button-with-icon">
-                      <span className="button-icon">
-                        <SidebarIcon name="media" />
-                      </span>
-                      <span>{`Media running (${mediaRunningCount})`}</span>
-                    </span>
-                  )
-                : isSidebarCollapsed
-                  ? (
-                    <span className="button-icon">
-                      <SidebarIcon name="media" />
-                    </span>
-                  )
-                  : (
-                    <span className="button-with-icon">
-                      <span className="button-icon">
-                        <SidebarIcon name="media" />
-                      </span>
-                      <span>Process media queue</span>
-                    </span>
-                  )}
+            {isSidebarCollapsed ? (
+              <span className="button-icon">
+                <SidebarIcon name="media" />
+              </span>
+            ) : (
+              <span className="button-with-icon">
+                <span className="button-icon">
+                  <SidebarIcon name="media" />
+                </span>
+                <span>{isStartingMedia ? 'Starting...' : isMediaRunning ? `Media ${mediaRunningCount}` : 'Process media'}</span>
+              </span>
+            )}
           </button>
           <button
             type="button"
+            className={isSidebarCollapsed ? 'secondary-button icon-only-button' : 'secondary-button'}
             onClick={() => void startOrganizationQueue()}
             disabled={isStartingOrganization || isOrganizationRunning || organizationQueuedCount === 0}
-            title="Process sorting queue"
+            aria-label={
+              isStartingOrganization
+                ? 'Starting sorting queue'
+                : isOrganizationRunning
+                  ? `Sorting running ${organizationRunningCount}`
+                  : `Process sorting queue${organizationQueuedCount ? ` (${organizationQueuedCount})` : ''}`
+            }
+            title={
+              isStartingOrganization
+                ? 'Starting sorting queue'
+                : isOrganizationRunning
+                  ? `Sorting running ${organizationRunningCount}`
+                  : `Process sorting queue${organizationQueuedCount ? ` (${organizationQueuedCount})` : ''}`
+            }
           >
-            {isStartingOrganization
-              ? isSidebarCollapsed
-                ? (
-                  <span className="button-icon">
-                    <ListChecks aria-hidden="true" />
-                  </span>
-                )
-                : (
-                  <span className="button-with-icon">
-                    <span className="button-icon">
-                      <ListChecks aria-hidden="true" />
-                    </span>
-                    <span>Starting sorting...</span>
-                  </span>
-                )
-              : isOrganizationRunning
-                ? isSidebarCollapsed
-                  ? (
-                    <span className="button-icon">
-                      <ListChecks aria-hidden="true" />
-                    </span>
-                  )
-                  : (
-                    <span className="button-with-icon">
-                      <span className="button-icon">
-                        <ListChecks aria-hidden="true" />
-                      </span>
-                      <span>{`Sorting running (${organizationRunningCount})`}</span>
-                    </span>
-                  )
-                : isSidebarCollapsed
-                  ? (
-                    <span className="button-icon">
-                      <ListChecks aria-hidden="true" />
-                    </span>
-                  )
-                  : (
-                    <span className="button-with-icon">
-                      <span className="button-icon">
-                        <ListChecks aria-hidden="true" />
-                      </span>
-                      <span>{`Process sorting queue${organizationQueuedCount ? ` (${organizationQueuedCount})` : ''}`}</span>
-                    </span>
-                  )}
+            {isSidebarCollapsed ? (
+              <span className="button-icon">
+                <ListChecks aria-hidden="true" />
+              </span>
+            ) : (
+              <span className="button-with-icon">
+                <span className="button-icon">
+                  <ListChecks aria-hidden="true" />
+                </span>
+                <span>
+                  {isStartingOrganization
+                    ? 'Starting...'
+                    : isOrganizationRunning
+                      ? `Sorting ${organizationRunningCount}`
+                      : `Process sorting${organizationQueuedCount ? ` (${organizationQueuedCount})` : ''}`}
+                </span>
+              </span>
+            )}
           </button>
         </div>
       </aside>
@@ -3432,11 +3423,9 @@ export function App() {
       <section className="content">
         <header className="hero">
           <div>
-            <p className="eyebrow">Versioned local API</p>
-            <h2>Client-server migration workbench</h2>
-            <p className="hero-copy">
-              The web client now reads major operational screens directly from <code>/api/v1</code>.
-            </p>
+            <p className="eyebrow">Ghiaccio Vault</p>
+            <h2>{sectionTitle(section)}</h2>
+            <p className="hero-copy">{sectionDescription(section)}</p>
           </div>
           <div className="hero-meta">
             <button
@@ -3448,12 +3437,19 @@ export function App() {
               <span className="button-icon">
                 {theme === 'dark' ? <Sun aria-hidden="true" /> : <Moon aria-hidden="true" />}
               </span>
-              <span>{theme === 'dark' ? 'Light' : 'Dark'}</span>
             </button>
-            <span>Profile {state.profiles?.currentProfileId ?? state.health?.currentProfileId ?? 'default'}</span>
-            <span>API {state.version?.apiVersion ?? '-'}</span>
-            <span>App {state.version?.appVersion ?? '-'}</span>
-            <span>Schema {state.version?.dbSchemaVersion ?? '-'}</span>
+            <span className="status-pill" title={`Profile ${activeProfile?.label ?? activeProfileId}`}>
+              <UserCircle2 aria-hidden="true" size={15} />
+              <span>{activeProfile?.label ?? activeProfileId}</span>
+            </span>
+            <span className="status-pill" title={`API ${isRefreshing ? 'refreshing' : state.health?.status ?? 'connecting'}`}>
+              <Server aria-hidden="true" size={15} />
+              <span>{isRefreshing ? 'Refreshing' : normalizeStatusLabel(state.health?.status ?? 'Connecting')}</span>
+            </span>
+            <span className={`status-pill ${hasActiveWork ? 'status-pill--active' : ''}`} title={headerActivityLabel}>
+              <Activity aria-hidden="true" size={15} />
+              <span>{headerActivityLabel}</span>
+            </span>
           </div>
         </header>
 
