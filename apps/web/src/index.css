@@ -192,6 +192,13 @@ code {
   gap: 10px;
 }
 
+.sidebar-brand__logo {
+  width: 24px;
+  height: 24px;
+  object-fit: contain;
+  flex: 0 0 auto;
+}
+
 .sidebar-toggle {
   min-width: 44px;
   padding-inline: 0;

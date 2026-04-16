@@ -1,195 +1,368 @@
 # ghiaccio-vault
 
-Windows-first video organizer built with Rust.
+Windows-first video vault and organizer for large local / NAS-backed libraries.
+
+The product is now organized around a local API server plus a web client. The desktop shell still exists, but current development is centered on `crates/api` and `apps/web`.
 
 ## Handoff
 
-Primary project brief for future sessions:
+Primary project docs:
 
-- [docs/project-brief.md](/C:/Users/mail/Documents/git/ghiaccio-vault/docs/project-brief.md)
-- [docs/scan-strategy.md](/C:/Users/mail/Documents/git/ghiaccio-vault/docs/scan-strategy.md)
-- [docs/client-server-architecture.md](/C:/Users/mail/Documents/git/ghiaccio-vault/docs/client-server-architecture.md)
+- [C:\Users\mail\Documents\git\ghiaccio-vault\docs\project-brief.md](C:\Users\mail\Documents\git\ghiaccio-vault\docs\project-brief.md)
+- [C:\Users\mail\Documents\git\ghiaccio-vault\docs\scan-strategy.md](C:\Users\mail\Documents\git\ghiaccio-vault\docs\scan-strategy.md)
+- [C:\Users\mail\Documents\git\ghiaccio-vault\docs\client-server-architecture.md](C:\Users\mail\Documents\git\ghiaccio-vault\docs\client-server-architecture.md)
 
-This brief also contains the current UI design policy. Future sessions should follow that before changing dashboard styling.
-Use the scan strategy document before changing inventory scan, thumbnail generation, progress reporting, or cancellation behavior.
+Use these before changing scan behavior, media regeneration, dashboard styling, or client/server boundaries.
+
+## Architecture
+
+Current runtime relationship:
+
+```text
++-------------------+       HTTP / JSON        +----------------------+
+| apps/web          | <----------------------> | crates/api           |
+| React client      |                          | Local API authority  |
++-------------------+                          +----------------------+
+                                                       |
+                                                       | SQLite access
+                                                       v
+                                                +-------------+
+                                                | crates/db   |
+                                                | SQLite      |
+                                                +-------------+
+                                                       ^
+                                                       |
+                                           media / scan / organize
+                                                       |
+                                                +-------------------+
+                                                | desktop worker    |
+                                                | ffmpeg / ffprobe  |
+                                                +-------------------+
+                                                       |
+                                                       v
+                                               local disks / NAS
+```
+
+Desktop shell relationship:
+
+```text
++-------------------+       hosts / launches       +-------------------+
+| apps/desktop      | ---------------------------> | apps/web build     |
+| Tauri shell       |                              | UI bundle          |
++-------------------+                              +-------------------+
+          |
+          | talks to
+          v
++-------------------+
+| crates/api        |
++-------------------+
+```
+
+### App responsibilities
+
+- `apps/web`
+  - Main client for day-to-day development
+  - Renders inbox, review, storage, profiles, analytics
+  - Never touches SQLite or the filesystem directly
+- `crates/api`
+  - Application authority
+  - Reads/writes SQLite, validates actions, serves thumbnails/video, coordinates heavy work
+- `apps/desktop`
+  - Optional Tauri shell around the web UI
+  - Useful when native windowing is needed, but not the primary target right now
+- `crates/db`
+  - SQLite schema, migrations, repositories
+- `crates/media`
+  - `ffmpeg` / `ffprobe` boundary
+- `crates/organizer`
+  - Preset, move, copy, and organization logic
+- `apps/desktop/src-tauri`
+  - Worker-side scan and media processing logic still lives here today
+
+## Repository layout
+
+```text
+apps/
+  desktop/   Tauri shell and worker-side integration
+  web/       React web client
+crates/
+  api/       local HTTP API
+  core/      domain types
+  db/        SQLite access and migrations
+  media/     ffmpeg / ffprobe integration
+  organizer/ organization logic
+docs/        architecture and project notes
+scripts/     fixed-runtime sync and startup helpers
+run/         stable runtime binaries used during Windows development
+```
 
 ## Tooling
 
 - Rust toolchain management: `rustup`
-- Rust version pinning: [rust-toolchain.toml](/C:/Users/mail/Documents/git/ghiaccio-vault/rust-toolchain.toml)
+- Rust version pinning: [C:\Users\mail\Documents\git\ghiaccio-vault\rust-toolchain.toml](C:\Users\mail\Documents\git\ghiaccio-vault\rust-toolchain.toml)
 - JavaScript package manager: `pnpm`
 
-## Local setup
+This repository pins Rust `1.94.1`.
 
-### Rust
-
-This repository pins Rust `1.94.1`. If `rustup` is installed, enter:
+Quick check:
 
 ```powershell
 rustup show
 cargo --version
+pnpm.cmd --version
 ```
 
-If your current shell does not see the new `rustup` install yet, reopen the terminal or use:
+If PowerShell resolves an older `cargo`, reopen the terminal or prepend `~/.cargo/bin`:
 
 ```powershell
 $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
 ```
 
-### Node / pnpm
+## Development modes
 
-Node.js is required for the future Tauri frontend. On this machine `pnpm` may need to be invoked as `pnpm.cmd` in PowerShell if script execution is restricted.
+### Main development mode
 
-```powershell
-pnpm.cmd --version
-```
-
-To run the new local API server during architecture migration:
-
-```powershell
-pnpm.cmd api:dev
-```
-
-To run the new browser client against the local API server:
-
-```powershell
-pnpm.cmd web:dev
-```
-
-### Current client-server dev startup
-
-For the current migration work, treat the API server and Web UI as separate processes.
-
-Recommended fixed-path startup on Windows:
+Use the local API server plus the web client.
 
 ```powershell
 pnpm.cmd api:fixed
 pnpm.cmd web:fixed
 ```
 
-This copies the latest `ghiaccio-api.exe` and `ghiaccio-desktop.exe` into `run\` and always starts from:
+Default fixed endpoints:
 
-- `C:\Users\mail\Documents\git\ghiaccio-vault\run\ghiaccio-api.exe`
-- `C:\Users\mail\Documents\git\ghiaccio-vault\run\ghiaccio-desktop.exe`
+- API health: [http://127.0.0.1:43124/health](http://127.0.0.1:43124/health)
+- Web UI: [http://127.0.0.1:1425/](http://127.0.0.1:1425/)
 
-Using a stable path reduces repeated Windows firewall / SmartScreen prompts compared with launching from changing temp build directories.
+### Direct dev mode
 
-Important:
-
-- after any API or desktop rebuild, run `pnpm.cmd api:fixed` again before testing
-- do not assume `run\ghiaccio-api.exe` or `run\ghiaccio-desktop.exe` updates automatically
-- do not keep using an older `run\` binary after editing Rust code
-- if you only rebuilt into `target\debug`, the running fixed-path binary is still stale until you sync it into `run\`
-
-Recommended startup order:
-
-1. Start the local API server
-2. Start the Web UI with `VITE_API_BASE_URL` pointing at that API
-
-For LAN access:
-- start the API with `--host 0.0.0.0`
-- open the Web UI using the machine IP or hostname
-- if `VITE_API_BASE_URL` still points to `127.0.0.1` or `localhost`, the Web UI now rewrites that host to the current page host automatically
-
-Example:
+Use this when working on API or web code without fixed runtime startup:
 
 ```powershell
-$env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
-cargo run -p ghiaccio-api -- --port 43121
+pnpm.cmd api:dev
+pnpm.cmd web:dev
 ```
 
-In a second terminal:
+### Desktop shell mode
+
+Desktop exists, but is not the primary workflow right now.
 
 ```powershell
-$env:VITE_API_BASE_URL = "http://127.0.0.1:43121"
-pnpm.cmd --dir apps/web dev -- --host 0.0.0.0 --port 1423 --strictPort
+pnpm.cmd desktop:fixed
+pnpm.cmd desktop:status
+pnpm.cmd desktop:stop
 ```
 
-Open:
-
-- API health: `http://127.0.0.1:43121/health`
-- Web UI: `http://127.0.0.1:1423/`
-
-If the browser shows `ERR_CONNECTION_REFUSED`, verify the API first by opening `/health`.
-If the page shows `Failed to parse URL from http://127.0.0.1:43121 /...`, the `VITE_API_BASE_URL` value contains a trailing space and the Web UI should be restarted with a clean value.
-
-LAN example:
+Tauri dev mode:
 
 ```powershell
-$env:PATH = "$env:USERPROFILE\\.cargo\\bin;$env:PATH"
-cargo run -p ghiaccio-api -- --host 0.0.0.0 --port 43123
-pnpm.cmd --dir apps/web dev -- --host 0.0.0.0 --port 1424 --strictPort
+pnpm.cmd desktop:dev
 ```
 
-### Windows executable lock workaround
-
-On this machine, Windows may keep a previous `ghiaccio-api.exe` locked even after the process appears to have exited.
-
-Treat this as the default rebuild rule, not just a fallback:
-
-- every rebuild lands in `target\debug` first
-- every rebuild must be followed by syncing fresh binaries into `run\`
-- every test run should start from the fixed `run\` path
-- do not launch stale binaries directly from a previous `run\` copy
-- do not assume `cargo build` alone updates the executable currently being used by `api:fixed`
-
-Example:
+Packaged desktop build:
 
 ```powershell
-$env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
+pnpm.cmd desktop:build
+```
+
+## Fixed runtime workflow on Windows
+
+Windows tends to lock Rust executables. This repo uses `run\` as the stable execution path.
+
+Important rule:
+
+- after any Rust change that affects API or desktop runtime code, resync the fixed binaries before testing
+- do not assume `target\debug` binaries are the ones currently running
+- do not keep reusing stale `run\ghiaccio-api.exe` or `run\ghiaccio-desktop.exe`
+
+Use:
+
+```powershell
+pnpm.cmd api:fixed
+```
+
+What it does:
+
+1. Builds the current desktop frontend bundle
+2. Builds fresh Rust binaries
+3. Copies them into `run\`
+4. Starts the fixed-path API from `run\ghiaccio-api.exe`
+
+If you only need to sync without starting:
+
+```powershell
 pnpm.cmd api:sync
-Start-Process -FilePath ".\\run\\ghiaccio-api.exe" -ArgumentList "--host","0.0.0.0","--port","43124"
 ```
 
-If you changed Rust code and forgot this step, you are probably still running the old binary.
+Related scripts:
 
-Then point the Web UI at that port:
+- [C:\Users\mail\Documents\git\ghiaccio-vault\scripts\sync-runtime.ps1](C:\Users\mail\Documents\git\ghiaccio-vault\scripts\sync-runtime.ps1)
+- [C:\Users\mail\Documents\git\ghiaccio-vault\scripts\start-local-api.ps1](C:\Users\mail\Documents\git\ghiaccio-vault\scripts\start-local-api.ps1)
+- [C:\Users\mail\Documents\git\ghiaccio-vault\scripts\start-desktop-shell.ps1](C:\Users\mail\Documents\git\ghiaccio-vault\scripts\start-desktop-shell.ps1)
+- [C:\Users\mail\Documents\git\ghiaccio-vault\scripts\start-web.ps1](C:\Users\mail\Documents\git\ghiaccio-vault\scripts\start-web.ps1)
 
-```powershell
-$env:VITE_API_BASE_URL = "http://127.0.0.1:43124"
-pnpm.cmd --dir apps/web dev -- --host 0.0.0.0 --port 1425 --strictPort
-```
+## Running on another machine
 
-If an older `cargo` is present earlier on `PATH`, the desktop app scripts force `C:\Users\mail\.cargo\bin` to the front so Tauri uses the `rustup`-managed toolchain.
+There are two practical ways to run this project on another Windows machine.
 
-## Current layout
+### Option 1: API + browser client
+
+Use this if the target machine should run the API locally and you are comfortable serving the web UI separately.
+
+Required runtime pieces:
+
+- `run\ghiaccio-api.exe`
+- web client static files from `apps\web\dist\`
+  - or a local checkout that can run `pnpm.cmd web:fixed`
+
+Notes:
+
+- `apps/web` is not a standalone Windows executable
+- the browser UI needs to be served by Vite or another static file server
+- if you only copy executables, the API can run but the web UI will not exist unless you also provide the built web assets and a way to serve them
+
+Suggested setup:
+
+1. Copy `run\ghiaccio-api.exe` to the target machine
+2. Copy `apps\web\dist\` or the whole repo if you want to use the included scripts
+3. Start the API
+4. Serve the web UI and point it at that API
+
+### Option 2: Desktop shell
+
+Use this if the target machine should launch a native desktop window.
+
+Required runtime pieces:
+
+- `run\ghiaccio-desktop.exe`
+- `run\ghiaccio-api.exe`
+
+Notes:
+
+- the desktop shell talks to the local API, so `ghiaccio-api.exe` is still required
+- the desktop frontend is bundled into the desktop executable during the Tauri build
+- on Windows, WebView2 runtime must be available
+
+Suggested setup:
+
+1. Copy both `run\ghiaccio-desktop.exe` and `run\ghiaccio-api.exe` to the target machine
+2. Start `ghiaccio-api.exe`
+3. Start `ghiaccio-desktop.exe`
+
+### Media tool requirements
+
+For metadata extraction and thumbnail generation, the target machine also needs one of:
+
+- `ffmpeg.exe` and `ffprobe.exe` on `PATH`
+- explicit configured paths to those binaries
+- profile-downloaded copies under the app data `third-party\` directory
+
+Without these, the app can still open its database and UI, but media probe and thumbnail generation will fail.
+
+### Profile and data location
+
+App data is stored per machine under:
 
 ```text
-apps/      Tauri desktop app and future LAN UI
-crates/    Shared Rust crates and service boundaries
-docs/      Project and architecture notes
+%APPDATA%\com.ghiaccio.vault\
 ```
 
-## Status
+If you want to migrate an existing library state to another machine, copy the relevant profile directory as well:
 
-The initial Tauri desktop scaffold is in place.
+```text
+%APPDATA%\com.ghiaccio.vault\profiles\<profile-id>\
+```
 
-- Rust workspace setup: done
-- Tauri desktop scaffold: done
-- Root and desktop build setup: done
-- `cargo check --workspace`: passing
-- Vite frontend build: passing
-- Tauri packaged build: passing
+That profile contains:
 
-Current modeling direction:
+- `ghiaccio-vault.sqlite3`
+- `thumbnails\`
+- `third-party\`
 
-- logical inbox backed by multiple watch folders
-- explicit support for local disks, removable drives, and NAS paths
-- logical assets separated from physical file instances
-- SQLite schema bootstrap exists under `crates/db/migrations`
-- desktop dashboard bootstraps first-run example storage roots, watch folders, and presets from SQLite
-- desktop workbench can now add settings, queue organization jobs, and execute demo move/copy operations
-- browser-mode Playwright coverage exists for the main UI flows via `apps/desktop/src/desktopApi.ts`
-- media probe / thumbnail generation now supports user-configured `ffmpeg.exe` and `ffprobe.exe` paths from the desktop settings screen
+### Minimum file list
+
+If the question is strictly "which executables are needed", the answer is:
+
+- browser mode: `ghiaccio-api.exe`
+- desktop mode: `ghiaccio-api.exe` and `ghiaccio-desktop.exe`
+
+The browser client itself is not currently packaged as a separate `.exe`.
+
+## Profiles and app data
+
+Runtime data is split by profile under the app data directory.
+
+Typical layout:
+
+```text
+%APPDATA%\com.ghiaccio.vault\
+  profiles\
+    default\
+      ghiaccio-vault.sqlite3
+      thumbnails\
+      third-party\
+```
+
+Profile switching changes:
+
+- SQLite database
+- thumbnails
+- downloaded third-party tools
+- profile-scoped settings
 
 ## Third-party media tools
 
-Actual video metadata extraction and thumbnail generation use third-party `ffprobe` / `ffmpeg`.
+Actual metadata extraction and thumbnail generation use `ffmpeg` and `ffprobe`.
 
-- Download the binaries separately and keep them on disk
-- Open the desktop app and go to the storage/settings screen
-- Set the full paths to `ffmpeg.exe` and `ffprobe.exe`
-- If these paths are left blank, the app falls back to `ffmpeg` / `ffprobe` on `PATH`
-- Or use the `FFmpeg を自動取得` button in the desktop settings screen to download a Windows build into app data and auto-fill both paths
+Options:
 
-This is intended for Windows-native usage where the app can call locally installed media tools without bundling them into the repository.
+- set explicit `ffmpeg.exe` / `ffprobe.exe` paths in app settings
+- leave them blank to rely on `PATH`
+- use the app's download flow to place binaries under profile-scoped `third-party\`
+
+These tools are not bundled into the repository.
+
+## Current product capabilities
+
+- multi-root storage model for local disks, external drives, and NAS
+- logical assets separated from physical file instances
+- local SQLite database with migrations
+- profile-separated app data
+- thumbnail generation and regeneration
+- metadata extraction and media health checks
+- review queue, tags, ratings, playback stats
+- analytics and duplicate-analysis views
+- storage alias analysis and remediation helpers
+
+## Common commands
+
+```powershell
+cargo check --workspace
+pnpm.cmd --dir apps/web build
+pnpm.cmd api:fixed
+pnpm.cmd web:fixed
+```
+
+Useful package scripts from [C:\Users\mail\Documents\git\ghiaccio-vault\package.json](C:\Users\mail\Documents\git\ghiaccio-vault\package.json):
+
+- `api:dev`
+- `api:sync`
+- `api:fixed`
+- `desktop:fixed`
+- `desktop:status`
+- `desktop:stop`
+- `stack:status`
+- `stack:stop`
+- `web:dev`
+- `web:build`
+- `web:fixed`
+- `desktop:dev`
+- `desktop:build`
+- `desktop:web`
+
+## Notes
+
+- The desktop shell is still part of the repo, but main feature work currently targets the web client and local API.
+- Worker logic is not fully split into its own crate yet; some heavy processing still lives in `apps/desktop/src-tauri`.
+- If the browser or desktop UI suddenly reflects stale Rust behavior, the first thing to suspect is an unsynced `run\` binary.
+- Maintenance helpers live under [C:\Users\mail\Documents\git\ghiaccio-vault\scripts](C:\Users\mail\Documents\git\ghiaccio-vault\scripts). Use `stack:status` / `stack:stop` for API and Web, and `desktop:status` / `desktop:stop` for the desktop shell.

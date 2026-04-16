@@ -30,7 +30,6 @@ import {
   Globe2,
   Grid2x2,
   Server,
-  Vault,
 } from 'lucide-react'
 import {
   api,
@@ -3283,7 +3282,7 @@ export function App() {
         </div>
         <div className="sidebar-brand">
           <div className="sidebar-brand__identity">
-            <Vault aria-hidden="true" size={18} />
+            <img className="sidebar-brand__logo" src="/icon-192.png" alt="" aria-hidden="true" />
             <span className="sidebar-kicker">GHIACCIO VAULT</span>
           </div>
         </div>
