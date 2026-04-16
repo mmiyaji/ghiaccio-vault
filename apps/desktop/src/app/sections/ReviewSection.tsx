@@ -24,8 +24,10 @@ type Props = {
     primaryThumbnailId: string | null
   }) => void | Promise<void>
   onDeferAsset: (assetId: string) => void | Promise<void>
+  onOpenInExternalPlayer: (assetId: string) => void | Promise<void>
   onRegenerateNonPrimaryRandom: () => void | Promise<void>
   onGenerateThumbnailAt: (timeSeconds: number) => void | Promise<void>
+  onToggleThumbnailPin: (thumbnailId: string) => void | Promise<void>
 }
 
 type TimePickerValue = {
@@ -91,6 +93,13 @@ function thumbnailLabel(thumbnail: SceneThumbnailRow) {
   return thumbnail.isPrimary ? '現在の代表' : '候補'
 }
 
+function thumbnailSrc(thumbnail: SceneThumbnailRow) {
+  const resolved = resolveAssetImageSrc(thumbnail.path)
+  if (!resolved) return undefined
+  const separator = resolved.includes('?') ? '&' : '?'
+  return `${resolved}${separator}v=${thumbnail.generatedAtEpochMs}`
+}
+
 export function ReviewSection({
   assets,
   presets,
@@ -102,8 +111,10 @@ export function ReviewSection({
   onSelectAsset,
   onApplyDecision,
   onDeferAsset,
+  onOpenInExternalPlayer,
   onRegenerateNonPrimaryRandom,
   onGenerateThumbnailAt,
+  onToggleThumbnailPin,
 }: Props) {
   const [selectedPresetId, setSelectedPresetId] = useState('')
   const [selectedTags, setSelectedTags] = useState<string[]>([])
@@ -115,6 +126,7 @@ export function ReviewSection({
     () =>
       [...(assetDetail?.sceneThumbnails ?? [])].sort((left, right) => {
         if (left.isPrimary === right.isPrimary) {
+          if (left.pinned !== right.pinned) return left.pinned ? -1 : 1
           return (left.timeMs ?? 0) - (right.timeMs ?? 0)
         }
         return left.isPrimary ? -1 : 1
@@ -225,47 +237,72 @@ export function ReviewSection({
         {selectedAsset ? (
           <div className="review-layout">
             <div className="review-preview">
-              <div className="review-video-card">
-                <div className="review-video-card__media">
-                  <video
-                    className="review-video"
-                    controls
-                    preload="metadata"
-                    poster={selectedAsset.thumbnailPath ? resolveAssetImageSrc(selectedAsset.thumbnailPath) ?? undefined : undefined}
-                    src={resolveAssetImageSrc(selectedAsset.path) ?? undefined}
-                  />
+              <div className="review-preview-top">
+                <div className="review-video-card">
+                  <div className="review-video-card__media">
+                    <video
+                      className="review-video"
+                      controls
+                      preload="metadata"
+                      aria-disabled={!selectedAsset.fileAvailable}
+                      poster={
+                        selectedAsset.thumbnailPath
+                          ? resolveAssetImageSrc(selectedAsset.thumbnailPath) ?? undefined
+                          : undefined
+                      }
+                      src={
+                        selectedAsset.fileAvailable
+                          ? resolveAssetImageSrc(selectedAsset.path) ?? undefined
+                          : undefined
+                      }
+                    />
+                  </div>
+                  <div className="review-video-card__meta">
+                    <strong>{selectedAsset.title}</strong>
+                    <span>{selectedAsset.sourceName}</span>
+                    <span>{selectedAsset.sourceDetail}</span>
+                    {!selectedAsset.fileAvailable ? (
+                      <span>{selectedAsset.mediaHealthNote ?? '再生元ファイルが見つかりません。'}</span>
+                    ) : null}
+                    <div className="inline-action-row">
+                      <button
+                        type="button"
+                        className="button secondary"
+                        aria-label="review-open-external-player"
+                        onClick={() => void onOpenInExternalPlayer(selectedAsset.id)}
+                        disabled={isApplying || !selectedAsset.fileAvailable}
+                      >
+                        外部プレイヤーで開く
+                      </button>
+                    </div>
+                  </div>
                 </div>
-                <div className="review-video-card__meta">
-                  <strong>{selectedAsset.title}</strong>
-                  <span>{selectedAsset.sourceName}</span>
-                  <span>{selectedAsset.sourceDetail}</span>
-                </div>
-              </div>
 
-              <div className="detail-list detail-list--dense">
-                <div>
-                  <span>長さ</span>
-                  <strong>{selectedAsset.duration}</strong>
-                </div>
-                <div>
-                  <span>解像度</span>
-                  <strong>{selectedAsset.resolution}</strong>
-                </div>
-                <div>
-                  <span>登録時刻</span>
-                  <strong>{selectedAsset.importedAt}</strong>
-                </div>
-                <div>
-                  <span>ファイル時刻</span>
-                  <strong>{selectedAsset.fileTimestamp}</strong>
-                </div>
-                <div>
-                  <span>レビュー状態</span>
-                  <strong>{reviewStatusLabel(selectedAsset.reviewStatus)}</strong>
-                </div>
-                <div>
-                  <span>整理方針</span>
-                  <strong>{retentionLabel(selectedAsset.retentionClass)}</strong>
+                <div className="detail-list detail-list--dense review-detail-list">
+                  <div>
+                    <span>長さ</span>
+                    <strong>{selectedAsset.duration}</strong>
+                  </div>
+                  <div>
+                    <span>解像度</span>
+                    <strong>{selectedAsset.resolution}</strong>
+                  </div>
+                  <div>
+                    <span>登録時刻</span>
+                    <strong>{selectedAsset.importedAt}</strong>
+                  </div>
+                  <div>
+                    <span>ファイル時刻</span>
+                    <strong>{selectedAsset.fileTimestamp}</strong>
+                  </div>
+                  <div>
+                    <span>レビュー状態</span>
+                    <strong>{reviewStatusLabel(selectedAsset.reviewStatus)}</strong>
+                  </div>
+                  <div>
+                    <span>整理方針</span>
+                    <strong>{retentionLabel(selectedAsset.retentionClass)}</strong>
+                  </div>
                 </div>
               </div>
 
@@ -289,7 +326,7 @@ export function ReviewSection({
                   <div className="preview-card review-thumb-preview">
                     <div className="preview-card__media">
                       <img
-                        src={resolveAssetImageSrc(previewThumbnail.path) ?? undefined}
+                        src={thumbnailSrc(previewThumbnail)}
                         alt=""
                         className="asset-thumb-image"
                       />
@@ -303,17 +340,40 @@ export function ReviewSection({
 
                 <div className="scene-thumb-grid scene-thumb-grid--wide">
                   {orderedThumbnails.map((thumbnail) => (
-                    <button
+                    <div
                       key={thumbnail.id}
-                      type="button"
                       className={`scene-thumb-card ${
                         previewThumbnail?.id === thumbnail.id ? 'previewed' : ''
                       } ${thumbnail.isPrimary ? 'selected' : ''}`}
+                      role="button"
+                      tabIndex={0}
                       onClick={() => setPreviewThumbnailId(thumbnail.id)}
+                      onKeyDown={(event) => {
+                        if (event.key === 'Enter' || event.key === ' ') {
+                          event.preventDefault()
+                          setPreviewThumbnailId(thumbnail.id)
+                        }
+                      }}
                     >
                       <div className="scene-thumb-media">
+                        {!thumbnail.isPrimary ? (
+                          <button
+                            type="button"
+                            className={`thumb-pin ${thumbnail.pinned ? 'active' : ''}`}
+                            aria-label={thumbnail.pinned ? 'unpin-thumbnail' : 'pin-thumbnail'}
+                            onClick={(event) => {
+                              event.stopPropagation()
+                              void onToggleThumbnailPin(thumbnail.id)
+                            }}
+                          >
+                            <svg viewBox="0 0 24 24" aria-hidden="true">
+                              <path d="M9 4h6l-1 5 3 3v1H7v-1l3-3-1-5Z" />
+                              <path d="M12 13v7" />
+                            </svg>
+                          </button>
+                        ) : null}
                         <img
-                          src={resolveAssetImageSrc(thumbnail.path) ?? undefined}
+                          src={thumbnailSrc(thumbnail)}
                           alt=""
                           className="asset-thumb-image"
                           loading="lazy"
@@ -322,9 +382,9 @@ export function ReviewSection({
                       </div>
                       <div className="scene-thumb-meta">
                         <strong>{formatMillisecondsAsTimestamp(thumbnail.timeMs)}</strong>
-                        <span>{thumbnailLabel(thumbnail)}</span>
+                        <span>{thumbnail.pinned ? `${thumbnailLabel(thumbnail)} / pinned` : thumbnailLabel(thumbnail)}</span>
                       </div>
-                    </button>
+                    </div>
                   ))}
                 </div>
 

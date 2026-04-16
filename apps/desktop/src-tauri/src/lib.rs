@@ -1,7 +1,9 @@
-use std::collections::HashSet;
+﻿use std::collections::HashSet;
+use std::env;
 use std::fs;
-use std::io;
+use std::io::{self, Read, Seek};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -52,6 +54,7 @@ struct DashboardWatchSource {
     path: String,
     mode: String,
     status: String,
+    note: Option<String>,
     assets: String,
 }
 
@@ -63,6 +66,8 @@ struct DashboardStorageTarget {
     note: String,
     path: String,
     policy: String,
+    status: String,
+    status_note: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -122,9 +127,12 @@ struct DashboardMediaSummary {
 struct StorageRootRow {
     id: String,
     name: String,
+    role_key: String,
     role: String,
     storage_type: String,
     availability: String,
+    effective_availability: String,
+    availability_note: Option<String>,
     writable: bool,
     path: String,
 }
@@ -138,6 +146,8 @@ struct WatchFolderRow {
     area: String,
     scan_mode: String,
     enabled: bool,
+    effective_availability: String,
+    availability_note: Option<String>,
     path: String,
 }
 
@@ -166,6 +176,17 @@ struct StorageConfigurationData {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+struct FolderTreeNode {
+    name: String,
+    full_path: String,
+    relative_path: String,
+    has_children: bool,
+    children_loaded: bool,
+    children: Vec<FolderTreeNode>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct InboxAssetRow {
     id: String,
     title: String,
@@ -173,6 +194,7 @@ struct InboxAssetRow {
     source_detail: String,
     source_key: String,
     path: String,
+    file_available: bool,
     thumbnail_path: Option<String>,
     duration: String,
     imported_at_epoch_ms: Option<u64>,
@@ -197,7 +219,9 @@ struct SceneThumbnailRow {
     path: String,
     time_ms: Option<u64>,
     is_primary: bool,
+    pinned: bool,
     source: String,
+    generated_at_epoch_ms: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -260,6 +284,7 @@ struct JobExecutionResult {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CreateStorageRootInput {
+    id: Option<String>,
     name: String,
     path: String,
     storage_type: String,
@@ -271,12 +296,41 @@ struct CreateStorageRootInput {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CreateWatchFolderInput {
+    id: Option<String>,
     name: String,
     storage_root_id: String,
     path: String,
     area: String,
     scan_mode: String,
     enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeleteStorageRootInput {
+    id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeleteWatchFolderInput {
+    id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StorageRootFolderTreeInput {
+    storage_root_id: String,
+    relative_path: Option<String>,
+    max_depth: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveStorageRootFolderSelectionInput {
+    storage_root_id: String,
+    include_root: bool,
+    selected_relative_paths: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -306,6 +360,12 @@ struct RegenerateAssetInput {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct OpenInExternalPlayerInput {
+    asset_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct AssetDetailInput {
     asset_id: String,
 }
@@ -326,6 +386,13 @@ struct GenerateThumbnailAtInput {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct ToggleThumbnailPinInput {
+    asset_id: String,
+    thumbnail_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RegenerateNonPrimaryThumbnailsInput {
     asset_id: String,
 }
@@ -341,6 +408,22 @@ struct RegenerateAssetsInput {
 struct MediaToolsConfig {
     ffmpeg_path: String,
     ffprobe_path: String,
+    ffmpeg_version: Option<String>,
+    ffprobe_version: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct ScanFilterConfig {
+    ignore_dotfiles: bool,
+    min_file_size_mb: u64,
+    ignored_name_prefixes: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RuntimeTuningConfig {
+    scan_concurrency: usize,
+    media_concurrency: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -348,6 +431,14 @@ struct MediaToolsConfig {
 struct SaveMediaToolsInput {
     ffmpeg_path: String,
     ffprobe_path: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveScanFilterInput {
+    ignore_dotfiles: bool,
+    min_file_size_mb: u64,
+    ignored_name_prefixes: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -399,6 +490,98 @@ struct AppContext {
 struct DownloadState {
     media_tools_active: AtomicBool,
     cancel_media_tools: AtomicBool,
+    scan_active: AtomicBool,
+    media_queue_active: AtomicBool,
+}
+
+enum WorkerMode {
+    Scan,
+    Media,
+    Organization,
+    RegenerateThumbnails { asset_id: String },
+    GenerateThumbnailAt { asset_id: String, time_seconds: u64 },
+}
+
+fn parse_worker_mode_args() -> Result<Option<(WorkerMode, PathBuf)>, String> {
+    let mut worker_mode = None;
+    let mut app_data_dir = None;
+    let mut asset_id = None;
+    let mut time_seconds = None;
+    let mut args = env::args().skip(1);
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--worker-mode" => {
+                let Some(value) = args.next() else {
+                    return Err("missing value for --worker-mode".into());
+                };
+                worker_mode = Some(match value.as_str() {
+                    "scan" => WorkerMode::Scan,
+                    "media" => WorkerMode::Media,
+                    "organization" => WorkerMode::Organization,
+                    "regenerate-thumbnails" => WorkerMode::RegenerateThumbnails {
+                        asset_id: String::new(),
+                    },
+                    "thumbnail-at" => WorkerMode::GenerateThumbnailAt {
+                        asset_id: String::new(),
+                        time_seconds: 0,
+                    },
+                    _ => return Err(format!("unsupported worker mode: {value}")),
+                });
+            }
+            "--app-data-dir" => {
+                let Some(value) = args.next() else {
+                    return Err("missing value for --app-data-dir".into());
+                };
+                app_data_dir = Some(PathBuf::from(value));
+            }
+            "--asset-id" => {
+                let Some(value) = args.next() else {
+                    return Err("missing value for --asset-id".into());
+                };
+                asset_id = Some(value);
+            }
+            "--time-seconds" => {
+                let Some(value) = args.next() else {
+                    return Err("missing value for --time-seconds".into());
+                };
+                let parsed = value
+                    .parse::<u64>()
+                    .map_err(|error| format!("invalid --time-seconds: {error}"))?;
+                time_seconds = Some(parsed);
+            }
+            _ => {}
+        }
+    }
+
+    let worker_mode = match worker_mode {
+        Some(WorkerMode::RegenerateThumbnails { .. }) => {
+            let Some(asset_id) = asset_id else {
+                return Err("missing --asset-id for regenerate-thumbnails mode".into());
+            };
+            Some(WorkerMode::RegenerateThumbnails { asset_id })
+        }
+        Some(WorkerMode::GenerateThumbnailAt { .. }) => {
+            let Some(asset_id) = asset_id else {
+                return Err("missing --asset-id for thumbnail-at mode".into());
+            };
+            let Some(time_seconds) = time_seconds else {
+                return Err("missing --time-seconds for thumbnail-at mode".into());
+            };
+            Some(WorkerMode::GenerateThumbnailAt {
+                asset_id,
+                time_seconds,
+            })
+        }
+        other => other,
+    };
+
+    match (worker_mode, app_data_dir) {
+        (Some(mode), Some(dir)) => Ok(Some((mode, dir))),
+        (None, None) => Ok(None),
+        (Some(_), None) => Err("missing --app-data-dir for worker mode".into()),
+        (None, Some(_)) => Err("missing --worker-mode".into()),
+    }
 }
 
 struct DemoPaths {
@@ -445,6 +628,15 @@ fn make_id(prefix: &str, value: &str) -> String {
         slug
     };
     format!("{prefix}-{suffix}")
+}
+
+fn relative_label_from_root(root_path: &Path, target_path: &Path) -> String {
+    target_path
+        .strip_prefix(root_path)
+        .ok()
+        .map(|value| value.to_string_lossy().replace('\\', "/"))
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| ".".into())
 }
 
 fn parse_storage_type(value: &str) -> Result<StorageType, String> {
@@ -514,6 +706,41 @@ fn storage_status_label(availability: StorageAvailability) -> &'static str {
         StorageAvailability::Offline => "Offline",
         StorageAvailability::Unknown => "要確認",
     }
+}
+
+fn live_availability(
+    storage_type: StorageType,
+    configured: StorageAvailability,
+    path: &Path,
+) -> (&'static str, Option<String>) {
+    if matches!(configured, StorageAvailability::Offline) {
+        return ("Offline", Some("設定上オフラインです".into()));
+    }
+
+    if path.exists() {
+        return ("Online", None);
+    }
+
+    let note = match storage_type {
+        StorageType::External => {
+            "外付けストレージが見つかりません。ドライブレターまたはボリューム名が変わった可能性があります。"
+        }
+        StorageType::Network => "NAS または共有パスに接続できません。",
+        StorageType::Local => "設定されたパスが見つかりません。",
+    };
+    ("Disconnected", Some(note.into()))
+}
+
+fn storage_root_availability_map(
+    storage_roots: &[StorageRoot],
+) -> std::collections::HashMap<String, bool> {
+    storage_roots
+        .iter()
+        .map(|root| {
+            let (status, _) = live_availability(root.storage_type, root.availability, &root.root_path);
+            (root.id.0.clone(), status == "Online")
+        })
+        .collect()
 }
 
 fn storage_role_label(role: StorageRole) -> &'static str {
@@ -695,6 +922,14 @@ fn ensure_demo_file(path: &Path, label: &str) -> Result<(), String> {
 }
 
 fn seed_demo_state(database: &SqliteDatabase, app_data_dir: &Path) -> Result<(), String> {
+    let has_existing_roots = !database
+        .list_storage_roots()
+        .map_err(|error| format!("failed to inspect storage roots before seeding: {error}"))?
+        .is_empty();
+    if has_existing_roots {
+        return Ok(());
+    }
+
     let paths = demo_paths(app_data_dir);
     for directory in [
         &paths.nas_watch,
@@ -849,6 +1084,8 @@ fn seed_demo_state(database: &SqliteDatabase, app_data_dir: &Path) -> Result<(),
                 review_status: ReviewStatus::New,
                 retention_class: RetentionClass::Normal,
                 imported_at_epoch_ms: 1_744_292_400_000,
+                play_count: 0,
+                last_played_at_epoch_ms: None,
                 last_reviewed_at_epoch_ms: None,
                 metadata_status: MetadataStatus::Ready,
                 thumbnail_status: ThumbnailStatus::Ready,
@@ -868,6 +1105,7 @@ fn seed_demo_state(database: &SqliteDatabase, app_data_dir: &Path) -> Result<(),
                 tags: vec!["family".into(), "camera".into()],
                 rating: None,
                 comment: Some("holiday inbox sample".into()),
+                deleted_at_epoch_ms: None,
             },
             AssetInstance {
                 id: AssetInstanceId("instance-sample-001".into()),
@@ -881,7 +1119,7 @@ fn seed_demo_state(database: &SqliteDatabase, app_data_dir: &Path) -> Result<(),
                 discovered_at_epoch_ms: 1_744_292_400_000,
                 created_at_epoch_ms: 1_744_292_400_000,
                 modified_at_epoch_ms: Some(1_744_292_400_000),
-                content_signature: Some("154000000:1744292400000".into()),
+                content_signature: Some("fp1:154000000:sample:1048576:00f68e0999f5c0fd:1af8458318a4eaf9:7a4c6f5316379489".into()),
                 last_seen_scan_session_id: None,
             },
         ),
@@ -893,6 +1131,8 @@ fn seed_demo_state(database: &SqliteDatabase, app_data_dir: &Path) -> Result<(),
                 review_status: ReviewStatus::Deferred,
                 retention_class: RetentionClass::Favorite,
                 imported_at_epoch_ms: 1_744_295_100_000,
+                play_count: 0,
+                last_played_at_epoch_ms: None,
                 last_reviewed_at_epoch_ms: Some(1_744_295_900_000),
                 metadata_status: MetadataStatus::Ready,
                 thumbnail_status: ThumbnailStatus::Ready,
@@ -912,6 +1152,7 @@ fn seed_demo_state(database: &SqliteDatabase, app_data_dir: &Path) -> Result<(),
                 tags: vec!["favorite".into(), "trip".into()],
                 rating: Some(5),
                 comment: Some("keep mirror copy".into()),
+                deleted_at_epoch_ms: None,
             },
             AssetInstance {
                 id: AssetInstanceId("instance-sample-002".into()),
@@ -925,7 +1166,7 @@ fn seed_demo_state(database: &SqliteDatabase, app_data_dir: &Path) -> Result<(),
                 discovered_at_epoch_ms: 1_744_295_100_000,
                 created_at_epoch_ms: 1_744_295_100_000,
                 modified_at_epoch_ms: Some(1_744_295_100_000),
-                content_signature: Some("460000000:1744295100000".into()),
+                content_signature: Some("fp1:460000000:sample:1048576:2ce667922b2ca983:e8f2317f4ddd1251:413b0f5319a7098e".into()),
                 last_seen_scan_session_id: None,
             },
         ),
@@ -937,6 +1178,8 @@ fn seed_demo_state(database: &SqliteDatabase, app_data_dir: &Path) -> Result<(),
                 review_status: ReviewStatus::Triaged,
                 retention_class: RetentionClass::Normal,
                 imported_at_epoch_ms: 1_744_300_500_000,
+                play_count: 0,
+                last_played_at_epoch_ms: None,
                 last_reviewed_at_epoch_ms: Some(1_744_301_000_000),
                 metadata_status: MetadataStatus::Ready,
                 thumbnail_status: ThumbnailStatus::Queued,
@@ -956,6 +1199,7 @@ fn seed_demo_state(database: &SqliteDatabase, app_data_dir: &Path) -> Result<(),
                 tags: vec!["capture".into()],
                 rating: None,
                 comment: Some("needs scene thumbnails".into()),
+                deleted_at_epoch_ms: None,
             },
             AssetInstance {
                 id: AssetInstanceId("instance-sample-003".into()),
@@ -969,7 +1213,7 @@ fn seed_demo_state(database: &SqliteDatabase, app_data_dir: &Path) -> Result<(),
                 discovered_at_epoch_ms: 1_744_300_500_000,
                 created_at_epoch_ms: 1_744_300_500_000,
                 modified_at_epoch_ms: Some(1_744_300_500_000),
-                content_signature: Some("1800000000:1744300500000".into()),
+                content_signature: Some("fp1:1800000000:sample:1048576:08e345ee9d27b703:d0dc6505277f1d54:9b7dd64d9c28235d".into()),
                 last_seen_scan_session_id: None,
             },
         ),
@@ -1000,17 +1244,197 @@ fn ensure_ready_from_dir(app_data_dir: PathBuf) -> Result<AppContext, String> {
     Ok(context)
 }
 
-fn read_media_tools_config(database: &SqliteDatabase) -> Result<MediaToolsConfig, String> {
-    Ok(MediaToolsConfig {
-        ffmpeg_path: database
-            .get_setting("media.ffmpeg_path")
-            .map_err(|error| format!("failed to load ffmpeg setting: {error}"))?
-            .unwrap_or_default(),
-        ffprobe_path: database
-            .get_setting("media.ffprobe_path")
-            .map_err(|error| format!("failed to load ffprobe setting: {error}"))?
-            .unwrap_or_default(),
+fn run_worker_mode(mode: WorkerMode, app_data_dir: PathBuf) -> Result<(), String> {
+    let context = ensure_ready_from_dir(app_data_dir)?;
+    match mode {
+        WorkerMode::Scan => {
+            scan_all_watch_folders_internal(&context.database, &context.app_data_dir)?;
+        }
+        WorkerMode::Media => {
+            process_media_enrichment_queue_internal(&context.database, &context.app_data_dir)?;
+        }
+        WorkerMode::Organization => {
+            run_pending_jobs_internal(&context.database)?;
+        }
+        WorkerMode::RegenerateThumbnails { asset_id } => {
+            regenerate_non_primary_thumbnails_random_internal(
+                &context.database,
+                &context.app_data_dir,
+                &asset_id,
+            )?;
+        }
+        WorkerMode::GenerateThumbnailAt {
+            asset_id,
+            time_seconds,
+        } => {
+            generate_thumbnail_at_internal(
+                &context.database,
+                &context.app_data_dir,
+                &asset_id,
+                time_seconds,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn spawn_worker_process(
+    app: &tauri::AppHandle,
+    mode: WorkerMode,
+    active_flag: &'static str,
+) -> Result<OperationResult, String> {
+    let app_data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| format!("failed to resolve app data dir: {error}"))?;
+    let executable_path =
+        env::current_exe().map_err(|error| format!("failed to resolve current executable: {error}"))?;
+
+    let mode_arg = match mode {
+        WorkerMode::Scan => "scan",
+        WorkerMode::Media => "media",
+        WorkerMode::Organization => "organization",
+        WorkerMode::RegenerateThumbnails { .. } => "regenerate-thumbnails",
+        WorkerMode::GenerateThumbnailAt { .. } => "thumbnail-at",
+    };
+
+    let mut child = Command::new(executable_path)
+        .args([
+            "--worker-mode",
+            mode_arg,
+            "--app-data-dir",
+            &app_data_dir.to_string_lossy(),
+        ])
+        .args(match &mode {
+            WorkerMode::RegenerateThumbnails { asset_id } => vec!["--asset-id".into(), asset_id.clone()],
+            WorkerMode::GenerateThumbnailAt {
+                asset_id,
+                time_seconds,
+            } => vec![
+                "--asset-id".into(),
+                asset_id.clone(),
+                "--time-seconds".into(),
+                time_seconds.to_string(),
+            ],
+            _ => Vec::new(),
+        })
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("failed to start {mode_arg} worker: {error}"))?;
+
+    let app_handle = app.clone();
+    std::thread::spawn(move || {
+        let _ = child.wait();
+        let state = app_handle.state::<DownloadState>();
+        match active_flag {
+            "scan" => state.scan_active.store(false, Ordering::SeqCst),
+            "media" => state.media_queue_active.store(false, Ordering::SeqCst),
+            _ => {}
+        }
+    });
+
+    Ok(OperationResult {
+        message: match mode {
+            WorkerMode::Scan => "Started scan".into(),
+            WorkerMode::Media => "Started media processing".into(),
+            WorkerMode::Organization => "Started organization processing".into(),
+            WorkerMode::RegenerateThumbnails { .. } => "Started thumbnail regeneration".into(),
+            WorkerMode::GenerateThumbnailAt { .. } => {
+                "Started thumbnail generation at current time".into()
+            }
+        },
     })
+}
+
+fn detect_media_tool_version(path: &str) -> Option<String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let output = std::process::Command::new(trimmed)
+        .arg("-version")
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    stdout
+        .lines()
+        .chain(stderr.lines())
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(|line| line.to_string())
+}
+
+fn read_media_tools_config(database: &SqliteDatabase) -> Result<MediaToolsConfig, String> {
+    let ffmpeg_path = database
+        .get_setting("media.ffmpeg_path")
+        .map_err(|error| format!("failed to load ffmpeg setting: {error}"))?
+        .unwrap_or_default();
+    let ffprobe_path = database
+        .get_setting("media.ffprobe_path")
+        .map_err(|error| format!("failed to load ffprobe setting: {error}"))?
+        .unwrap_or_default();
+
+    Ok(MediaToolsConfig {
+        ffmpeg_path: ffmpeg_path.clone(),
+        ffprobe_path: ffprobe_path.clone(),
+        ffmpeg_version: detect_media_tool_version(&ffmpeg_path),
+        ffprobe_version: detect_media_tool_version(&ffprobe_path),
+    })
+}
+
+fn read_scan_filter_config(database: &SqliteDatabase) -> Result<ScanFilterConfig, String> {
+    let ignore_dotfiles = database
+        .get_setting("scan.ignore_dotfiles")
+        .map_err(|error| format!("failed to load scan.ignore_dotfiles: {error}"))?
+        .map(|value| value == "true")
+        .unwrap_or(true);
+    let min_file_size_mb = database
+        .get_setting("scan.min_file_size_mb")
+        .map_err(|error| format!("failed to load scan.min_file_size_mb: {error}"))?
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    let ignored_name_prefixes = database
+        .get_setting("scan.ignored_name_prefixes")
+        .map_err(|error| format!("failed to load scan.ignored_name_prefixes: {error}"))?
+        .unwrap_or_else(|| "._, ~$".into());
+
+    Ok(ScanFilterConfig {
+        ignore_dotfiles,
+        min_file_size_mb,
+        ignored_name_prefixes,
+    })
+}
+
+fn read_runtime_tuning_config(database: &SqliteDatabase) -> Result<RuntimeTuningConfig, String> {
+    let scan_concurrency = database
+        .get_setting("runtime.scan_concurrency")
+        .map_err(|error| format!("failed to load runtime.scan_concurrency: {error}"))?
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(1)
+        .clamp(1, 4);
+    let media_concurrency = database
+        .get_setting("runtime.media_concurrency")
+        .map_err(|error| format!("failed to load runtime.media_concurrency: {error}"))?
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(2)
+        .clamp(1, 4);
+
+    Ok(RuntimeTuningConfig {
+        scan_concurrency,
+        media_concurrency,
+    })
+}
+
+fn open_worker_database(app_data_dir: &Path) -> Result<SqliteDatabase, String> {
+    let database_path = app_data_dir.join("ghiaccio-vault.sqlite3");
+    SqliteDatabase::open(&DatabaseLocation::new(database_path))
+        .map_err(|error| format!("failed to open sqlite database: {error}"))
 }
 
 fn media_inspector_from_settings(database: &SqliteDatabase) -> Result<FfmpegInspector, String> {
@@ -1018,6 +1442,44 @@ fn media_inspector_from_settings(database: &SqliteDatabase) -> Result<FfmpegInsp
     Ok(FfmpegInspector::new(FfmpegPaths {
         ffmpeg_path: (!config.ffmpeg_path.trim().is_empty()).then(|| PathBuf::from(config.ffmpeg_path)),
         ffprobe_path: (!config.ffprobe_path.trim().is_empty()).then(|| PathBuf::from(config.ffprobe_path)),
+    }))
+}
+
+fn resolve_media_tool_path(app_data_dir: &Path, configured_path: &str) -> Option<PathBuf> {
+    let trimmed = configured_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let configured = PathBuf::from(trimmed);
+    if configured.exists() {
+        return Some(configured);
+    }
+
+    let components = configured
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy().to_string())
+        .collect::<Vec<_>>();
+    let third_party_index = components
+        .iter()
+        .position(|component| component.eq_ignore_ascii_case("third-party"))?;
+
+    let mut rebased = app_data_dir.join("third-party");
+    for component in components.iter().skip(third_party_index + 1) {
+        rebased.push(component);
+    }
+
+    rebased.exists().then_some(rebased)
+}
+
+fn media_inspector_from_settings_for_dir(
+    database: &SqliteDatabase,
+    app_data_dir: &Path,
+) -> Result<FfmpegInspector, String> {
+    let config = read_media_tools_config(database)?;
+    Ok(FfmpegInspector::new(FfmpegPaths {
+        ffmpeg_path: resolve_media_tool_path(app_data_dir, &config.ffmpeg_path),
+        ffprobe_path: resolve_media_tool_path(app_data_dir, &config.ffprobe_path),
     }))
 }
 
@@ -1228,20 +1690,91 @@ fn is_video_file(path: &Path) -> bool {
             .and_then(|value| value.to_str())
             .map(|value| value.to_ascii_lowercase())
             .as_deref(),
-        Some("mp4" | "mov" | "mxf" | "mkv" | "avi" | "wmv" | "mts" | "m2ts" | "webm")
+        Some(
+            "mp4"
+                | "m4v"
+                | "mp4v"
+                | "mov"
+                | "qt"
+                | "mxf"
+                | "mkv"
+                | "avi"
+                | "wmv"
+                | "asf"
+                | "mts"
+                | "m2ts"
+                | "ts"
+                | "mpeg"
+                | "mpg"
+                | "mpe"
+                | "m1v"
+                | "m2v"
+                | "mpv"
+                | "mpv2"
+                | "3gp"
+                | "3gpp"
+                | "3g2"
+                | "3gp2"
+                | "webm"
+                | "flv"
+                | "f4v"
+        )
     )
 }
 
-fn collect_video_files(root: &Path, files: &mut Vec<PathBuf>) -> Result<(), String> {
+fn should_skip_video_file(
+    path: &Path,
+    file_size_bytes: u64,
+    config: &ScanFilterConfig,
+) -> bool {
+    let file_name = path.file_name().and_then(|value| value.to_str()).unwrap_or_default();
+    if config.ignore_dotfiles && file_name.starts_with('.') {
+        return true;
+    }
+
+    let ignored_prefixes = config
+        .ignored_name_prefixes
+        .split(',')
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .collect::<Vec<_>>();
+    if ignored_prefixes
+        .iter()
+        .any(|prefix| file_name.starts_with(prefix))
+    {
+        return true;
+    }
+
+    let min_size_bytes = config.min_file_size_mb.saturating_mul(1024 * 1024);
+    file_size_bytes < min_size_bytes
+}
+
+fn collect_video_files(
+    root: &Path,
+    files: &mut Vec<PathBuf>,
+    config: &ScanFilterConfig,
+) -> Result<(), String> {
     let entries = fs::read_dir(root)
         .map_err(|error| format!("failed to read directory {}: {error}", root.display()))?;
 
     for entry in entries {
         let entry = entry.map_err(|error| format!("failed to read directory entry: {error}"))?;
         let path = entry.path();
-        if path.is_dir() {
-            collect_video_files(&path, files)?;
-        } else if is_video_file(&path) {
+        let file_type = entry
+            .file_type()
+            .map_err(|error| format!("failed to inspect directory entry {}: {error}", path.display()))?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
+            collect_video_files(&path, files, config)?;
+        } else if file_type.is_file() && is_video_file(&path) {
+            let metadata = entry
+                .metadata()
+                .map_err(|error| format!("failed to inspect file {}: {error}", path.display()))?;
+            if should_skip_video_file(&path, metadata.len(), config) {
+                continue;
+            }
             files.push(path);
         }
     }
@@ -1305,7 +1838,7 @@ fn scene_positions_excluding_primary(
 fn pseudo_random_positions(
     duration_ms: Option<u64>,
     count: usize,
-    excluded_position_ms: Option<u64>,
+    excluded_positions_ms: &[u64],
 ) -> Vec<u64> {
     let max_duration = duration_ms.unwrap_or(0).max(30_000);
     let start = 2_000u64;
@@ -1316,19 +1849,36 @@ fn pseudo_random_positions(
         .wrapping_add(1442695040888963407);
     let mut positions = Vec::new();
 
+    let mut attempts = 0usize;
+    while positions.len() < count && attempts < 10_000 {
+        attempts += 1;
+        seed = seed
+            .wrapping_mul(2862933555777941757)
+            .wrapping_add(3037000493);
+        let candidate = start + (seed % span);
+        let min_excluded_gap_ms = if attempts < 5_000 { 8_000 } else { 4_000 };
+        let too_close_to_excluded = excluded_positions_ms
+            .iter()
+            .any(|position| position.abs_diff(candidate) < min_excluded_gap_ms);
+        let too_close_to_existing = positions
+            .iter()
+            .any(|position: &u64| position.abs_diff(candidate) < 6_000);
+
+        if too_close_to_excluded || too_close_to_existing {
+            continue;
+        }
+        positions.push(candidate);
+    }
+
     while positions.len() < count {
         seed = seed
             .wrapping_mul(2862933555777941757)
             .wrapping_add(3037000493);
         let candidate = start + (seed % span);
-        let too_close_to_primary = excluded_position_ms
-            .map(|primary| primary.abs_diff(candidate) < 4_000)
-            .unwrap_or(false);
-        let too_close_to_existing = positions
+        if positions
             .iter()
-            .any(|position: &u64| position.abs_diff(candidate) < 4_000);
-
-        if too_close_to_primary || too_close_to_existing {
+            .any(|position: &u64| position.abs_diff(candidate) < 3_000)
+        {
             continue;
         }
         positions.push(candidate);
@@ -1359,24 +1909,25 @@ fn generate_thumbnail_set(
             .copied()
             .unwrap_or(1_000)
     });
-    let primary_output_path = thumbnail_dir.join("primary.jpg");
+    let primary_output_path = thumbnail_dir.join("primary.png");
     let primary_request = ThumbnailRequest {
         input_path: video_path.to_path_buf(),
         output_path: primary_output_path.clone(),
         position_ms: Some(primary_position_ms),
     };
 
-    if let Ok(mut artifact) = inspector.create_thumbnail(&primary_request) {
-        artifact.id = format!("{}:primary", asset_id.0);
-        artifact.kind = ThumbnailKind::Primary;
-        artifact.source = ThumbnailSource::Auto;
-        artifact.generated_at_epoch_ms = now_epoch_ms();
-        thumbnails.push(artifact);
-    }
+        if let Ok(mut artifact) = inspector.create_thumbnail(&primary_request) {
+            artifact.id = format!("{}:primary", asset_id.0);
+            artifact.kind = ThumbnailKind::Primary;
+            artifact.source = ThumbnailSource::Auto;
+            artifact.pinned = false;
+            artifact.generated_at_epoch_ms = now_epoch_ms();
+            thumbnails.push(artifact);
+        }
 
     let positions_ms = scene_positions_excluding_primary(duration_ms, 4, primary_position_ms);
     for (index, position_ms) in positions_ms.into_iter().enumerate() {
-        let output_path = thumbnail_dir.join(format!("scene-{:02}.jpg", index + 1));
+        let output_path = thumbnail_dir.join(format!("scene-{:02}.png", index + 1));
         let request = ThumbnailRequest {
             input_path: video_path.to_path_buf(),
             output_path: output_path.clone(),
@@ -1387,6 +1938,7 @@ fn generate_thumbnail_set(
             artifact.id = format!("{}:scene:{:02}", asset_id.0, index + 1);
             artifact.kind = ThumbnailKind::Scene;
             artifact.source = ThumbnailSource::Auto;
+            artifact.pinned = false;
             artifact.generated_at_epoch_ms = now_epoch_ms();
             thumbnails.push(artifact);
         }
@@ -1411,17 +1963,20 @@ fn rebuild_non_primary_thumbnail_set(
     asset_id: &VideoAssetId,
     video_path: &Path,
     duration_ms: Option<u64>,
-    primary_position_ms: Option<u64>,
+    excluded_positions_ms: &[u64],
     primary_thumbnail: ThumbnailArtifact,
-    desired_non_primary_count: usize,
+    slot_numbers: &[usize],
 ) -> Result<Vec<ThumbnailArtifact>, String> {
-    let random_positions =
-        pseudo_random_positions(duration_ms, desired_non_primary_count, primary_position_ms);
+    let random_positions = pseudo_random_positions(duration_ms, slot_numbers.len(), excluded_positions_ms);
     let mut thumbnails = Vec::with_capacity(1 + random_positions.len());
     thumbnails.push(primary_thumbnail);
 
-    for (index, position_ms) in random_positions.into_iter().enumerate() {
-        let output_path = thumbnail_dir.join(format!("scene-random-{:02}.jpg", index + 1));
+    for (slot_number, position_ms) in slot_numbers
+        .iter()
+        .copied()
+        .zip(random_positions.into_iter())
+    {
+        let output_path = thumbnail_dir.join(format!("scene-random-slot-{:02}.png", slot_number));
         let request = ThumbnailRequest {
             input_path: video_path.to_path_buf(),
             output_path: output_path.clone(),
@@ -1430,10 +1985,11 @@ fn rebuild_non_primary_thumbnail_set(
         let mut generated = inspector
             .create_thumbnail(&request)
             .map_err(|error| format!("failed to regenerate thumbnail: {error}"))?;
-        generated.id = format!("{}:scene-random:{:02}", asset_id.0, index + 1);
+        generated.id = format!("{}:scene-alt:{:02}", asset_id.0, slot_number);
         generated.kind = ThumbnailKind::Scene;
         generated.time_ms = Some(position_ms);
         generated.source = ThumbnailSource::Auto;
+        generated.pinned = false;
         generated.generated_at_epoch_ms = now_epoch_ms();
         thumbnails.push(generated);
     }
@@ -1451,6 +2007,47 @@ fn save_generated_thumbnails(
         .map_err(|error| format!("failed to save thumbnails: {error}"))
 }
 
+fn parse_scene_alt_slot(asset_id: &VideoAssetId, thumbnail_id: &str) -> Option<usize> {
+    thumbnail_id
+        .strip_prefix(&format!("{}:scene-alt:", asset_id.0))
+        .and_then(|value| value.parse::<usize>().ok())
+}
+
+fn available_scene_alt_slots(
+    asset_id: &VideoAssetId,
+    preserved_thumbnails: &[ThumbnailArtifact],
+    desired_count: usize,
+) -> Vec<usize> {
+    let occupied_slots = preserved_thumbnails
+        .iter()
+        .filter_map(|thumbnail| parse_scene_alt_slot(asset_id, &thumbnail.id))
+        .collect::<std::collections::HashSet<_>>();
+    let mut slots = Vec::with_capacity(desired_count);
+    let mut next_slot = 1usize;
+    while slots.len() < desired_count {
+        if !occupied_slots.contains(&next_slot) {
+            slots.push(next_slot);
+        }
+        next_slot += 1;
+    }
+    slots
+}
+
+fn split_primary_thumbnail(
+    thumbnails: Vec<ThumbnailArtifact>,
+) -> (Option<ThumbnailArtifact>, Vec<ThumbnailArtifact>) {
+    let mut primary_thumbnail = None;
+    let mut remaining = Vec::with_capacity(thumbnails.len().saturating_sub(1));
+    for thumbnail in thumbnails {
+        if primary_thumbnail.is_none() && thumbnail.kind == ThumbnailKind::Primary {
+            primary_thumbnail = Some(thumbnail);
+        } else {
+            remaining.push(thumbnail);
+        }
+    }
+    (primary_thumbnail, remaining)
+}
+
 fn modified_epoch_ms(metadata: &fs::Metadata) -> Option<u64> {
     metadata
         .modified()
@@ -1459,8 +2056,72 @@ fn modified_epoch_ms(metadata: &fs::Metadata) -> Option<u64> {
         .map(|value| value.as_millis() as u64)
 }
 
-fn content_signature(file_size_bytes: u64, modified_at_epoch_ms: Option<u64>) -> String {
-    format!("{file_size_bytes}:{}", modified_at_epoch_ms.unwrap_or(0))
+const FULL_FINGERPRINT_LIMIT_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_SIGNATURE_SAMPLE_BYTES: usize = 1024 * 1024;
+const FNV1A_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
+const FNV1A_PRIME: u64 = 0x100000001b3;
+
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut hash = FNV1A_OFFSET_BASIS;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(FNV1A_PRIME);
+    }
+    hash
+}
+
+fn read_signature_chunk(file: &mut fs::File, offset: u64, length: usize) -> Result<Vec<u8>, String> {
+    file.seek(io::SeekFrom::Start(offset))
+        .map_err(|error| format!("failed to seek while fingerprinting: {error}"))?;
+    let mut buffer = vec![0; length];
+    file.read_exact(&mut buffer)
+        .map_err(|error| format!("failed to read fingerprint chunk: {error}"))?;
+    Ok(buffer)
+}
+
+fn content_signature(file_path: &Path, file_size_bytes: u64) -> Result<String, String> {
+    let mut file = fs::File::open(file_path).map_err(|error| {
+        format!(
+            "failed to open {} for fingerprinting: {error}",
+            file_path.display()
+        )
+    })?;
+
+    if file_size_bytes <= FULL_FINGERPRINT_LIMIT_BYTES {
+        let mut bytes = Vec::with_capacity(file_size_bytes as usize);
+        file.read_to_end(&mut bytes).map_err(|error| {
+            format!(
+                "failed to read {} for fingerprinting: {error}",
+                file_path.display()
+            )
+        })?;
+        return Ok(format!(
+            "fp1:{file_size_bytes}:full:{:016x}",
+            hash_bytes(&bytes)
+        ));
+    }
+
+    let sample_len = usize::try_from((file_size_bytes / 4).max(1))
+        .unwrap_or(MAX_SIGNATURE_SAMPLE_BYTES)
+        .min(MAX_SIGNATURE_SAMPLE_BYTES);
+    let sample_len_u64 = sample_len as u64;
+    let mid_offset = (file_size_bytes / 2).saturating_sub(sample_len_u64 / 2);
+    let tail_offset = file_size_bytes.saturating_sub(sample_len_u64);
+
+    let head = read_signature_chunk(&mut file, 0, sample_len)?;
+    let middle = read_signature_chunk(&mut file, mid_offset, sample_len)?;
+    let tail = read_signature_chunk(&mut file, tail_offset, sample_len)?;
+
+    Ok(format!(
+        "fp1:{file_size_bytes}:sample:{sample_len}:{:016x}:{:016x}:{:016x}",
+        hash_bytes(&head),
+        hash_bytes(&middle),
+        hash_bytes(&tail)
+    ))
+}
+
+fn is_fp1_signature(signature: Option<&str>) -> bool {
+    signature.is_some_and(|value| value.starts_with("fp1:"))
 }
 
 fn queue_media_enrichment_job(
@@ -1509,13 +2170,22 @@ fn inventory_video_file(
         )
     })?;
     let modified_at_epoch_ms = modified_epoch_ms(&file_metadata);
-    let signature = content_signature(file_metadata.len(), modified_at_epoch_ms);
+    let file_size_bytes = file_metadata.len();
 
     if let Some(existing_instance) = existing_instances_by_path.get(file_path) {
         let previous_signature = existing_instance.content_signature.clone();
-        let previous_modified_at = existing_instance.modified_at_epoch_ms;
+        let signature = if existing_instance.file_size_bytes == file_size_bytes
+            && existing_instance.modified_at_epoch_ms == modified_at_epoch_ms
+            && is_fp1_signature(previous_signature.as_deref())
+        {
+            previous_signature
+                .clone()
+                .expect("fp1 signature presence already checked")
+        } else {
+            content_signature(file_path, file_size_bytes)?
+        };
         let mut instance = existing_instance.clone();
-        instance.file_size_bytes = file_metadata.len();
+        instance.file_size_bytes = file_size_bytes;
         instance.modified_at_epoch_ms = modified_at_epoch_ms;
         instance.content_signature = Some(signature.clone());
         instance.last_seen_scan_session_id = Some(scan_session_id.clone());
@@ -1524,8 +2194,7 @@ fn inventory_video_file(
             .upsert_instance(&instance)
             .map_err(|error| format!("failed to update existing asset instance: {error}"))?;
 
-        let is_changed = previous_signature.as_deref() != Some(signature.as_str())
-            || previous_modified_at != modified_at_epoch_ms;
+        let is_changed = previous_signature.as_deref() != Some(signature.as_str());
 
         let asset = find_asset(database, &existing_instance.asset_id.0)?;
         let thumbnail_count = database
@@ -1584,6 +2253,7 @@ fn inventory_video_file(
         return Ok("unchanged");
     }
 
+    let signature = content_signature(file_path, file_size_bytes)?;
     let asset_id = VideoAssetId(make_id("asset", &format!("{file_stem}-{}", now_epoch_ms())));
 
     let asset = VideoAsset {
@@ -1592,6 +2262,8 @@ fn inventory_video_file(
         review_status: ReviewStatus::New,
         retention_class: RetentionClass::Normal,
         imported_at_epoch_ms: now_epoch_ms(),
+        play_count: 0,
+        last_played_at_epoch_ms: None,
         last_reviewed_at_epoch_ms: None,
         metadata_status: MetadataStatus::Queued,
         thumbnail_status: ThumbnailStatus::Queued,
@@ -1602,6 +2274,7 @@ fn inventory_video_file(
         tags: vec![],
         rating: None,
         comment: Some(format!("Imported from {}", storage_root.name)),
+        deleted_at_epoch_ms: None,
     };
     let instance = AssetInstance {
         id: AssetInstanceId(make_id("instance", &asset_id.0)),
@@ -1609,7 +2282,7 @@ fn inventory_video_file(
         storage_root_id: watch_folder.storage_root_id.clone(),
         watch_folder_id: Some(watch_folder.id.clone()),
         path: file_path.to_path_buf(),
-        file_size_bytes: file_metadata.len(),
+        file_size_bytes,
         kind: AssetInstanceKind::Primary,
         status: AssetInstanceStatus::Present,
         discovered_at_epoch_ms: now_epoch_ms(),
@@ -1647,6 +2320,8 @@ fn scan_all_watch_folders_internal(
     database: &SqliteDatabase,
     _app_data_dir: &Path,
 ) -> Result<OperationResult, String> {
+    const SCAN_PROGRESS_FLUSH_INTERVAL: u64 = 50;
+    let scan_filter_config = read_scan_filter_config(database)?;
     let scan_session_id = ScanSessionId(format!("scan-{}", now_epoch_ms()));
     let mut session = ScanSession {
         id: scan_session_id.clone(),
@@ -1666,10 +2341,29 @@ fn scan_all_watch_folders_internal(
     database
         .upsert_scan_session(&session)
         .map_err(|error| format!("failed to create scan session: {error}"))?;
+    let mut flushed_files_scanned = 0_u64;
+
+    let flush_scan_progress = |database: &SqliteDatabase,
+                               session: &ScanSession,
+                               force: bool,
+                               flushed_files_scanned: &mut u64|
+     -> Result<(), String> {
+        if !force && session.files_scanned.saturating_sub(*flushed_files_scanned) < SCAN_PROGRESS_FLUSH_INTERVAL {
+            return Ok(());
+        }
+        database
+            .upsert_scan_session(session)
+            .map_err(|error| format!("failed to update scan progress: {error}"))?;
+        *flushed_files_scanned = session.files_scanned;
+        Ok(())
+    };
 
     let watch_folders = database
         .list_watch_folders()
         .map_err(|error| format!("failed to load watch folders: {error}"))?;
+    let storage_roots = database
+        .list_storage_roots()
+        .map_err(|error| format!("failed to load storage roots: {error}"))?;
     let existing_instances = database
         .list_all_instances()
         .map_err(|error| format!("failed to load existing instances: {error}"))?;
@@ -1680,16 +2374,30 @@ fn scan_all_watch_folders_internal(
         .collect::<std::collections::HashMap<_, _>>();
     let mut seen_paths = HashSet::new();
 
+    let mut skipped_unavailable = 0_u64;
+
     for watch_folder in watch_folders
         .into_iter()
         .filter(|watch_folder| watch_folder.enabled && watch_folder.area == AssetArea::Inbox)
     {
-        if !watch_folder.path.exists() {
+        let Some(storage_root) = storage_roots
+            .iter()
+            .find(|root| root.id == watch_folder.storage_root_id)
+        else {
+            continue;
+        };
+
+        let (availability, _) = live_availability(
+            storage_root.storage_type,
+            storage_root.availability,
+            &watch_folder.path,
+        );
+        if availability != "Online" {
+            skipped_unavailable += 1;
             continue;
         }
         let mut files = Vec::new();
-        collect_video_files(&watch_folder.path, &mut files)?;
-        session.files_scanned += files.len() as u64;
+        collect_video_files(&watch_folder.path, &mut files, &scan_filter_config)?;
         for file_path in files {
             seen_paths.insert(file_path.clone());
             match inventory_video_file(
@@ -1715,8 +2423,11 @@ fn scan_all_watch_folders_internal(
                     session.unchanged_assets += 1;
                 }
             }
+            session.files_scanned += 1;
+            flush_scan_progress(database, &session, false, &mut flushed_files_scanned)?;
         }
         session.directories_scanned += 1;
+        flush_scan_progress(database, &session, true, &mut flushed_files_scanned)?;
     }
 
     for instance in existing_instances {
@@ -1730,6 +2441,7 @@ fn scan_all_watch_folders_internal(
             .upsert_instance(&missing_instance)
             .map_err(|error| format!("failed to mark missing instance: {error}"))?;
         session.missing_assets += 1;
+        flush_scan_progress(database, &session, false, &mut flushed_files_scanned)?;
     }
 
     session.status = ScanSessionStatus::Completed;
@@ -1740,13 +2452,14 @@ fn scan_all_watch_folders_internal(
 
     Ok(OperationResult {
         message: format!(
-            "Scanned {} files / new {} / changed {} / unchanged {} / missing {} / queued {} media job(s)",
+            "Scanned {} files / new {} / changed {} / unchanged {} / missing {} / queued {} media job(s) / skipped unavailable {} source(s)",
             session.files_scanned,
             session.discovered_assets,
             session.changed_assets,
             session.unchanged_assets,
             session.missing_assets,
-            session.enqueued_media_jobs
+            session.enqueued_media_jobs,
+            skipped_unavailable,
         ),
     })
 }
@@ -1759,18 +2472,92 @@ fn primary_instance_for_asset(
         .list_instances_for_asset(asset_id)
         .map_err(|error| format!("failed to load asset instances: {error}"))?;
 
+    if let Some(instance) = instances.iter().find(|instance| {
+        instance.kind == AssetInstanceKind::Primary
+            && instance.status == AssetInstanceStatus::Present
+            && instance.path.exists()
+    }) {
+        return Ok(instance.clone());
+    }
+
+    if let Some(instance) = instances
+        .iter()
+        .find(|instance| instance.status == AssetInstanceStatus::Present && instance.path.exists())
+    {
+        return Ok(instance.clone());
+    }
+
+    if let Some(instance) = instances.iter().find(|instance| {
+        instance.kind == AssetInstanceKind::Primary && instance.status == AssetInstanceStatus::Present
+    }) {
+        return Ok(instance.clone());
+    }
+
     instances
         .into_iter()
-        .find(|instance| {
-            instance.kind == AssetInstanceKind::Primary && instance.status == AssetInstanceStatus::Present
-        })
-        .or_else(|| {
-            database
-                .list_instances_for_asset(asset_id)
-                .ok()
-                .and_then(|instances| instances.into_iter().find(|instance| instance.status == AssetInstanceStatus::Present))
-        })
+        .find(|instance| instance.status == AssetInstanceStatus::Present)
         .ok_or_else(|| format!("no present file instance found for asset {}", asset_id.0))
+}
+
+fn open_in_external_player_internal(
+    database: &SqliteDatabase,
+    asset_id: &str,
+) -> Result<OperationResult, String> {
+    let primary_instance = primary_instance_for_asset(database, &VideoAssetId(asset_id.to_string()))?;
+    let target_path = primary_instance.path;
+
+    if !target_path.exists() {
+        return Err(format!(
+            "media file was not found at {}",
+            target_path.to_string_lossy()
+        ));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        // PowerShell Start-Process handles Windows file associations and paths with spaces reliably.
+        std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                "Start-Process -LiteralPath $args[0]",
+                &target_path.to_string_lossy(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| format!("failed to open external player: {error}"))?;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&target_path)
+            .spawn()
+            .map_err(|error| format!("failed to open external player: {error}"))?;
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&target_path)
+            .spawn()
+            .map_err(|error| format!("failed to open external player: {error}"))?;
+    }
+
+    Ok(OperationResult {
+        message: format!(
+            "Opened {} in the system player",
+            target_path
+                .file_name()
+                .and_then(|value| value.to_str())
+                .unwrap_or("media file")
+        ),
+    })
 }
 
 fn regenerate_asset_media_internal(
@@ -1778,7 +2565,7 @@ fn regenerate_asset_media_internal(
     app_data_dir: &Path,
     asset_id: &str,
 ) -> Result<OperationResult, String> {
-    let inspector = media_inspector_from_settings(database)?;
+    let inspector = media_inspector_from_settings_for_dir(database, app_data_dir)?;
     let mut asset = find_asset(database, asset_id)?;
     let primary_instance = primary_instance_for_asset(database, &asset.id)?;
 
@@ -1910,6 +2697,7 @@ fn process_media_enrichment_queue_internal(
     database: &SqliteDatabase,
     app_data_dir: &Path,
 ) -> Result<OperationResult, String> {
+    let runtime_tuning = read_runtime_tuning_config(database)?;
     let queued_jobs = database
         .list_pending_media_enrichment_jobs()
         .map_err(|error| format!("failed to load media enrichment queue: {error}"))?;
@@ -1922,38 +2710,101 @@ fn process_media_enrichment_queue_internal(
 
     let mut processed = 0usize;
     let mut failed = 0usize;
+    let mut jobs_by_worker = vec![Vec::new(); runtime_tuning.media_concurrency.min(queued_jobs.len()).max(1)];
+    let worker_count = jobs_by_worker.len();
+    for (index, job) in queued_jobs.into_iter().enumerate() {
+        let worker_index = index % worker_count;
+        jobs_by_worker[worker_index].push(job);
+    }
 
-    for mut job in queued_jobs {
-        job.status = MediaEnrichmentJobStatus::Running;
-        job.started_at_epoch_ms = Some(now_epoch_ms());
-        database
-            .upsert_media_enrichment_job(&job)
-            .map_err(|error| format!("failed to mark media job running: {error}"))?;
+    if jobs_by_worker.len() == 1 {
+        for mut job in jobs_by_worker.into_iter().flatten() {
+            job.status = MediaEnrichmentJobStatus::Running;
+            job.started_at_epoch_ms = Some(now_epoch_ms());
+            job.completed_at_epoch_ms = None;
+            job.error_message = None;
+            database
+                .upsert_media_enrichment_job(&job)
+                .map_err(|error| format!("failed to mark media job running: {error}"))?;
+            match regenerate_asset_media_internal(database, app_data_dir, &job.asset_id.0) {
+                Ok(_) => {
+                    job.status = MediaEnrichmentJobStatus::Succeeded;
+                    job.completed_at_epoch_ms = Some(now_epoch_ms());
+                    job.error_message = None;
+                    database
+                        .upsert_media_enrichment_job(&job)
+                        .map_err(|error| format!("failed to mark media job succeeded: {error}"))?;
+                    processed += 1;
+                }
+                Err(error_message) => {
+                    job.status = MediaEnrichmentJobStatus::Failed;
+                    job.completed_at_epoch_ms = Some(now_epoch_ms());
+                    job.error_message = Some(error_message);
+                    database
+                        .upsert_media_enrichment_job(&job)
+                        .map_err(|error| format!("failed to mark media job failed: {error}"))?;
+                    failed += 1;
+                }
+            }
+        }
+    } else {
+        let app_data_dir = app_data_dir.to_path_buf();
+        let handles = jobs_by_worker
+            .into_iter()
+            .map(|jobs| {
+                let app_data_dir = app_data_dir.clone();
+                std::thread::spawn(move || -> Result<(usize, usize), String> {
+                    let database = open_worker_database(&app_data_dir)?;
+                    let mut processed = 0usize;
+                    let mut failed = 0usize;
+                    for mut job in jobs {
+                        job.status = MediaEnrichmentJobStatus::Running;
+                        job.started_at_epoch_ms = Some(now_epoch_ms());
+                        job.completed_at_epoch_ms = None;
+                        job.error_message = None;
+                        database
+                            .upsert_media_enrichment_job(&job)
+                            .map_err(|error| format!("failed to mark media job running: {error}"))?;
+                        match regenerate_asset_media_internal(&database, &app_data_dir, &job.asset_id.0) {
+                            Ok(_) => {
+                                job.status = MediaEnrichmentJobStatus::Succeeded;
+                                job.completed_at_epoch_ms = Some(now_epoch_ms());
+                                job.error_message = None;
+                                database
+                                    .upsert_media_enrichment_job(&job)
+                                    .map_err(|error| format!("failed to mark media job succeeded: {error}"))?;
+                                processed += 1;
+                            }
+                            Err(error_message) => {
+                                job.status = MediaEnrichmentJobStatus::Failed;
+                                job.completed_at_epoch_ms = Some(now_epoch_ms());
+                                job.error_message = Some(error_message);
+                                database
+                                    .upsert_media_enrichment_job(&job)
+                                    .map_err(|error| format!("failed to mark media job failed: {error}"))?;
+                                failed += 1;
+                            }
+                        }
+                    }
+                    Ok((processed, failed))
+                })
+            })
+            .collect::<Vec<_>>();
 
-        match regenerate_asset_media_internal(database, app_data_dir, &job.asset_id.0) {
-            Ok(_) => {
-                job.status = MediaEnrichmentJobStatus::Succeeded;
-                job.completed_at_epoch_ms = Some(now_epoch_ms());
-                job.error_message = None;
-                database
-                    .upsert_media_enrichment_job(&job)
-                    .map_err(|error| format!("failed to mark media job succeeded: {error}"))?;
-                processed += 1;
-            }
-            Err(error_message) => {
-                job.status = MediaEnrichmentJobStatus::Failed;
-                job.completed_at_epoch_ms = Some(now_epoch_ms());
-                job.error_message = Some(error_message);
-                database
-                    .upsert_media_enrichment_job(&job)
-                    .map_err(|error| format!("failed to mark media job failed: {error}"))?;
-                failed += 1;
-            }
+        for handle in handles {
+            let (worker_processed, worker_failed) = handle
+                .join()
+                .map_err(|_| "media worker thread panicked".to_string())??;
+            processed += worker_processed;
+            failed += worker_failed;
         }
     }
 
     Ok(OperationResult {
-        message: format!("Processed {processed} media job(s), failed {failed}"),
+        message: format!(
+            "Processed {processed} media job(s), failed {failed} (media concurrency {})",
+            runtime_tuning.media_concurrency
+        ),
     })
 }
 
@@ -2002,7 +2853,7 @@ fn generate_thumbnail_at_internal(
     asset_id: &str,
     time_seconds: u64,
 ) -> Result<OperationResult, String> {
-    let inspector = media_inspector_from_settings(database)?;
+    let inspector = media_inspector_from_settings_for_dir(database, app_data_dir)?;
     let asset = find_asset(database, asset_id)?;
     let primary_instance = primary_instance_for_asset(database, &asset.id)?;
     let thumbnail_dir = app_data_dir.join("thumbnails").join(&asset.id.0);
@@ -2010,7 +2861,7 @@ fn generate_thumbnail_at_internal(
         .map_err(|error| format!("failed to create thumbnail dir: {error}"))?;
 
     let position_ms = time_seconds.saturating_mul(1000);
-    let output_path = thumbnail_dir.join(format!("custom-{}.jpg", position_ms));
+    let output_path = thumbnail_dir.join(format!("custom-{}.png", position_ms));
     let request = ThumbnailRequest {
         input_path: primary_instance.path.clone(),
         output_path: output_path.clone(),
@@ -2041,37 +2892,99 @@ fn generate_thumbnail_at_internal(
     })
 }
 
+fn toggle_thumbnail_pin_internal(
+    database: &SqliteDatabase,
+    asset_id: &str,
+    thumbnail_id: &str,
+) -> Result<OperationResult, String> {
+    let asset = find_asset(database, asset_id)?;
+    let mut thumbnails = database
+        .list_thumbnails_for_asset(&asset.id)
+        .map_err(|error| format!("failed to load thumbnails: {error}"))?;
+
+    let target = thumbnails
+        .iter_mut()
+        .find(|thumbnail| thumbnail.id == thumbnail_id)
+        .ok_or_else(|| format!("thumbnail not found: {thumbnail_id}"))?;
+
+    if target.kind == ThumbnailKind::Primary {
+        return Err("primary thumbnail cannot be pinned".into());
+    }
+
+    target.pinned = !target.pinned;
+    let pinned = target.pinned;
+
+    database
+        .replace_thumbnails(&asset.id, &thumbnails)
+        .map_err(|error| format!("failed to save thumbnail pins: {error}"))?;
+
+    Ok(OperationResult {
+        message: if pinned {
+            "Pinned thumbnail".into()
+        } else {
+            "Unpinned thumbnail".into()
+        },
+    })
+}
+
 fn regenerate_non_primary_thumbnails_random_internal(
     database: &SqliteDatabase,
     app_data_dir: &Path,
     asset_id: &str,
 ) -> Result<OperationResult, String> {
-    let inspector = media_inspector_from_settings(database)?;
+    let inspector = media_inspector_from_settings_for_dir(database, app_data_dir)?;
     let asset = find_asset(database, asset_id)?;
     let primary_instance = primary_instance_for_asset(database, &asset.id)?;
-    let mut thumbnails = database
+    let thumbnails = database
         .list_thumbnails_for_asset(&asset.id)
         .map_err(|error| format!("failed to load thumbnails: {error}"))?;
-
-    let primary_thumbnail = thumbnails
-        .drain(..)
-        .find(|thumbnail| thumbnail.kind == ThumbnailKind::Primary)
-        .ok_or_else(|| format!("primary thumbnail not found for asset {}", asset.id.0))?;
+    let (primary_thumbnail, thumbnails) = split_primary_thumbnail(thumbnails);
+    let Some(primary_thumbnail) = primary_thumbnail else {
+        return regenerate_asset_media_internal(database, app_data_dir, asset_id);
+    };
     let primary_position_ms = primary_thumbnail.time_ms;
+    let previous_non_primary_positions = thumbnails
+        .iter()
+        .filter(|thumbnail| thumbnail.kind == ThumbnailKind::Scene)
+        .filter_map(|thumbnail| thumbnail.time_ms)
+        .collect::<Vec<_>>();
+    let pinned_non_primary = thumbnails
+        .into_iter()
+        .filter(|thumbnail| thumbnail.kind == ThumbnailKind::Scene && thumbnail.pinned)
+        .collect::<Vec<_>>();
     let thumbnail_dir = app_data_dir.join("thumbnails").join(&asset.id.0);
     fs::create_dir_all(&thumbnail_dir)
         .map_err(|error| format!("failed to create thumbnail dir: {error}"))?;
     let non_primary_target_count = 4usize;
-    let thumbnails = rebuild_non_primary_thumbnail_set(
+    let generated_count = non_primary_target_count.saturating_sub(pinned_non_primary.len());
+    let mut preserved_thumbnails = pinned_non_primary.clone();
+    preserved_thumbnails.push(primary_thumbnail.clone());
+    let available_slots = available_scene_alt_slots(&asset.id, &preserved_thumbnails, generated_count);
+    let mut excluded_positions = previous_non_primary_positions;
+    if let Some(primary_position_ms) = primary_position_ms {
+        excluded_positions.push(primary_position_ms);
+    }
+    let mut thumbnails = rebuild_non_primary_thumbnail_set(
         &inspector,
         &thumbnail_dir,
         &asset.id,
         &primary_instance.path,
         asset.metadata.as_ref().and_then(|value| value.duration_ms),
-        primary_position_ms,
+        &excluded_positions,
         primary_thumbnail,
-        non_primary_target_count,
+        &available_slots,
     )?;
+    thumbnails.extend(pinned_non_primary);
+    thumbnails.sort_by(|left, right| {
+        if left.kind != right.kind {
+            return if left.kind == ThumbnailKind::Primary {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Greater
+            };
+        }
+        left.time_ms.cmp(&right.time_ms).then_with(|| left.id.cmp(&right.id))
+    });
 
     database
         .replace_thumbnails(&asset.id, &thumbnails)
@@ -2090,6 +3003,175 @@ fn regenerate_non_primary_thumbnails_random_internal(
             thumbnails.len().saturating_sub(1)
         ),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        available_scene_alt_slots, content_signature, is_fp1_signature, parse_scene_alt_slot,
+        split_primary_thumbnail, FULL_FINGERPRINT_LIMIT_BYTES,
+    };
+    use ghiaccio_core::domain::{
+        ThumbnailArtifact, ThumbnailKind, ThumbnailSource, VideoAssetId,
+    };
+    use std::fs;
+    use std::io::{Seek, Write};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::thread;
+    use std::time::Duration;
+
+    static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn scene_thumbnail(asset_id: &VideoAssetId, slot: usize) -> ThumbnailArtifact {
+        ThumbnailArtifact {
+            id: format!("{}:scene-alt:{:02}", asset_id.0, slot),
+            path: PathBuf::from(format!("scene-random-slot-{slot:02}.png")),
+            kind: ThumbnailKind::Scene,
+            time_ms: Some(slot as u64 * 1_000),
+            source: ThumbnailSource::Auto,
+            pinned: true,
+            width: Some(320),
+            height: Some(180),
+            score: None,
+            generated_at_epoch_ms: 1,
+        }
+    }
+
+    fn unique_temp_dir(prefix: &str) -> PathBuf {
+        let suffix = TEST_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "ghiaccio-vault-{prefix}-{}-{suffix}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn parse_scene_alt_slot_reads_suffix() {
+        let asset_id = VideoAssetId("asset-1".into());
+        assert_eq!(
+            parse_scene_alt_slot(&asset_id, "asset-1:scene-alt:03"),
+            Some(3)
+        );
+        assert_eq!(parse_scene_alt_slot(&asset_id, "asset-1:scene:03"), None);
+    }
+
+    #[test]
+    fn available_scene_alt_slots_skip_preserved_slots() {
+        let asset_id = VideoAssetId("asset-1".into());
+        let preserved = vec![scene_thumbnail(&asset_id, 1), scene_thumbnail(&asset_id, 3)];
+        assert_eq!(available_scene_alt_slots(&asset_id, &preserved, 3), vec![2, 4, 5]);
+    }
+
+    #[test]
+    fn available_scene_alt_slots_skip_primary_promoted_from_scene_alt() {
+        let asset_id = VideoAssetId("asset-1".into());
+        let mut promoted_primary = scene_thumbnail(&asset_id, 1);
+        promoted_primary.kind = ThumbnailKind::Primary;
+        let preserved = vec![promoted_primary, scene_thumbnail(&asset_id, 3)];
+        assert_eq!(available_scene_alt_slots(&asset_id, &preserved, 3), vec![2, 4, 5]);
+    }
+
+    #[test]
+    fn split_primary_thumbnail_preserves_non_primary_entries() {
+        let asset_id = VideoAssetId("asset-1".into());
+        let mut primary = scene_thumbnail(&asset_id, 9);
+        primary.kind = ThumbnailKind::Primary;
+        let pinned_scene = scene_thumbnail(&asset_id, 1);
+        let regular_scene = scene_thumbnail(&asset_id, 2);
+        let (found_primary, remaining) =
+            split_primary_thumbnail(vec![pinned_scene.clone(), primary.clone(), regular_scene.clone()]);
+        assert_eq!(found_primary.as_ref().map(|thumbnail| thumbnail.id.as_str()), Some(primary.id.as_str()));
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining.iter().any(|thumbnail| thumbnail.id == pinned_scene.id));
+        assert!(remaining.iter().any(|thumbnail| thumbnail.id == regular_scene.id));
+    }
+
+    #[test]
+    fn full_fingerprint_changes_when_small_file_bytes_change() {
+        let root = unique_temp_dir("fingerprint-small");
+        let file_path = root.join("clip.bin");
+        fs::write(&file_path, b"abcdef").unwrap();
+
+        let first = content_signature(&file_path, fs::metadata(&file_path).unwrap().len()).unwrap();
+        fs::write(&file_path, b"abcdeg").unwrap();
+        let second = content_signature(&file_path, fs::metadata(&file_path).unwrap().len()).unwrap();
+
+        assert_ne!(first, second);
+        assert!(first.starts_with("fp1:6:full:"));
+        assert!(second.starts_with("fp1:6:full:"));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn sampled_fingerprint_changes_when_sampled_region_changes() {
+        let root = unique_temp_dir("fingerprint-large");
+        let file_path = root.join("clip.bin");
+        let file_len = FULL_FINGERPRINT_LIMIT_BYTES + 1024;
+        let mut bytes = vec![0u8; file_len as usize];
+        let mid_index = (file_len / 2) as usize;
+        bytes[mid_index] = 7;
+        fs::write(&file_path, &bytes).unwrap();
+
+        let first = content_signature(&file_path, file_len).unwrap();
+        bytes[mid_index] = 8;
+        fs::write(&file_path, &bytes).unwrap();
+        let second = content_signature(&file_path, file_len).unwrap();
+
+        assert_ne!(first, second);
+        assert!(first.starts_with("fp1:8389632:sample:"));
+        assert!(second.starts_with("fp1:8389632:sample:"));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn fingerprint_matches_for_identical_bytes_in_different_paths() {
+        let root = unique_temp_dir("fingerprint-paths");
+        let first_path = root.join("clip-a.bin");
+        let second_path = root.join("clip-b.bin");
+        let bytes = b"same bytes every time";
+        fs::write(&first_path, bytes).unwrap();
+        fs::write(&second_path, bytes).unwrap();
+
+        let first = content_signature(&first_path, fs::metadata(&first_path).unwrap().len()).unwrap();
+        let second =
+            content_signature(&second_path, fs::metadata(&second_path).unwrap().len()).unwrap();
+
+        assert_eq!(first, second);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn fingerprint_ignores_mtime_only_changes() {
+        let root = unique_temp_dir("fingerprint-mtime");
+        let file_path = root.join("clip.bin");
+        fs::write(&file_path, b"stable bytes").unwrap();
+
+        let first = content_signature(&file_path, fs::metadata(&file_path).unwrap().len()).unwrap();
+        thread::sleep(Duration::from_millis(20));
+        let mut file = fs::OpenOptions::new().write(true).open(&file_path).unwrap();
+        file.seek(std::io::SeekFrom::Start(0)).unwrap();
+        file.write_all(b"stable bytes").unwrap();
+        file.flush().unwrap();
+
+        let second = content_signature(&file_path, fs::metadata(&file_path).unwrap().len()).unwrap();
+        assert_eq!(first, second);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn fp1_signature_detection_is_prefix_based() {
+        assert!(is_fp1_signature(Some("fp1:123:full:abcd")));
+        assert!(!is_fp1_signature(Some("123:1775991545329")));
+        assert!(!is_fp1_signature(None));
+    }
 }
 
 fn regenerate_assets_media_internal(
@@ -2259,17 +3341,23 @@ fn load_dashboard_data(database: &SqliteDatabase) -> Result<DashboardData, Strin
                 let root = storage_roots
                     .iter()
                     .find(|root| root.id == watch_folder.storage_root_id);
+                let (status, note) = root
+                    .map(|storage_root| {
+                        live_availability(
+                            storage_root.storage_type,
+                            storage_root.availability,
+                            &watch_folder.path,
+                        )
+                    })
+                    .unwrap_or(("Unknown", Some("保管場所が見つかりません".into())));
                 DashboardWatchSource {
                     name: root
                         .map(|storage_root| storage_root.name.clone())
                         .unwrap_or_else(|| watch_folder.id.0.clone()),
                     path: watch_folder.path.display().to_string(),
                     mode: scan_mode_label(watch_folder.scan_mode).into(),
-                    status: root
-                        .map(|storage_root| {
-                            storage_status_label(storage_root.availability).to_string()
-                        })
-                        .unwrap_or_else(|| "未登録".into()),
+                    status: status.into(),
+                    note,
                     assets: if watch_folder.enabled {
                         "初回スキャン待ち".into()
                     } else {
@@ -2286,12 +3374,18 @@ fn load_dashboard_data(database: &SqliteDatabase) -> Result<DashboardData, Strin
                     StorageRole::Library | StorageRole::FavoritesBackup | StorageRole::Archive
                 )
             })
-            .map(|root| DashboardStorageTarget {
-                id: root.id.0.clone(),
-                name: root.name.clone(),
-                note: storage_role_label(root.role).into(),
-                path: root.root_path.display().to_string(),
-                policy: storage_policy_label(root.role).into(),
+            .map(|root| {
+                let (status, status_note) =
+                    live_availability(root.storage_type, root.availability, &root.root_path);
+                DashboardStorageTarget {
+                    id: root.id.0.clone(),
+                    name: root.name.clone(),
+                    note: storage_role_label(root.role).into(),
+                    path: root.root_path.display().to_string(),
+                    policy: storage_policy_label(root.role).into(),
+                    status: status.into(),
+                    status_note,
+                }
             })
             .collect(),
         presets: presets
@@ -2333,27 +3427,43 @@ fn load_storage_configuration(
     Ok(StorageConfigurationData {
         storage_roots: storage_roots
             .iter()
-            .map(|root| StorageRootRow {
-                id: root.id.0.clone(),
-                name: root.name.clone(),
-                role: storage_role_label(root.role).into(),
-                storage_type: storage_type_label(root.storage_type).into(),
-                availability: storage_status_label(root.availability).into(),
-                writable: root.writable,
-                path: root.root_path.display().to_string(),
+            .map(|root| {
+                let (effective_availability, availability_note) =
+                    live_availability(root.storage_type, root.availability, &root.root_path);
+                StorageRootRow {
+                    id: root.id.0.clone(),
+                    name: root.name.clone(),
+                    role_key: format!("{:?}", root.role),
+                    role: storage_role_label(root.role).into(),
+                    storage_type: storage_type_label(root.storage_type).into(),
+                    availability: storage_status_label(root.availability).into(),
+                    effective_availability: effective_availability.into(),
+                    availability_note,
+                    writable: root.writable,
+                    path: root.root_path.display().to_string(),
+                }
             })
             .collect(),
         watch_folders: watch_folders
             .iter()
-            .map(|folder| WatchFolderRow {
-                id: folder.id.0.clone(),
-                storage_root_id: folder.storage_root_id.0.clone(),
-                storage_root_name: storage_root_name(&storage_roots, &folder.storage_root_id)
-                    .into(),
-                area: asset_area_label(folder.area).into(),
-                scan_mode: scan_mode_label(folder.scan_mode).into(),
-                enabled: folder.enabled,
-                path: folder.path.display().to_string(),
+            .map(|folder| {
+                let root = storage_roots.iter().find(|root| root.id == folder.storage_root_id);
+                let (effective_availability, availability_note) = root
+                    .map(|root| live_availability(root.storage_type, root.availability, &folder.path))
+                    .map(|(status, note)| (status.to_string(), note))
+                    .unwrap_or(("Unknown".into(), Some("保管場所が見つかりません".into())));
+                WatchFolderRow {
+                    id: folder.id.0.clone(),
+                    storage_root_id: folder.storage_root_id.0.clone(),
+                    storage_root_name: storage_root_name(&storage_roots, &folder.storage_root_id)
+                        .into(),
+                    area: asset_area_label(folder.area).into(),
+                    scan_mode: scan_mode_label(folder.scan_mode).into(),
+                    enabled: folder.enabled,
+                    effective_availability,
+                    availability_note,
+                    path: folder.path.display().to_string(),
+                }
             })
             .collect(),
         presets: presets
@@ -2383,6 +3493,7 @@ fn load_storage_configuration(
 fn build_inbox_row(
     database: &SqliteDatabase,
     storage_roots: &[StorageRoot],
+    storage_root_availability: &std::collections::HashMap<String, bool>,
     watch_folders: &[WatchFolder],
     asset: VideoAsset,
 ) -> Result<InboxAssetRow, String> {
@@ -2394,7 +3505,7 @@ fn build_inbox_row(
         .find(|instance| instance.kind == AssetInstanceKind::Primary)
         .or_else(|| instances.first());
 
-    let (source_name, source_detail, source_key, path, title, file_timestamp_epoch_ms) = if let Some(instance) = instance {
+    let (source_name, source_detail, source_key, path, title, file_timestamp_epoch_ms, file_available) = if let Some(instance) = instance {
         let watch_folder = instance
             .watch_folder_id
             .as_ref()
@@ -2412,6 +3523,10 @@ fn build_inbox_row(
             instance.path.display().to_string(),
             instance_title(&instance.path, &asset.id.0),
             instance.modified_at_epoch_ms.or(Some(instance.created_at_epoch_ms)),
+            storage_root_availability
+                .get(&instance.storage_root_id.0)
+                .copied()
+                .unwrap_or(true),
         )
     } else {
         (
@@ -2421,7 +3536,21 @@ fn build_inbox_row(
             String::new(),
             asset.id.0.clone(),
             None,
+            false,
         )
+    };
+
+    let media_health_status = if file_available {
+        media_health_label(asset.media_health_status).to_string()
+    } else {
+        "MissingFile".into()
+    };
+    let media_health_note = if file_available {
+        asset.media_health_note.clone()
+    } else if path.is_empty() {
+        Some("再生元ファイルの参照が見つかりません。".into())
+    } else {
+        Some(format!("再生元ファイルが見つかりません: {path}"))
     };
 
     Ok(InboxAssetRow {
@@ -2431,6 +3560,7 @@ fn build_inbox_row(
         source_detail,
         source_key,
         path,
+        file_available,
         thumbnail_path: asset
             .primary_thumbnail_id
             .clone()
@@ -2441,8 +3571,8 @@ fn build_inbox_row(
         file_timestamp_epoch_ms,
         file_timestamp: format_epoch_ms(file_timestamp_epoch_ms),
         resolution: format_resolution(&asset.metadata),
-        media_health_status: media_health_label(asset.media_health_status).into(),
-        media_health_note: asset.media_health_note.clone(),
+        media_health_status,
+        media_health_note,
         review_status_key: format!("{:?}", asset.review_status),
         review_status: review_status_label(asset.review_status).into(),
         tags: asset.tags.clone(),
@@ -2542,6 +3672,7 @@ fn load_review_queue(database: &SqliteDatabase) -> Result<ReviewQueueData, Strin
     let storage_roots = database
         .list_storage_roots()
         .map_err(|error| format!("failed to load storage roots: {error}"))?;
+    let storage_root_availability = storage_root_availability_map(&storage_roots);
     let watch_folders = database
         .list_watch_folders()
         .map_err(|error| format!("failed to load watch folders: {error}"))?;
@@ -2550,10 +3681,18 @@ fn load_review_queue(database: &SqliteDatabase) -> Result<ReviewQueueData, Strin
         .map_err(|error| format!("failed to load inbox assets: {error}"))?;
     let mut rows = assets
         .into_iter()
-        .map(|asset| build_inbox_row(database, &storage_roots, &watch_folders, asset))
+        .map(|asset| {
+            build_inbox_row(
+                database,
+                &storage_roots,
+                &storage_root_availability,
+                &watch_folders,
+                asset,
+            )
+        })
         .collect::<Result<Vec<_>, _>>()?;
 
-    rows.retain(|row| row.review_status_key == "New" && row.media_health_status == "Healthy");
+    rows.retain(|row| row.review_status_key == "New" && row.media_health_status == "Healthy" && row.file_available);
     sort_inbox_rows(&mut rows, "fileTimestamp", "desc");
 
     Ok(ReviewQueueData {
@@ -2577,6 +3716,7 @@ fn load_inbox_page(
     let storage_roots = database
         .list_storage_roots()
         .map_err(|error| format!("failed to load storage roots: {error}"))?;
+    let storage_root_availability = storage_root_availability_map(&storage_roots);
     let watch_folders = database
         .list_watch_folders()
         .map_err(|error| format!("failed to load watch folders: {error}"))?;
@@ -2585,7 +3725,15 @@ fn load_inbox_page(
         .map_err(|error| format!("failed to load inbox assets: {error}"))?;
     let mut rows = assets
         .into_iter()
-        .map(|asset| build_inbox_row(database, &storage_roots, &watch_folders, asset))
+        .map(|asset| {
+            build_inbox_row(
+                database,
+                &storage_roots,
+                &storage_root_availability,
+                &watch_folders,
+                asset,
+            )
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let available_sources = collect_inbox_sources(&rows);
     if let Some(source_filter) = source_filter.filter(|value| !value.is_empty() && *value != "all") {
@@ -2656,7 +3804,9 @@ fn load_asset_detail(database: &SqliteDatabase, asset_id: &str) -> Result<AssetD
                 path: thumbnail.path.to_string_lossy().to_string(),
                 time_ms: thumbnail.time_ms,
                 is_primary: thumbnail.kind == ThumbnailKind::Primary,
+                pinned: thumbnail.pinned,
                 source: thumbnail_source_label(thumbnail.source).into(),
+                generated_at_epoch_ms: thumbnail.generated_at_epoch_ms,
             })
             .collect(),
     })
@@ -2760,6 +3910,73 @@ fn find_storage_root(
         .into_iter()
         .find(|root| root.id.0 == storage_root_id)
         .ok_or_else(|| format!("storage root not found: {storage_root_id}"))
+}
+
+fn find_watch_folder(database: &SqliteDatabase, watch_folder_id: &str) -> Result<WatchFolder, String> {
+    database
+        .list_watch_folders()
+        .map_err(|error| format!("failed to load watch folders: {error}"))?
+        .into_iter()
+        .find(|folder| folder.id.0 == watch_folder_id)
+        .ok_or_else(|| format!("watch folder not found: {watch_folder_id}"))
+}
+
+fn collect_directory_tree(
+    root_path: &Path,
+    current_path: &Path,
+    depth: usize,
+    max_depth: usize,
+) -> Vec<FolderTreeNode> {
+    if depth > max_depth {
+        return Vec::new();
+    }
+
+    let mut directories = fs::read_dir(current_path)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| {
+            let path = entry.path();
+            let metadata = entry.metadata().ok()?;
+            if metadata.is_dir() {
+                Some(path)
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+
+    directories.sort();
+
+    directories
+        .into_iter()
+        .map(|path| {
+            let has_children = fs::read_dir(&path)
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter_map(|entry| entry.ok())
+                .any(|entry| entry.path().is_dir());
+            let children_loaded = depth < max_depth || !has_children;
+            FolderTreeNode {
+                name: path
+                    .file_name()
+                    .and_then(|value| value.to_str())
+                    .unwrap_or("folder")
+                    .to_string(),
+                full_path: path.display().to_string(),
+                relative_path: relative_label_from_root(root_path, &path),
+                has_children,
+                children_loaded,
+                children: if depth < max_depth {
+                    collect_directory_tree(root_path, &path, depth + 1, max_depth)
+                } else {
+                    Vec::new()
+                },
+            }
+        })
+        .collect()
 }
 
 fn queue_jobs_for_asset(
@@ -3056,6 +4273,12 @@ fn media_tools_configuration(app: tauri::AppHandle) -> Result<MediaToolsConfig, 
 }
 
 #[tauri::command]
+fn scan_filter_configuration(app: tauri::AppHandle) -> Result<ScanFilterConfig, String> {
+    let context = ensure_ready(&app)?;
+    read_scan_filter_config(&context.database)
+}
+
+#[tauri::command]
 fn inbox_overview(app: tauri::AppHandle) -> Result<InboxOverviewData, String> {
     let context = ensure_ready(&app)?;
     load_inbox_overview(&context.database)
@@ -3087,6 +4310,15 @@ fn inbox_assets_page(
 }
 
 #[tauri::command]
+fn open_in_external_player(
+    app: tauri::AppHandle,
+    input: OpenInExternalPlayerInput,
+) -> Result<OperationResult, String> {
+    let context = ensure_ready(&app)?;
+    open_in_external_player_internal(&context.database, &input.asset_id)
+}
+
+#[tauri::command]
 fn asset_detail(
     app: tauri::AppHandle,
     input: AssetDetailInput,
@@ -3101,8 +4333,12 @@ fn add_storage_root(
     input: CreateStorageRootInput,
 ) -> Result<OperationResult, String> {
     let context = ensure_ready(&app)?;
+    let existing_storage_root = input
+        .id
+        .as_ref()
+        .and_then(|id| find_storage_root(&context.database, id).ok());
     let storage_root = StorageRoot {
-        id: StorageRootId(make_id("root", &input.name)),
+        id: StorageRootId(input.id.unwrap_or_else(|| make_id("root", &input.name))),
         name: input.name,
         root_path: PathBuf::from(input.path),
         storage_type: parse_storage_type(&input.storage_type)?,
@@ -3114,8 +4350,32 @@ fn add_storage_root(
         .database
         .save_storage_root(&storage_root)
         .map_err(|error| format!("failed to save storage root: {error}"))?;
+    if let Some(previous) = existing_storage_root {
+        if previous.root_path != storage_root.root_path {
+            let watch_folders = context
+                .database
+                .list_watch_folders()
+                .map_err(|error| format!("failed to load watch folders: {error}"))?;
+            for mut watch_folder in watch_folders
+                .into_iter()
+                .filter(|folder| folder.storage_root_id == storage_root.id)
+            {
+                let next_path = watch_folder
+                    .path
+                    .strip_prefix(&previous.root_path)
+                    .ok()
+                    .map(|relative| storage_root.root_path.join(relative))
+                    .unwrap_or_else(|| storage_root.root_path.clone());
+                watch_folder.path = next_path;
+                context
+                    .database
+                    .save_watch_folder(&watch_folder)
+                    .map_err(|error| format!("failed to update watch folder path: {error}"))?;
+            }
+        }
+    }
     Ok(OperationResult {
-        message: format!("Added storage root {}", storage_root.name),
+        message: format!("Saved storage root {}", storage_root.name),
     })
 }
 
@@ -3126,7 +4386,7 @@ fn add_watch_folder(
 ) -> Result<OperationResult, String> {
     let context = ensure_ready(&app)?;
     let watch_folder = WatchFolder {
-        id: WatchFolderId(make_id("watch", &input.name)),
+        id: WatchFolderId(input.id.unwrap_or_else(|| make_id("watch", &input.name))),
         storage_root_id: StorageRootId(input.storage_root_id),
         path: PathBuf::from(input.path),
         area: parse_asset_area(&input.area)?,
@@ -3138,7 +4398,176 @@ fn add_watch_folder(
         .save_watch_folder(&watch_folder)
         .map_err(|error| format!("failed to save watch folder: {error}"))?;
     Ok(OperationResult {
-        message: format!("Added watch folder {}", watch_folder.id.0),
+        message: format!("Saved watch folder {}", watch_folder.id.0),
+    })
+}
+
+#[tauri::command]
+fn delete_watch_folder(
+    app: tauri::AppHandle,
+    input: DeleteWatchFolderInput,
+) -> Result<OperationResult, String> {
+    let context = ensure_ready(&app)?;
+    let folder = find_watch_folder(&context.database, &input.id)?;
+    context
+        .database
+        .delete_watch_folder(&folder.id)
+        .map_err(|error| format!("failed to delete watch folder: {error}"))?;
+    Ok(OperationResult {
+        message: format!("Deleted watch folder {}", folder.id.0),
+    })
+}
+
+#[tauri::command]
+fn delete_storage_root(
+    app: tauri::AppHandle,
+    input: DeleteStorageRootInput,
+) -> Result<OperationResult, String> {
+    let context = ensure_ready(&app)?;
+    let storage_root = find_storage_root(&context.database, &input.id)?;
+
+    let dependent_watch_folders = context
+        .database
+        .list_watch_folders()
+        .map_err(|error| format!("failed to load watch folders: {error}"))?
+        .into_iter()
+        .filter(|folder| folder.storage_root_id == storage_root.id)
+        .count();
+    if dependent_watch_folders > 0 {
+        return Err(format!(
+            "storage root {} is still used by {} watch folder(s)",
+            storage_root.name, dependent_watch_folders
+        ));
+    }
+
+    let dependent_presets = context
+        .database
+        .list_presets()
+        .map_err(|error| format!("failed to load presets: {error}"))?
+        .into_iter()
+        .filter(|preset| {
+            preset.target_storage_root_id == storage_root.id
+                || preset.favorite_target_storage_root_id.as_ref() == Some(&storage_root.id)
+        })
+        .count();
+    if dependent_presets > 0 {
+        return Err(format!(
+            "storage root {} is still used by {} preset(s)",
+            storage_root.name, dependent_presets
+        ));
+    }
+
+    let dependent_instances = context
+        .database
+        .list_all_instances()
+        .map_err(|error| format!("failed to load asset instances: {error}"))?
+        .into_iter()
+        .filter(|instance| instance.storage_root_id == storage_root.id)
+        .count();
+    if dependent_instances > 0 {
+        return Err(format!(
+            "storage root {} is still referenced by {} asset instance(s)",
+            storage_root.name, dependent_instances
+        ));
+    }
+
+    context
+        .database
+        .delete_storage_root(&storage_root.id)
+        .map_err(|error| format!("failed to delete storage root: {error}"))?;
+    Ok(OperationResult {
+        message: format!("Deleted storage root {}", storage_root.name),
+    })
+}
+
+#[tauri::command]
+fn storage_root_folder_tree(
+    app: tauri::AppHandle,
+    input: StorageRootFolderTreeInput,
+) -> Result<Vec<FolderTreeNode>, String> {
+    let context = ensure_ready(&app)?;
+    let storage_root = find_storage_root(&context.database, &input.storage_root_id)?;
+    let relative_path = input
+        .relative_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && *value != ".");
+    let start_path = relative_path
+        .map(|value| storage_root.root_path.join(value))
+        .unwrap_or_else(|| storage_root.root_path.clone());
+    if !start_path.exists() {
+        return Ok(Vec::new());
+    }
+    let max_depth = input.max_depth.unwrap_or(2).max(1);
+    Ok(collect_directory_tree(
+        &storage_root.root_path,
+        &start_path,
+        1,
+        max_depth,
+    ))
+}
+
+#[tauri::command]
+fn save_storage_root_folder_selection(
+    app: tauri::AppHandle,
+    input: SaveStorageRootFolderSelectionInput,
+) -> Result<OperationResult, String> {
+    let context = ensure_ready(&app)?;
+    let storage_root = find_storage_root(&context.database, &input.storage_root_id)?;
+    let existing_watch_folders = context
+        .database
+        .list_watch_folders()
+        .map_err(|error| format!("failed to load watch folders: {error}"))?;
+
+    let managed_watch_folders = existing_watch_folders
+        .iter()
+        .filter(|folder| folder.storage_root_id == storage_root.id && folder.area == AssetArea::Inbox)
+        .cloned()
+        .collect::<Vec<_>>();
+
+    let desired_paths = if input.include_root {
+        vec![storage_root.root_path.clone()]
+    } else {
+        input
+            .selected_relative_paths
+            .iter()
+            .map(|relative| storage_root.root_path.join(relative))
+            .collect::<Vec<_>>()
+    };
+
+    for folder in &managed_watch_folders {
+        if !desired_paths.iter().any(|path| path == &folder.path) {
+            context
+                .database
+                .delete_watch_folder(&folder.id)
+                .map_err(|error| format!("failed to delete watch folder: {error}"))?;
+        }
+    }
+
+    for path in desired_paths {
+        let relative_label = relative_label_from_root(&storage_root.root_path, &path);
+        let existing = existing_watch_folders
+            .iter()
+            .find(|folder| folder.path == path)
+            .or_else(|| managed_watch_folders.iter().find(|folder| folder.path == path));
+        let watch_folder = WatchFolder {
+            id: existing
+                .map(|folder| folder.id.clone())
+                .unwrap_or_else(|| WatchFolderId(make_id("watch", &format!("{}-{relative_label}", storage_root.name)))),
+            storage_root_id: storage_root.id.clone(),
+            path,
+            area: AssetArea::Inbox,
+            scan_mode: ScanMode::Watch,
+            enabled: true,
+        };
+        context
+            .database
+            .save_watch_folder(&watch_folder)
+            .map_err(|error| format!("failed to save watch folder selection: {error}"))?;
+    }
+
+    Ok(OperationResult {
+        message: format!("Saved folder selection for {}", storage_root.name),
     })
 }
 
@@ -3195,8 +4624,47 @@ fn save_media_tools_configuration(
             },
         )
         .map_err(|error| format!("failed to save ffprobe path: {error}"))?;
+    let ffmpeg_version = detect_media_tool_version(ffmpeg_path);
+    let ffprobe_version = detect_media_tool_version(ffprobe_path);
     Ok(OperationResult {
-        message: "Saved media tool configuration".into(),
+        message: format!(
+            "Saved media tool configuration / ffmpeg: {} / ffprobe: {}",
+            ffmpeg_version.as_deref().unwrap_or("not detected"),
+            ffprobe_version.as_deref().unwrap_or("not detected")
+        ),
+    })
+}
+
+#[tauri::command]
+fn save_scan_filter_configuration(
+    app: tauri::AppHandle,
+    input: SaveScanFilterInput,
+) -> Result<OperationResult, String> {
+    let context = ensure_ready(&app)?;
+    context
+        .database
+        .upsert_setting(
+            "scan.ignore_dotfiles",
+            Some(if input.ignore_dotfiles { "true" } else { "false" }),
+        )
+        .map_err(|error| format!("failed to save scan.ignore_dotfiles: {error}"))?;
+    context
+        .database
+        .upsert_setting(
+            "scan.min_file_size_mb",
+            Some(&input.min_file_size_mb.to_string()),
+        )
+        .map_err(|error| format!("failed to save scan.min_file_size_mb: {error}"))?;
+    context
+        .database
+        .upsert_setting(
+            "scan.ignored_name_prefixes",
+            Some(input.ignored_name_prefixes.trim()),
+        )
+        .map_err(|error| format!("failed to save scan.ignored_name_prefixes: {error}"))?;
+
+    Ok(OperationResult {
+        message: "Saved scan filters".into(),
     })
 }
 
@@ -3273,17 +4741,45 @@ async fn regenerate_missing_media(app: tauri::AppHandle) -> Result<OperationResu
 
 #[tauri::command]
 async fn process_media_enrichment_queue(app: tauri::AppHandle) -> Result<OperationResult, String> {
-    let app_data_dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|error| format!("failed to resolve app data dir: {error}"))?;
+    let state = app.state::<DownloadState>();
+    if state.media_queue_active.swap(true, Ordering::SeqCst) {
+        return Ok(OperationResult {
+            message: "Media processing is already running".into(),
+        });
+    }
 
-    tauri::async_runtime::spawn_blocking(move || {
-        let context = ensure_ready_from_dir(app_data_dir)?;
-        process_media_enrichment_queue_internal(&context.database, &context.app_data_dir)
-    })
-    .await
-    .map_err(|error| format!("media enrichment task failed: {error}"))?
+    let context = ensure_ready(&app).map_err(|error| {
+        state.media_queue_active.store(false, Ordering::SeqCst);
+        error
+    })?;
+    let pending_jobs = context
+        .database
+        .list_pending_media_enrichment_jobs()
+        .map_err(|error| format!("failed to load media enrichment queue: {error}"))?;
+    if pending_jobs
+        .iter()
+        .any(|job| job.status == MediaEnrichmentJobStatus::Running)
+    {
+        state.media_queue_active.store(false, Ordering::SeqCst);
+        return Ok(OperationResult {
+            message: "Media processing is already running".into(),
+        });
+    }
+    if pending_jobs.is_empty() {
+        state.media_queue_active.store(false, Ordering::SeqCst);
+        return Ok(OperationResult {
+            message: "No queued media jobs".into(),
+        });
+    }
+    drop(context);
+
+    match spawn_worker_process(&app, WorkerMode::Media, "media") {
+        Ok(result) => Ok(result),
+        Err(error) => {
+            state.media_queue_active.store(false, Ordering::SeqCst);
+            Err(error)
+        }
+    }
 }
 
 #[tauri::command]
@@ -3359,18 +4855,47 @@ async fn regenerate_non_primary_thumbnails_random(
 }
 
 #[tauri::command]
-async fn scan_all_watch_folders(app: tauri::AppHandle) -> Result<OperationResult, String> {
-    let app_data_dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|error| format!("failed to resolve app data dir: {error}"))?;
+fn toggle_thumbnail_pin(
+    app: tauri::AppHandle,
+    input: ToggleThumbnailPinInput,
+) -> Result<OperationResult, String> {
+    let context = ensure_ready(&app)?;
+    toggle_thumbnail_pin_internal(&context.database, &input.asset_id, &input.thumbnail_id)
+}
 
-    tauri::async_runtime::spawn_blocking(move || {
-        let context = ensure_ready_from_dir(app_data_dir)?;
-        scan_all_watch_folders_internal(&context.database, &context.app_data_dir)
-    })
-    .await
-    .map_err(|error| format!("scan task failed: {error}"))?
+#[tauri::command]
+async fn scan_all_watch_folders(app: tauri::AppHandle) -> Result<OperationResult, String> {
+    let state = app.state::<DownloadState>();
+    if state.scan_active.swap(true, Ordering::SeqCst) {
+        return Ok(OperationResult {
+            message: "Scan is already running".into(),
+        });
+    }
+    let context = ensure_ready(&app).map_err(|error| {
+        state.scan_active.store(false, Ordering::SeqCst);
+        error
+    })?;
+    if matches!(
+        context
+            .database
+            .latest_scan_session()
+            .map_err(|error| format!("failed to load latest scan session: {error}"))?,
+            Some(session) if session.status == ScanSessionStatus::Running
+    ) {
+        state.scan_active.store(false, Ordering::SeqCst);
+        return Ok(OperationResult {
+            message: "Scan is already running".into(),
+        });
+    }
+    drop(context);
+
+    match spawn_worker_process(&app, WorkerMode::Scan, "scan") {
+        Ok(result) => Ok(result),
+        Err(error) => {
+            state.scan_active.store(false, Ordering::SeqCst);
+            Err(error)
+        }
+    }
 }
 
 #[tauri::command]
@@ -3420,6 +4945,24 @@ async fn run_pending_jobs(app: tauri::AppHandle) -> Result<JobExecutionResult, S
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    match parse_worker_mode_args() {
+        Ok(Some((mode, app_data_dir))) => {
+            let exit_code = match run_worker_mode(mode, app_data_dir) {
+                Ok(()) => 0,
+                Err(error) => {
+                    eprintln!("{error}");
+                    1
+                }
+            };
+            std::process::exit(exit_code);
+        }
+        Ok(None) => {}
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+    }
+
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             app_summary,
@@ -3427,14 +4970,21 @@ pub fn run() {
             dashboard_data,
             storage_configuration,
             media_tools_configuration,
+            scan_filter_configuration,
             inbox_overview,
             review_queue_data,
             inbox_assets_page,
+            open_in_external_player,
             asset_detail,
             add_storage_root,
             add_watch_folder,
+            delete_storage_root,
+            delete_watch_folder,
+            storage_root_folder_tree,
+            save_storage_root_folder_selection,
             add_preset,
             save_media_tools_configuration,
+            save_scan_filter_configuration,
             download_media_tools,
             cancel_media_tools_download,
             regenerate_asset_media,
@@ -3444,6 +4994,7 @@ pub fn run() {
             select_primary_thumbnail,
             generate_thumbnail_at,
             regenerate_non_primary_thumbnails_random,
+            toggle_thumbnail_pin,
             scan_all_watch_folders,
             queue_organization_for_asset,
             apply_review_decision,

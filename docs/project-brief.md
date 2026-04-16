@@ -189,6 +189,7 @@ ghiaccio-vault/
     desktop/              React/Vite frontend for the Tauri desktop app
       src-tauri/          Tauri/Rust desktop shell
   crates/
+    api/                  Local HTTP API server for client/server migration
     core/                 Shared domain crate
     db/                   Repository interfaces and DB boundary
     media/                Media probing and thumbnail boundary
@@ -281,6 +282,7 @@ Already completed:
 - desktop shell now supports `scan_all_watch_folders` to import newly discovered video files into inbox
 - recursive scan now records a `scan session`, performs lightweight inventory-only indexing, and queues media enrichment work instead of probing media inline during traversal
 - `regenerate_missing_media` now processes queued media enrichment jobs before falling back to ad hoc regeneration
+- local HTTP API server skeleton now exists in `crates/api` with `/health`, `/version`, `/api/v1/dashboard`, `/api/v1/inbox`, `/api/v1/jobs`, and worker-start endpoints for scan/media processing
 - browser-mode mock bridge exists in the frontend so Playwright can verify UI flows without a live Tauri bridge
 - Playwright E2E coverage exists for dashboard load, scanning, settings creation, preset queueing, and job execution
 - storage settings now explain the relationship between `保管場所` → `取り込みフォルダ` → `未整理一覧` directly in the UI
@@ -291,6 +293,7 @@ Current files of interest:
 - [Cargo.toml](/C:/Users/mail/Documents/git/ghiaccio-vault/Cargo.toml)
 - [rust-toolchain.toml](/C:/Users/mail/Documents/git/ghiaccio-vault/rust-toolchain.toml)
 - [package.json](/C:/Users/mail/Documents/git/ghiaccio-vault/package.json)
+- [crates/api/src/lib.rs](/C:/Users/mail/Documents/git/ghiaccio-vault/crates/api/src/lib.rs)
 - [apps/desktop/package.json](/C:/Users/mail/Documents/git/ghiaccio-vault/apps/desktop/package.json)
 - [apps/desktop/src-tauri/Cargo.toml](/C:/Users/mail/Documents/git/ghiaccio-vault/apps/desktop/src-tauri/Cargo.toml)
 - [apps/desktop/src-tauri/tauri.conf.json](/C:/Users/mail/Documents/git/ghiaccio-vault/apps/desktop/src-tauri/tauri.conf.json)

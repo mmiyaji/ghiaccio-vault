@@ -3,9 +3,9 @@ export function roleLabel(role: string) {
     case 'InboxSource':
       return '取り込み元'
     case 'Library':
-      return '整理済み保管'
+      return '整理先ライブラリ'
     case 'FavoritesBackup':
-      return 'お気に入り控え'
+      return 'お気に入り別保管'
     case 'Archive':
       return '長期保管'
     default:
@@ -32,6 +32,8 @@ export function availabilityLabel(availability: string) {
       return '利用可能'
     case 'Offline':
       return 'オフライン'
+    case 'Disconnected':
+      return '一時切断'
     case 'Unknown':
       return '未確認'
     default:
@@ -42,9 +44,9 @@ export function availabilityLabel(availability: string) {
 export function areaLabel(area: string) {
   switch (area) {
     case 'Inbox':
-      return '未整理に入れる'
+      return '未整理'
     case 'Organized':
-      return '整理済みとして扱う'
+      return '整理済み'
     default:
       return area
   }
@@ -66,11 +68,11 @@ export function scanModeLabel(scanMode: string) {
 export function scanModeHelp(scanMode: string) {
   switch (scanMode) {
     case 'Watch':
-      return '新しいファイルを見つけた時点で取り込み候補にします。'
+      return '新しいファイルを見つけた時点で取り込み対象として記録します。'
     case 'Scheduled':
       return '一定間隔でまとめて確認したいフォルダ向けです。'
     case 'Manual':
-      return '必要な時だけ確認したい共有フォルダ向けです。'
+      return '必要な時だけ手動で確認したい共有フォルダ向けです。'
     default:
       return scanMode
   }
@@ -81,7 +83,7 @@ export function reviewStatusLabel(reviewStatus: string) {
     case 'New':
       return '未確認'
     case 'Triaged':
-      return '整理候補'
+      return '候補作成済み'
     case 'Organized':
       return '整理済み'
     case 'Deferred':
@@ -127,7 +129,7 @@ export function formatSecondsAsTimestamp(totalSeconds: number) {
 
 export function formatMillisecondsAsTimestamp(totalMilliseconds: number | null | undefined) {
   if (totalMilliseconds == null) {
-    return '自動'
+    return '未設定'
   }
   return formatSecondsAsTimestamp(totalMilliseconds / 1000)
 }

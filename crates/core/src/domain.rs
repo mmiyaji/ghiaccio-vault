@@ -171,6 +171,7 @@ pub struct ThumbnailArtifact {
     pub kind: ThumbnailKind,
     pub time_ms: Option<u64>,
     pub source: ThumbnailSource,
+    pub pinned: bool,
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub score: Option<u32>,
@@ -234,6 +235,8 @@ pub struct VideoAsset {
     pub review_status: ReviewStatus,
     pub retention_class: RetentionClass,
     pub imported_at_epoch_ms: u64,
+    pub play_count: u64,
+    pub last_played_at_epoch_ms: Option<u64>,
     pub last_reviewed_at_epoch_ms: Option<u64>,
     pub metadata_status: MetadataStatus,
     pub thumbnail_status: ThumbnailStatus,
@@ -244,6 +247,7 @@ pub struct VideoAsset {
     pub tags: Vec<String>,
     pub rating: Option<u8>,
     pub comment: Option<String>,
+    pub deleted_at_epoch_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

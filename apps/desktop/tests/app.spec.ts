@@ -1,11 +1,19 @@
 import { expect, test, type Page } from '@playwright/test'
 
 async function openReview(page: Page) {
-  await page.getByRole('button', { name: '順送りレビュー' }).click({ force: true })
+  await page.getByLabel('5. Sorting Review').click({ force: true })
 }
 
 async function openInbox(page: Page) {
-  await page.getByRole('button', { name: /未整理一覧|譛ｪ謨ｴ逅・ｸ隕ｧ/ }).click({ force: true })
+  await page.getByLabel('Scanned Assets').click({ force: true })
+}
+
+async function openStorage(page: Page) {
+  await page.getByLabel('1-2. Folder Setup').click({ force: true })
+}
+
+async function openRules(page: Page) {
+  await page.getByLabel('3. Rules').click({ force: true })
 }
 
 test('dashboard loads and shows seeded sections', async ({ page }) => {
@@ -18,40 +26,41 @@ test('dashboard loads and shows seeded sections', async ({ page }) => {
 test('scan action imports a new inbox asset in browser mock mode', async ({ page }) => {
   await page.goto('/')
 
-  await page.getByRole('button', { name: /スキャン|繧ｹ繧ｭ繝｣繝ｳ/ }).click()
+  await page.getByRole('button', { name: /繧ｹ繧ｭ繝｣繝ｳ|郢ｧ・ｹ郢ｧ・ｭ郢晢ｽ｣郢晢ｽｳ/ }).click()
   await expect(
     page.getByText('Scanned 1 files / new 1 / changed 0 / unchanged 0 / missing 0 / queued 1 media job(s)'),
   ).toBeVisible()
-  await page.getByRole('button', { name: /メディア処理を実行|processing/i }).click()
+  await page.getByRole('button', { name: /繝｡繝・ぅ繧｢蜃ｦ逅・ｒ螳溯｡芸processing/i }).click()
   await expect(page.getByText('Processed 1 media job(s), failed 0')).toBeVisible()
 })
 
 test('storage and preset forms add rows in browser mock mode', async ({ page }) => {
   await page.goto('/')
 
-  await page.getByRole('button', { name: /保管場所|菫晉ｮ｡蝣ｴ/ }).click()
+  await openStorage(page)
+  await page.getByRole('button', { name: 'Add input root' }).click()
   await page.getByLabel('storage-root-name').fill('Archive NAS')
   await page.getByLabel('storage-root-path').fill('C:/mock/archive-nas')
   await page.getByLabel('storage-root-type').selectOption('Network')
   await page.getByLabel('storage-root-role').selectOption('Archive')
-  await page.getByRole('button', { name: /追加|霑ｽ蜉/ }).first().click()
-  await expect(page.getByText('Added storage root Archive NAS')).toBeVisible()
+  await page.getByRole('button', { name: /霑ｽ蜉|髴托ｽｽ陷会｣ｰ|Add/ }).first().click()
+  await expect(page.getByText('Saved storage root Archive NAS')).toBeVisible()
 
-  await page.getByRole('button', { name: /整理ルール|謨ｴ逅・Ν繝ｼ繝ｫ/ }).click()
-  await page.getByLabel('preset-name').fill('カテゴリ整理')
+  await openRules(page)
+  await page.getByLabel('preset-name').fill('category-organize')
   await page.getByLabel('preset-path-template').fill('{category}/{yyyy}/{mm}')
   await page.getByLabel('preset-tags').fill('archive, reviewed')
-  await page.getByRole('button', { name: /追加|霑ｽ蜉/ }).click()
+  await page.locator('.configuration-grid .button.primary').first().click()
   await expect(page.getByText(/Added preset/)).toBeVisible()
 })
 
 test('media tool paths can be saved in browser mock mode', async ({ page }) => {
   await page.goto('/')
 
-  await page.getByRole('button', { name: /保管場所|菫晉ｮ｡蝣ｴ/ }).click()
+  await openStorage(page)
   await page.getByLabel('media-ffmpeg-path').fill('C:/Tools/ffmpeg/bin/ffmpeg.exe')
   await page.getByLabel('media-ffprobe-path').fill('C:/Tools/ffmpeg/bin/ffprobe.exe')
-  await page.getByRole('button', { name: /保存|菫晏ｭ・/ }).click()
+  await page.getByRole('button', { name: 'Save' }).click()
 
   await expect(page.getByText('Saved media tool configuration')).toBeVisible()
 })
@@ -59,7 +68,7 @@ test('media tool paths can be saved in browser mock mode', async ({ page }) => {
 test('media tools can be auto-downloaded in browser mock mode', async ({ page }) => {
   await page.goto('/')
 
-  await page.getByRole('button', { name: /保管場所|菫晉ｮ｡蝣ｴ/ }).click()
+  await openStorage(page)
   await page.getByRole('button', { name: /FFmpeg/ }).click()
 
   await expect(page.getByText(/Downloaded FFmpeg tools/)).toBeVisible()
@@ -72,10 +81,10 @@ test('queue and run organization jobs from inbox workbench', async ({ page }) =>
 
   await openInbox(page)
   await page.getByLabel('asset-asset-sample-001').click()
-  await page.getByRole('button', { name: '撮影日で整理' }).click()
+  await page.locator('.preset-actions .button').first().click()
   await expect(page.getByText('Queued 1 job(s)')).toBeVisible()
 
-  await page.getByRole('button', { name: /ジョブ|繧ｸ繝ｧ繝・/ }).click()
+  await page.getByRole('button', { name: /繧ｸ繝ｧ繝翻郢ｧ・ｸ郢晢ｽｧ郢昴・/ }).click()
   await expect(page.getByText(/Processed 1 jobs/)).toBeVisible()
 })
 
@@ -102,7 +111,7 @@ test('inbox loads more assets on demand', async ({ page }) => {
 
   await openInbox(page)
   await expect(page.locator('.asset-tile')).toHaveCount(60)
-  await page.getByRole('button', { name: /さらに読み込む|隱ｭ縺ｿ霎ｼ/ }).click()
+  await page.getByRole('button', { name: /縺輔ｉ縺ｫ隱ｭ縺ｿ霎ｼ繧|髫ｱ・ｭ邵ｺ・ｿ髴趣ｽｼ/ }).click()
   await expect(page.locator('.asset-tile')).toHaveCount(120)
 })
 
@@ -131,8 +140,10 @@ test('review mode queues a triage decision and advances', async ({ page }) => {
   await page.goto('/')
 
   await openReview(page)
-  await expect(page.getByRole('heading', { name: '順送りレビュー' })).toBeVisible()
+  await expect(page.locator('.review-main')).toBeVisible()
   await expect(page.locator('.review-video')).toBeVisible()
+  await page.getByLabel('review-open-external-player').click()
+  await expect(page.getByText(/Opened .* in the system player/)).toBeVisible()
   await expect(page.locator('.scene-thumb-card')).toHaveCount(5)
 
   await page.locator('.scene-thumb-card').nth(1).click()

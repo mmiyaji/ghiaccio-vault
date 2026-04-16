@@ -17,6 +17,13 @@ const APP_SETTINGS_MIGRATION_VERSION: &str = "0002_app_settings";
 const APP_SETTINGS_MIGRATION_SQL: &str = include_str!("../migrations/0002_app_settings.sql");
 const SCAN_PIPELINE_MIGRATION_VERSION: &str = "0003_scan_pipeline";
 const SCAN_PIPELINE_MIGRATION_SQL: &str = include_str!("../migrations/0003_scan_pipeline.sql");
+const MEDIA_HEALTH_MIGRATION_VERSION: &str = "0004_media_health";
+const MEDIA_HEALTH_MIGRATION_SQL: &str = include_str!("../migrations/0004_media_health.sql");
+const THUMBNAIL_PINS_MIGRATION_VERSION: &str = "0005_thumbnail_pins";
+const THUMBNAIL_PINS_MIGRATION_SQL: &str = include_str!("../migrations/0005_thumbnail_pins.sql");
+const SOFT_DELETE_MIGRATION_VERSION: &str = "0006_soft_delete";
+const SOFT_DELETE_MIGRATION_SQL: &str = include_str!("../migrations/0006_soft_delete.sql");
+const PLAYBACK_STATS_MIGRATION_VERSION: &str = "0007_playback_stats";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DatabaseLocation {
@@ -81,21 +88,47 @@ impl SqliteDatabase {
             .context("failed to apply app settings migration")?;
         self.apply_migration(SCAN_PIPELINE_MIGRATION_VERSION, SCAN_PIPELINE_MIGRATION_SQL)
             .context("failed to apply scan pipeline migration")?;
+        self.apply_migration(MEDIA_HEALTH_MIGRATION_VERSION, MEDIA_HEALTH_MIGRATION_SQL)
+            .context("failed to apply media health migration")?;
+        self.apply_migration(THUMBNAIL_PINS_MIGRATION_VERSION, THUMBNAIL_PINS_MIGRATION_SQL)
+            .context("failed to apply thumbnail pins migration")?;
+        self.apply_migration(SOFT_DELETE_MIGRATION_VERSION, SOFT_DELETE_MIGRATION_SQL)
+            .context("failed to apply soft delete migration")?;
+        self.apply_playback_stats_migration()
+            .context("failed to apply playback stats migration")?;
 
         Ok(())
     }
 
     fn apply_migration(&self, version: &str, sql: &str) -> anyhow::Result<()> {
-        let already_applied = self
+        let migration_table_exists = self
             .connection
             .query_row(
-                "SELECT 1 FROM schema_migrations WHERE version = ?1",
-                [version],
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'",
+                [],
                 |_| Ok(()),
             )
             .optional()
-            .context("failed to query schema migration")?
+            .context("failed to check schema migrations table")?
             .is_some();
+
+        if !migration_table_exists && version != INITIAL_MIGRATION_VERSION {
+            anyhow::bail!("schema_migrations table is missing before applying migration {version}");
+        }
+
+        let already_applied = if migration_table_exists {
+            self.connection
+                .query_row(
+                    "SELECT 1 FROM schema_migrations WHERE version = ?1",
+                    [version],
+                    |_| Ok(()),
+                )
+                .optional()
+                .context("failed to query schema migration")?
+                .is_some()
+        } else {
+            false
+        };
 
         if already_applied {
             return Ok(());
@@ -104,6 +137,97 @@ impl SqliteDatabase {
         self.connection
             .execute_batch(sql)
             .with_context(|| format!("failed to execute migration {version}"))?;
+        self.connection
+            .execute(
+                "INSERT INTO schema_migrations(version, applied_at_epoch_ms) VALUES (?1, ?2)",
+                (version, now_epoch_ms()?),
+            )
+            .with_context(|| format!("failed to record migration {version}"))?;
+
+        Ok(())
+    }
+
+    fn apply_playback_stats_migration(&self) -> anyhow::Result<()> {
+        if self.has_applied_migration(PLAYBACK_STATS_MIGRATION_VERSION)? {
+            return Ok(());
+        }
+
+        if !self.has_column("assets", "play_count")? {
+            self.connection
+                .execute(
+                    "ALTER TABLE assets ADD COLUMN play_count INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )
+                .context("failed to add assets.play_count column")?;
+        }
+
+        if !self.has_column("assets", "last_played_at_epoch_ms")? {
+            self.connection
+                .execute(
+                    "ALTER TABLE assets ADD COLUMN last_played_at_epoch_ms INTEGER",
+                    [],
+                )
+                .context("failed to add assets.last_played_at_epoch_ms column")?;
+        }
+
+        self.connection
+            .execute(
+                "CREATE INDEX IF NOT EXISTS idx_assets_last_played_at_epoch_ms ON assets(last_played_at_epoch_ms)",
+                [],
+            )
+            .context("failed to create playback stats index")?;
+
+        self.record_migration(PLAYBACK_STATS_MIGRATION_VERSION)
+    }
+
+    fn has_applied_migration(&self, version: &str) -> anyhow::Result<bool> {
+        let migration_table_exists = self
+            .connection
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'",
+                [],
+                |_| Ok(()),
+            )
+            .optional()
+            .context("failed to check schema migrations table")?
+            .is_some();
+
+        if !migration_table_exists {
+            return Ok(false);
+        }
+
+        self.connection
+            .query_row(
+                "SELECT 1 FROM schema_migrations WHERE version = ?1",
+                [version],
+                |_| Ok(()),
+            )
+            .optional()
+            .context("failed to query schema migration")
+            .map(|value| value.is_some())
+    }
+
+    fn has_column(&self, table: &str, column: &str) -> anyhow::Result<bool> {
+        let pragma = format!("PRAGMA table_info({table})");
+        let mut statement = self
+            .connection
+            .prepare(&pragma)
+            .with_context(|| format!("failed to inspect schema for table {table}"))?;
+        let mut rows = statement
+            .query([])
+            .with_context(|| format!("failed to query schema for table {table}"))?;
+
+        while let Some(row) = rows.next().context("failed to read table info row")? {
+            let existing_column: String = row.get("name").context("failed to read column name")?;
+            if existing_column == column {
+                return Ok(true);
+            }
+        }
+
+        Ok(false)
+    }
+
+    fn record_migration(&self, version: &str) -> anyhow::Result<()> {
         self.connection
             .execute(
                 "INSERT INTO schema_migrations(version, applied_at_epoch_ms) VALUES (?1, ?2)",
@@ -209,6 +333,8 @@ fn row_to_asset(row: &Row<'_>, tags: Vec<String>) -> rusqlite::Result<VideoAsset
         review_status: text_to_enum(row.get("review_status")?).map_err(to_sql_err)?,
         retention_class: text_to_enum(row.get("retention_class")?).map_err(to_sql_err)?,
         imported_at_epoch_ms: row.get("imported_at_epoch_ms")?,
+        play_count: row.get("play_count")?,
+        last_played_at_epoch_ms: row.get("last_played_at_epoch_ms")?,
         last_reviewed_at_epoch_ms: row.get("last_reviewed_at_epoch_ms")?,
         metadata_status: text_to_enum(row.get("metadata_status")?).map_err(to_sql_err)?,
         thumbnail_status: text_to_enum(row.get("thumbnail_status")?).map_err(to_sql_err)?,
@@ -219,6 +345,7 @@ fn row_to_asset(row: &Row<'_>, tags: Vec<String>) -> rusqlite::Result<VideoAsset
         tags,
         rating: row.get("rating")?,
         comment: row.get("comment")?,
+        deleted_at_epoch_ms: row.get("deleted_at_epoch_ms")?,
     })
 }
 
@@ -226,6 +353,7 @@ pub trait AssetRepository {
     fn upsert_asset(&self, asset: &VideoAsset) -> anyhow::Result<()>;
     fn get_asset(&self, id: &VideoAssetId) -> anyhow::Result<Option<VideoAsset>>;
     fn list_inbox_assets(&self) -> anyhow::Result<Vec<VideoAsset>>;
+    fn soft_delete_asset(&self, id: &VideoAssetId) -> anyhow::Result<bool>;
 }
 
 pub trait ThumbnailRepository {
@@ -267,11 +395,14 @@ pub trait StorageRepository {
     fn list_watch_folders(&self) -> anyhow::Result<Vec<WatchFolder>>;
     fn save_storage_root(&self, storage_root: &StorageRoot) -> anyhow::Result<()>;
     fn save_watch_folder(&self, watch_folder: &WatchFolder) -> anyhow::Result<()>;
+    fn delete_storage_root(&self, storage_root_id: &StorageRootId) -> anyhow::Result<()>;
+    fn delete_watch_folder(&self, watch_folder_id: &WatchFolderId) -> anyhow::Result<()>;
 }
 
 pub trait PresetRepository {
     fn list_presets(&self) -> anyhow::Result<Vec<OrganizationPreset>>;
     fn save_preset(&self, preset: &OrganizationPreset) -> anyhow::Result<()>;
+    fn delete_preset(&self, preset_id: &OrganizationPresetId) -> anyhow::Result<()>;
 }
 
 pub trait JobRepository {
@@ -349,6 +480,7 @@ fn row_to_thumbnail(row: &Row<'_>) -> rusqlite::Result<ThumbnailArtifact> {
         kind: text_to_enum(row.get("kind")?).map_err(to_sql_err)?,
         time_ms: row.get("time_ms")?,
         source: text_to_enum(row.get("source")?).map_err(to_sql_err)?,
+        pinned: row.get::<_, i64>("pinned").unwrap_or(0) != 0,
         width: row.get("width")?,
         height: row.get("height")?,
         score: row.get("score")?,
@@ -483,6 +615,26 @@ impl StorageRepository for SqliteDatabase {
             .context("failed to save watch folder")?;
         Ok(())
     }
+
+    fn delete_storage_root(&self, storage_root_id: &StorageRootId) -> anyhow::Result<()> {
+        self.connection
+            .execute(
+                "DELETE FROM storage_roots WHERE id = ?1",
+                [storage_root_id.0.clone()],
+            )
+            .context("failed to delete storage root")?;
+        Ok(())
+    }
+
+    fn delete_watch_folder(&self, watch_folder_id: &WatchFolderId) -> anyhow::Result<()> {
+        self.connection
+            .execute(
+                "DELETE FROM watch_folders WHERE id = ?1",
+                [watch_folder_id.0.clone()],
+            )
+            .context("failed to delete watch folder")?;
+        Ok(())
+    }
 }
 
 impl AssetRepository for SqliteDatabase {
@@ -496,15 +648,19 @@ impl AssetRepository for SqliteDatabase {
         tx.execute(
             "INSERT INTO assets (
                 id, area, review_status, retention_class, imported_at_epoch_ms, last_reviewed_at_epoch_ms,
+                play_count, last_played_at_epoch_ms,
                 metadata_status, thumbnail_status, media_health_status, media_health_note,
                 metadata_json, primary_thumbnail_id, rating, comment, created_at_epoch_ms, updated_at_epoch_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                , deleted_at_epoch_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
              ON CONFLICT(id) DO UPDATE SET
                 area = excluded.area,
                 review_status = excluded.review_status,
                 retention_class = excluded.retention_class,
                 imported_at_epoch_ms = excluded.imported_at_epoch_ms,
                 last_reviewed_at_epoch_ms = excluded.last_reviewed_at_epoch_ms,
+                play_count = excluded.play_count,
+                last_played_at_epoch_ms = excluded.last_played_at_epoch_ms,
                 metadata_status = excluded.metadata_status,
                 thumbnail_status = excluded.thumbnail_status,
                 media_health_status = excluded.media_health_status,
@@ -513,6 +669,7 @@ impl AssetRepository for SqliteDatabase {
                 primary_thumbnail_id = excluded.primary_thumbnail_id,
                 rating = excluded.rating,
                 comment = excluded.comment,
+                deleted_at_epoch_ms = excluded.deleted_at_epoch_ms,
                 updated_at_epoch_ms = excluded.updated_at_epoch_ms",
             params![
                 asset.id.0,
@@ -521,6 +678,8 @@ impl AssetRepository for SqliteDatabase {
                 enum_to_text(&asset.retention_class)?,
                 asset.imported_at_epoch_ms,
                 asset.last_reviewed_at_epoch_ms,
+                asset.play_count,
+                asset.last_played_at_epoch_ms,
                 enum_to_text(&asset.metadata_status)?,
                 enum_to_text(&asset.thumbnail_status)?,
                 enum_to_text(&asset.media_health_status)?,
@@ -531,6 +690,7 @@ impl AssetRepository for SqliteDatabase {
                 asset.comment,
                 now,
                 now,
+                asset.deleted_at_epoch_ms,
             ],
         )
         .context("failed to save asset")?;
@@ -569,7 +729,7 @@ impl AssetRepository for SqliteDatabase {
     fn list_inbox_assets(&self) -> anyhow::Result<Vec<VideoAsset>> {
         let mut statement = self
             .connection
-            .prepare("SELECT * FROM assets WHERE area = ?1 ORDER BY imported_at_epoch_ms DESC")
+            .prepare("SELECT * FROM assets WHERE area = ?1 AND deleted_at_epoch_ms IS NULL ORDER BY imported_at_epoch_ms DESC")
             .context("failed to prepare inbox asset query")?;
 
         let rows = statement
@@ -582,6 +742,20 @@ impl AssetRepository for SqliteDatabase {
 
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .context("failed to map inbox assets")
+    }
+
+    fn soft_delete_asset(&self, id: &VideoAssetId) -> anyhow::Result<bool> {
+        let now = now_epoch_ms()?;
+        let affected = self
+            .connection
+            .execute(
+                "UPDATE assets
+                 SET deleted_at_epoch_ms = ?2, updated_at_epoch_ms = ?2
+                 WHERE id = ?1 AND deleted_at_epoch_ms IS NULL",
+                params![id.0, now],
+            )
+            .with_context(|| format!("failed to soft delete asset {}", id.0))?;
+        Ok(affected > 0)
     }
 }
 
@@ -606,9 +780,9 @@ impl ThumbnailRepository for SqliteDatabase {
         for thumbnail in thumbnails {
             tx.execute(
                 "INSERT INTO thumbnails (
-                    id, asset_id, path, kind, time_ms, source, width, height, score,
+                    id, asset_id, path, kind, time_ms, source, pinned, width, height, score,
                     generated_at_epoch_ms, created_at_epoch_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     thumbnail.id,
                     asset_id.0,
@@ -616,6 +790,7 @@ impl ThumbnailRepository for SqliteDatabase {
                     enum_to_text(&thumbnail.kind)?,
                     thumbnail.time_ms,
                     enum_to_text(&thumbnail.source)?,
+                    i64::from(thumbnail.pinned),
                     thumbnail.width,
                     thumbnail.height,
                     thumbnail.score,
@@ -639,14 +814,15 @@ impl ThumbnailRepository for SqliteDatabase {
         self.connection
             .execute(
                 "INSERT INTO thumbnails (
-                    id, asset_id, path, kind, time_ms, source, width, height, score,
+                    id, asset_id, path, kind, time_ms, source, pinned, width, height, score,
                     generated_at_epoch_ms, created_at_epoch_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                  ON CONFLICT(id) DO UPDATE SET
                     path = excluded.path,
                     kind = excluded.kind,
                     time_ms = excluded.time_ms,
                     source = excluded.source,
+                    pinned = excluded.pinned,
                     width = excluded.width,
                     height = excluded.height,
                     score = excluded.score,
@@ -658,6 +834,7 @@ impl ThumbnailRepository for SqliteDatabase {
                     enum_to_text(&thumbnail.kind)?,
                     thumbnail.time_ms,
                     enum_to_text(&thumbnail.source)?,
+                    i64::from(thumbnail.pinned),
                     thumbnail.width,
                     thumbnail.height,
                     thumbnail.score,
@@ -957,6 +1134,16 @@ impl PresetRepository for SqliteDatabase {
             .context("failed to save preset")?;
         Ok(())
     }
+
+    fn delete_preset(&self, preset_id: &OrganizationPresetId) -> anyhow::Result<()> {
+        self.connection
+            .execute(
+                "DELETE FROM organization_presets WHERE id = ?1",
+                [preset_id.0.clone()],
+            )
+            .context("failed to delete preset")?;
+        Ok(())
+    }
 }
 
 impl JobRepository for SqliteDatabase {
@@ -1122,6 +1309,8 @@ mod tests {
             review_status: ReviewStatus::New,
             retention_class: RetentionClass::Normal,
             imported_at_epoch_ms: 10,
+            play_count: 0,
+            last_played_at_epoch_ms: None,
             last_reviewed_at_epoch_ms: None,
             metadata_status: MetadataStatus::Ready,
             thumbnail_status: ThumbnailStatus::Ready,
@@ -1141,6 +1330,7 @@ mod tests {
             tags: vec!["cat".into(), "favorite".into()],
             rating: Some(4),
             comment: Some("keep".into()),
+            deleted_at_epoch_ms: None,
         }
     }
 
@@ -1157,7 +1347,7 @@ mod tests {
             discovered_at_epoch_ms: 10,
             created_at_epoch_ms: 10,
             modified_at_epoch_ms: Some(10),
-            content_signature: Some("12345:10".into()),
+            content_signature: Some("fp1:12345:full:0000000000000000".into()),
             last_seen_scan_session_id: None,
         }
     }
@@ -1175,6 +1365,25 @@ mod tests {
             .optional()?;
 
         assert_eq!(version.as_deref(), Some(INITIAL_MIGRATION_VERSION));
+        Ok(())
+    }
+
+    #[test]
+    fn playback_stats_migration_is_safe_when_columns_already_exist() -> anyhow::Result<()> {
+        let connection = Connection::open_in_memory()?;
+        connection.execute_batch(INITIAL_MIGRATION_SQL)?;
+
+        let db = SqliteDatabase::from_connection(connection)?;
+        let version: Option<String> = db
+            .connection()
+            .query_row(
+                "SELECT version FROM schema_migrations WHERE version = ?1",
+                [PLAYBACK_STATS_MIGRATION_VERSION],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        assert_eq!(version.as_deref(), Some(PLAYBACK_STATS_MIGRATION_VERSION));
         Ok(())
     }
 

@@ -90,7 +90,14 @@ impl FfmpegInspector {
             command.args(["-ss", &format_seconds(position_ms)]);
         }
         command.args(["-i", &request.input_path.to_string_lossy()]);
-        command.args(["-frames:v", "1", "-q:v", "2"]);
+        command.args([
+            "-frames:v",
+            "1",
+            "-threads",
+            "1",
+            "-c:v",
+            "png",
+        ]);
         command.arg(&request.output_path);
         command
     }
@@ -170,7 +177,7 @@ impl FfmpegInspector {
             .enumerate()
             .map(|(index, position_ms)| ThumbnailRequest {
                 input_path: input_path.to_path_buf(),
-                output_path: output_dir.join(format!("scene-{index:02}.jpg")),
+                output_path: output_dir.join(format!("scene-{index:02}.png")),
                 position_ms: Some(position_ms),
             })
             .collect()
@@ -223,6 +230,7 @@ impl MediaInspector for FfmpegInspector {
             kind: ThumbnailKind::Primary,
             time_ms: request.position_ms,
             source: ThumbnailSource::Auto,
+            pinned: false,
             width: None,
             height: None,
             score: None,
@@ -297,6 +305,24 @@ mod tests {
     }
 
     #[test]
+    fn thumbnail_command_uses_png_output() {
+        let inspector = FfmpegInspector::default();
+        let request = ThumbnailRequest {
+            input_path: PathBuf::from("input.mp4"),
+            output_path: PathBuf::from("thumb.png"),
+            position_ms: Some(1500),
+        };
+
+        let command = inspector.ffmpeg_thumbnail_command(&request);
+        let rendered = format!("{command:?}");
+
+        assert!(rendered.contains("-threads"));
+        assert!(rendered.contains("1"));
+        assert!(rendered.contains("-c:v"));
+        assert!(rendered.contains("png"));
+    }
+
+    #[test]
     fn plans_evenly_distributed_scene_thumbnails() {
         let plan = FfmpegInspector::plan_scene_thumbnails(12_000, 4);
         assert_eq!(plan.positions_ms, vec![2400, 4800, 7200, 9600]);
@@ -315,7 +341,7 @@ mod tests {
         assert_eq!(requests[0].position_ms, Some(2500));
         assert_eq!(
             requests[2].output_path,
-            PathBuf::from("thumbs").join("scene-02.jpg")
+            PathBuf::from("thumbs").join("scene-02.png")
         );
     }
 }

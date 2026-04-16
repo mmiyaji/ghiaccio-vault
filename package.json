@@ -3,8 +3,14 @@
   "private": true,
   "packageManager": "pnpm@10.33.0",
   "scripts": {
+    "api:dev": "cargo run -p ghiaccio-api --",
+    "api:sync": "powershell -ExecutionPolicy Bypass -File scripts/sync-runtime.ps1",
+    "api:fixed": "powershell -ExecutionPolicy Bypass -File scripts/start-local-api.ps1",
     "desktop:dev": "pnpm --dir apps/desktop tauri dev",
     "desktop:build": "pnpm --dir apps/desktop tauri build",
-    "desktop:web": "pnpm --dir apps/desktop dev"
+    "desktop:web": "pnpm --dir apps/desktop dev",
+    "web:dev": "pnpm --dir apps/web dev",
+    "web:build": "pnpm --dir apps/web build",
+    "web:fixed": "powershell -ExecutionPolicy Bypass -File scripts/start-web.ps1"
   }
 }
