@@ -24,7 +24,6 @@ const THUMBNAIL_PINS_MIGRATION_SQL: &str = include_str!("../migrations/0005_thum
 const SOFT_DELETE_MIGRATION_VERSION: &str = "0006_soft_delete";
 const SOFT_DELETE_MIGRATION_SQL: &str = include_str!("../migrations/0006_soft_delete.sql");
 const PLAYBACK_STATS_MIGRATION_VERSION: &str = "0007_playback_stats";
-const PLAYBACK_STATS_MIGRATION_SQL: &str = include_str!("../migrations/0007_playback_stats.sql");
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DatabaseLocation {
@@ -95,7 +94,7 @@ impl SqliteDatabase {
             .context("failed to apply thumbnail pins migration")?;
         self.apply_migration(SOFT_DELETE_MIGRATION_VERSION, SOFT_DELETE_MIGRATION_SQL)
             .context("failed to apply soft delete migration")?;
-        self.apply_migration(PLAYBACK_STATS_MIGRATION_VERSION, PLAYBACK_STATS_MIGRATION_SQL)
+        self.apply_playback_stats_migration()
             .context("failed to apply playback stats migration")?;
 
         Ok(())
@@ -138,6 +137,97 @@ impl SqliteDatabase {
         self.connection
             .execute_batch(sql)
             .with_context(|| format!("failed to execute migration {version}"))?;
+        self.connection
+            .execute(
+                "INSERT INTO schema_migrations(version, applied_at_epoch_ms) VALUES (?1, ?2)",
+                (version, now_epoch_ms()?),
+            )
+            .with_context(|| format!("failed to record migration {version}"))?;
+
+        Ok(())
+    }
+
+    fn apply_playback_stats_migration(&self) -> anyhow::Result<()> {
+        if self.has_applied_migration(PLAYBACK_STATS_MIGRATION_VERSION)? {
+            return Ok(());
+        }
+
+        if !self.has_column("assets", "play_count")? {
+            self.connection
+                .execute(
+                    "ALTER TABLE assets ADD COLUMN play_count INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )
+                .context("failed to add assets.play_count column")?;
+        }
+
+        if !self.has_column("assets", "last_played_at_epoch_ms")? {
+            self.connection
+                .execute(
+                    "ALTER TABLE assets ADD COLUMN last_played_at_epoch_ms INTEGER",
+                    [],
+                )
+                .context("failed to add assets.last_played_at_epoch_ms column")?;
+        }
+
+        self.connection
+            .execute(
+                "CREATE INDEX IF NOT EXISTS idx_assets_last_played_at_epoch_ms ON assets(last_played_at_epoch_ms)",
+                [],
+            )
+            .context("failed to create playback stats index")?;
+
+        self.record_migration(PLAYBACK_STATS_MIGRATION_VERSION)
+    }
+
+    fn has_applied_migration(&self, version: &str) -> anyhow::Result<bool> {
+        let migration_table_exists = self
+            .connection
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'",
+                [],
+                |_| Ok(()),
+            )
+            .optional()
+            .context("failed to check schema migrations table")?
+            .is_some();
+
+        if !migration_table_exists {
+            return Ok(false);
+        }
+
+        self.connection
+            .query_row(
+                "SELECT 1 FROM schema_migrations WHERE version = ?1",
+                [version],
+                |_| Ok(()),
+            )
+            .optional()
+            .context("failed to query schema migration")
+            .map(|value| value.is_some())
+    }
+
+    fn has_column(&self, table: &str, column: &str) -> anyhow::Result<bool> {
+        let pragma = format!("PRAGMA table_info({table})");
+        let mut statement = self
+            .connection
+            .prepare(&pragma)
+            .with_context(|| format!("failed to inspect schema for table {table}"))?;
+        let mut rows = statement
+            .query([])
+            .with_context(|| format!("failed to query schema for table {table}"))?;
+
+        while let Some(row) = rows.next().context("failed to read table info row")? {
+            let existing_column: String = row.get("name").context("failed to read column name")?;
+            if existing_column == column {
+                return Ok(true);
+            }
+        }
+
+        Ok(false)
+    }
+
+    fn record_migration(&self, version: &str) -> anyhow::Result<()> {
         self.connection
             .execute(
                 "INSERT INTO schema_migrations(version, applied_at_epoch_ms) VALUES (?1, ?2)",
@@ -1275,6 +1365,25 @@ mod tests {
             .optional()?;
 
         assert_eq!(version.as_deref(), Some(INITIAL_MIGRATION_VERSION));
+        Ok(())
+    }
+
+    #[test]
+    fn playback_stats_migration_is_safe_when_columns_already_exist() -> anyhow::Result<()> {
+        let connection = Connection::open_in_memory()?;
+        connection.execute_batch(INITIAL_MIGRATION_SQL)?;
+
+        let db = SqliteDatabase::from_connection(connection)?;
+        let version: Option<String> = db
+            .connection()
+            .query_row(
+                "SELECT version FROM schema_migrations WHERE version = ?1",
+                [PLAYBACK_STATS_MIGRATION_VERSION],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        assert_eq!(version.as_deref(), Some(PLAYBACK_STATS_MIGRATION_VERSION));
         Ok(())
     }
 
