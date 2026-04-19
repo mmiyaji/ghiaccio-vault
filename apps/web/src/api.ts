@@ -322,8 +322,15 @@ export type TagSuggestionsResponse = {
 }
 
 function resolveApiBaseUrl() {
+  const runtimeConfiguredBaseUrl = (
+    window as typeof window & { __GHIACCIO_API_BASE_URL__?: string }
+  ).__GHIACCIO_API_BASE_URL__?.trim()
   const configuredBaseUrl = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.trim()
   const fallbackPort = (import.meta.env.VITE_API_PORT as string | undefined)?.trim() || '43121'
+
+  if (runtimeConfiguredBaseUrl) {
+    return runtimeConfiguredBaseUrl.replace(/\/$/, '')
+  }
 
   if (!configuredBaseUrl) {
     const currentPort = window.location.port

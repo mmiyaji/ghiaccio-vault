@@ -15,7 +15,7 @@ use axum::{
     body::{to_bytes, Body},
     middleware,
     extract::{Request, State},
-    http::{header, HeaderValue, StatusCode},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::Response,
     routing::any,
     Router,
@@ -74,6 +74,7 @@ fn save_desktop_service_configuration(
     let config = DesktopServiceConfig {
         api_port: input.api_port.clamp(1024, 65535),
         web_port: input.web_port.clamp(1024, 65535),
+        allow_lan_access: input.allow_lan_access,
         auto_launch_at_login: input.auto_launch_at_login,
         start_hidden_on_launch: input.start_hidden_on_launch,
     };
@@ -250,6 +251,7 @@ struct DashboardMediaSummary {
 struct DesktopServiceConfig {
     api_port: u16,
     web_port: u16,
+    allow_lan_access: bool,
     auto_launch_at_login: bool,
     start_hidden_on_launch: bool,
 }
@@ -259,6 +261,7 @@ impl Default for DesktopServiceConfig {
         Self {
             api_port: 43134,
             web_port: 1435,
+            allow_lan_access: false,
             auto_launch_at_login: false,
             start_hidden_on_launch: true,
         }
@@ -277,6 +280,7 @@ struct DesktopServiceStatus {
     web_port: u16,
     web_url: String,
     web_health_ok: bool,
+    allow_lan_access: bool,
     last_error: Option<String>,
     log_path: String,
     binary_path: Option<String>,
@@ -287,7 +291,79 @@ struct DesktopServiceStatus {
 
 #[derive(Clone)]
 struct WebProxyState {
-    upstream_base_url: String,
+    api_port: u16,
+    index_html_path: PathBuf,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct DesktopServiceConfigFile {
+    api_port: u16,
+    web_port: u16,
+    allow_lan_access: bool,
+    auto_launch_at_login: bool,
+    start_hidden_on_launch: bool,
+}
+
+impl Default for DesktopServiceConfigFile {
+    fn default() -> Self {
+        let config = DesktopServiceConfig::default();
+        Self {
+            api_port: config.api_port,
+            web_port: config.web_port,
+            allow_lan_access: config.allow_lan_access,
+            auto_launch_at_login: config.auto_launch_at_login,
+            start_hidden_on_launch: config.start_hidden_on_launch,
+        }
+    }
+}
+
+impl From<DesktopServiceConfigFile> for DesktopServiceConfig {
+    fn from(value: DesktopServiceConfigFile) -> Self {
+        Self {
+            api_port: value.api_port,
+            web_port: value.web_port,
+            allow_lan_access: value.allow_lan_access,
+            auto_launch_at_login: value.auto_launch_at_login,
+            start_hidden_on_launch: value.start_hidden_on_launch,
+        }
+    }
+}
+
+fn desktop_bind_host(config: &DesktopServiceConfig) -> &'static str {
+    if config.allow_lan_access {
+        "0.0.0.0"
+    } else {
+        "127.0.0.1"
+    }
+}
+
+fn desktop_local_url(port: u16) -> String {
+    format!("http://127.0.0.1:{port}")
+}
+
+fn desktop_runtime_api_base_url(state: &WebProxyState, headers: &HeaderMap) -> String {
+    let local_url = desktop_local_url(state.api_port);
+    let Some(host) = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return local_url;
+    };
+
+    let hostname = host
+        .split_once(':')
+        .map(|(name, _)| name)
+        .unwrap_or(host)
+        .trim_matches('[')
+        .trim_matches(']');
+    if hostname.is_empty() {
+        return local_url;
+    }
+
+    format!("http://{hostname}:{}", state.api_port)
 }
 
 #[derive(Debug, Serialize)]
@@ -670,6 +746,15 @@ struct ServiceControllerState {
     quitting: AtomicBool,
 }
 
+struct TrayMenuState {
+    api_status_item: tauri::menu::MenuItem<tauri::Wry>,
+    web_status_item: tauri::menu::MenuItem<tauri::Wry>,
+    open_browser_item: tauri::menu::MenuItem<tauri::Wry>,
+    start_item: tauri::menu::MenuItem<tauri::Wry>,
+    restart_item: tauri::menu::MenuItem<tauri::Wry>,
+    stop_item: tauri::menu::MenuItem<tauri::Wry>,
+}
+
 enum WorkerMode {
     Scan,
     Media,
@@ -826,7 +911,8 @@ fn load_desktop_service_config(app: &tauri::AppHandle) -> Result<DesktopServiceC
     }
     let raw = fs::read_to_string(&path)
         .map_err(|error| format!("failed to read desktop controller settings {}: {error}", path.display()))?;
-    serde_json::from_str(&raw)
+    serde_json::from_str::<DesktopServiceConfigFile>(&raw)
+        .map(Into::into)
         .map_err(|error| format!("failed to parse desktop controller settings {}: {error}", path.display()))
 }
 
@@ -1015,7 +1101,7 @@ async fn proxy_api_request(
         .path_and_query()
         .map(|value| value.as_str())
         .unwrap_or("/");
-    let target_url = format!("{}{}", state.upstream_base_url, path_and_query);
+    let target_url = format!("{}{}", desktop_local_url(state.api_port), path_and_query);
 
     let client = reqwest::Client::builder()
         .build()
@@ -1041,10 +1127,7 @@ async fn proxy_api_request(
 
     let status = upstream_response.status();
     let headers = upstream_response.headers().clone();
-    let bytes = upstream_response
-        .bytes()
-        .await
-        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let response_stream = upstream_response.bytes_stream();
 
     let mut response = Response::builder().status(status);
     if let Some(header_map) = response.headers_mut() {
@@ -1057,8 +1140,55 @@ async fn proxy_api_request(
     }
 
     response
-        .body(Body::from(bytes))
+        .body(Body::from_stream(response_stream))
         .map_err(|_| StatusCode::BAD_GATEWAY)
+}
+
+async fn desktop_runtime_config_js(
+    State(state): State<WebProxyState>,
+    request: Request,
+) -> Result<Response<Body>, StatusCode> {
+    let api_base_url = desktop_runtime_api_base_url(&state, request.headers());
+    let payload = format!(
+        "window.__GHIACCIO_API_BASE_URL__ = {};",
+        serde_json::to_string(&api_base_url).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    );
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/javascript; charset=utf-8")
+        .body(Body::from(payload))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+async fn desktop_index_html(
+    State(state): State<WebProxyState>,
+) -> Result<Response<Body>, StatusCode> {
+    let original = tokio::fs::read_to_string(&state.index_html_path)
+        .await
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+    let injected = if original.contains("/desktop-runtime-config.js") {
+        original
+    } else if let Some(script_index) = original.find("<script type=\"module\"") {
+        let mut html = String::with_capacity(original.len() + 64);
+        html.push_str(&original[..script_index]);
+        html.push_str("    <script src=\"/desktop-runtime-config.js\"></script>\n");
+        html.push_str(&original[script_index..]);
+        html
+    } else if let Some(head_end) = original.find("</head>") {
+        let mut html = String::with_capacity(original.len() + 64);
+        html.push_str(&original[..head_end]);
+        html.push_str("    <script src=\"/desktop-runtime-config.js\"></script>\n");
+        html.push_str(&original[head_end..]);
+        html
+    } else {
+        original
+    };
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .body(Body::from(injected))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 async fn apply_desktop_cache_headers(mut response: Response) -> Response {
@@ -1088,19 +1218,24 @@ fn start_web_server_internal(app: &tauri::AppHandle) -> Result<OperationResult, 
     }
 
     let web_root = resolve_web_dist_path(app)?;
-    let std_listener = TcpListener::bind(("127.0.0.1", config.web_port))
-        .map_err(|error| format!("failed to bind web server on 127.0.0.1:{}: {error}", config.web_port))?;
+    let bind_host = desktop_bind_host(&config);
+    let std_listener = TcpListener::bind((bind_host, config.web_port))
+        .map_err(|error| format!("failed to bind web server on {bind_host}:{}: {error}", config.web_port))?;
     std_listener
         .set_nonblocking(true)
         .map_err(|error| format!("failed to set nonblocking web listener: {error}"))?;
 
     let index_file = web_root.join("index.html");
     let router = Router::new()
+        .route("/", any(desktop_index_html))
+        .route("/index.html", any(desktop_index_html))
+        .route("/desktop-runtime-config.js", any(desktop_runtime_config_js))
         .route("/health", any(proxy_api_request))
         .route("/version", any(proxy_api_request))
         .route("/api/{*path}", any(proxy_api_request))
         .with_state(WebProxyState {
-            upstream_base_url: format!("http://127.0.0.1:{}", config.api_port),
+            api_port: config.api_port,
+            index_html_path: index_file.clone(),
         })
         .fallback_service(
             ServeDir::new(&web_root)
@@ -1137,7 +1272,7 @@ fn start_web_server_internal(app: &tauri::AppHandle) -> Result<OperationResult, 
         app,
         "INFO",
         format!(
-            "Started web server on {} using {}",
+            "Started web server on {} ({bind_host}) using {}",
             config.web_port,
             web_root.display()
         ),
@@ -1209,7 +1344,7 @@ fn current_service_status(app: &tauri::AppHandle) -> Result<DesktopServiceStatus
         .map(|response| response.status().is_success())
         .unwrap_or(false);
     let web_url = format!("http://127.0.0.1:{}", config.web_port);
-    let web_running = state
+    let tracked_web_running = state
         .web_shutdown
         .lock()
         .map_err(|_| "failed to lock web service controller state")?
@@ -1224,6 +1359,7 @@ fn current_service_status(app: &tauri::AppHandle) -> Result<DesktopServiceStatus
     if !running && health_ok {
         running = true;
     }
+    let web_running = tracked_web_running || web_health_ok;
 
     let last_error = state
         .last_error
@@ -1250,6 +1386,7 @@ fn current_service_status(app: &tauri::AppHandle) -> Result<DesktopServiceStatus
         web_port: config.web_port,
         web_url,
         web_health_ok,
+        allow_lan_access: config.allow_lan_access,
         last_error,
         log_path,
         binary_path,
@@ -1276,6 +1413,25 @@ fn emit_service_status(app: &tauri::AppHandle) {
                 )
             };
             let _ = tray.set_tooltip(Some(tooltip));
+        }
+        if let Some(menu) = app.try_state::<TrayMenuState>() {
+            let api_label = if status.running {
+                format!("API: Running on {}", status.api_port)
+            } else {
+                format!("API: Stopped ({})", status.api_port)
+            };
+            let web_label = if status.web_running {
+                format!("Web: Running on {}", status.web_port)
+            } else {
+                format!("Web: Stopped ({})", status.web_port)
+            };
+            let any_running = status.running || status.web_running;
+            let _ = menu.api_status_item.set_text(api_label);
+            let _ = menu.web_status_item.set_text(web_label);
+            let _ = menu.open_browser_item.set_enabled(status.web_running || status.web_health_ok);
+            let _ = menu.start_item.set_enabled(!any_running);
+            let _ = menu.restart_item.set_enabled(any_running);
+            let _ = menu.stop_item.set_enabled(any_running);
         }
     }
 }
@@ -1304,7 +1460,7 @@ fn start_api_service_internal(app: &tauri::AppHandle) -> Result<OperationResult,
     let mut command = Command::new(&api_exe);
     command
         .arg("--host")
-        .arg("127.0.0.1")
+        .arg(desktop_bind_host(&config))
         .arg("--port")
         .arg(config.api_port.to_string())
         .current_dir(working_dir)
@@ -1323,8 +1479,9 @@ fn start_api_service_internal(app: &tauri::AppHandle) -> Result<OperationResult,
         app,
         "INFO",
         format!(
-            "Started API service on {} using {} (pid {pid})",
+            "Started API service on {} ({}) using {} (pid {pid})",
             config.api_port,
+            desktop_bind_host(&config),
             api_exe.display()
         ),
     );
@@ -5839,6 +5996,14 @@ pub fn run() {
                     &quit_item,
                 ],
             )?;
+            app.manage(TrayMenuState {
+                api_status_item,
+                web_status_item,
+                open_browser_item,
+                start_item,
+                restart_item,
+                stop_item,
+            });
 
             let mut tray_builder = tauri::tray::TrayIconBuilder::with_id("service-tray")
                 .menu(&menu)

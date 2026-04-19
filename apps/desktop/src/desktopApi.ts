@@ -116,6 +116,7 @@ type MockState = {
   serviceConfig: {
     apiPort: number
     webPort: number
+    allowLanAccess: boolean
     autoLaunchAtLogin: boolean
     startHiddenOnLaunch: boolean
   }
@@ -356,6 +357,7 @@ function createInitialState(): MockState {
     serviceConfig: {
       apiPort: 43134,
       webPort: 1435,
+      allowLanAccess: false,
       autoLaunchAtLogin: false,
       startHiddenOnLaunch: true,
     },
@@ -380,6 +382,7 @@ function desktopServiceStatusPayload() {
     webPort: mockState.serviceConfig.webPort,
     webUrl: `http://127.0.0.1:${mockState.serviceConfig.webPort}`,
     webHealthOk: mockState.serviceRunning,
+    allowLanAccess: mockState.serviceConfig.allowLanAccess,
     lastError: mockState.serviceLastError,
     logPath: 'mock://desktop-controller.log',
     binaryPath: 'mock://ghiaccio-api.exe',
@@ -392,12 +395,14 @@ function desktopServiceStatusPayload() {
 function saveDesktopServiceConfiguration(input: {
   apiPort?: number
   webPort?: number
+  allowLanAccess?: boolean
   autoLaunchAtLogin?: boolean
   startHiddenOnLaunch?: boolean
 }) {
   mockState.serviceConfig = {
     apiPort: Number(input.apiPort ?? 43134),
     webPort: Number(input.webPort ?? 1435),
+    allowLanAccess: !!input.allowLanAccess,
     autoLaunchAtLogin: !!input.autoLaunchAtLogin,
     startHiddenOnLaunch: input.startHiddenOnLaunch ?? true,
   }

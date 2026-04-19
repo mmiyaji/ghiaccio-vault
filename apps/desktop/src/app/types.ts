@@ -179,6 +179,7 @@ export type JobExecutionResult = { processed: number; succeeded: number; failed:
 export type DesktopServiceConfig = {
   apiPort: number
   webPort: number
+  allowLanAccess: boolean
   autoLaunchAtLogin: boolean
   startHiddenOnLaunch: boolean
 }
@@ -193,6 +194,7 @@ export type DesktopServiceStatus = {
   webPort: number
   webUrl: string
   webHealthOk: boolean
+  allowLanAccess: boolean
   lastError: string | null
   logPath: string
   binaryPath: string | null
@@ -279,6 +281,7 @@ export const initialScanFilterForm: ScanFilterConfig = {
 export const initialDesktopServiceConfig: DesktopServiceConfig = {
   apiPort: 43134,
   webPort: 1435,
+  allowLanAccess: false,
   autoLaunchAtLogin: false,
   startHiddenOnLaunch: true,
 }

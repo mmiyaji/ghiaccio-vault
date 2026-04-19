@@ -53,6 +53,7 @@ export function ServiceSection({
             <strong>API</strong>
             <span>Port: {status?.apiPort ?? config.apiPort}</span>
             <span>URL: {status?.apiUrl ?? `http://127.0.0.1:${config.apiPort}`}</span>
+            <span>Bind: {status?.allowLanAccess ?? config.allowLanAccess ? 'All interfaces (LAN enabled)' : 'Localhost only'}</span>
             {status?.pid ? <span>PID: {status.pid}</span> : null}
             {status?.binaryPath ? <code>{status.binaryPath}</code> : null}
             <strong>Web</strong>
@@ -123,6 +124,19 @@ export function ServiceSection({
           <label className="checkbox-row">
             <input
               type="checkbox"
+              checked={config.allowLanAccess}
+              onChange={(event) =>
+                onConfigChange({
+                  ...config,
+                  allowLanAccess: event.target.checked,
+                })
+              }
+            />
+            <span>Allow access from other devices on the same LAN</span>
+          </label>
+          <label className="checkbox-row">
+            <input
+              type="checkbox"
               checked={config.autoLaunchAtLogin}
               onChange={(event) =>
                 onConfigChange({
@@ -147,6 +161,9 @@ export function ServiceSection({
             <span>Start hidden in the tray</span>
           </label>
         </div>
+        <p className="section-copy">
+          When LAN access is enabled, other devices can open this PC&apos;s IP address or hostname with the configured ports.
+        </p>
         <div className="sidebar-actions">
           <button type="button" className="button primary" onClick={onSave} disabled={submitting}>
             Save settings
