@@ -2,7 +2,12 @@
 
 Windows-first video vault and organizer for large local / NAS-backed libraries.
 
-The product is now organized around a local API server plus a web client. The desktop shell still exists, but current development is centered on `crates/api` and `apps/web`.
+The product is organized around a local API server plus a web client. The desktop app now has two roles:
+
+- development-time Tauri shell
+- packaged desktop controller with tray menu, API child process management, and bundled browser UI hosting
+
+Current feature work is still centered on `crates/api` and `apps/web`.
 
 ## Handoff
 
@@ -43,19 +48,20 @@ Current runtime relationship:
                                                local disks / NAS
 ```
 
-Desktop shell relationship:
+Desktop controller relationship:
 
 ```text
-+-------------------+       hosts / launches       +-------------------+
-| apps/desktop      | ---------------------------> | apps/web build     |
-| Tauri shell       |                              | UI bundle          |
++-------------------+       hosts static UI        +-------------------+
+| apps/desktop      | ---------------------------> | apps/web build    |
+| Tauri controller  |                              | bundled dist      |
 +-------------------+                              +-------------------+
-          |
-          | talks to
-          v
-+-------------------+
-| crates/api        |
-+-------------------+
+          |                                                  |
+          | launches / proxies                               |
+          v                                                  v
+  +-------------------+                           http://127.0.0.1:<webPort>
+  | ghiaccio-api.exe  | <------------------------------- browser / webview
+  | local child proc  |
+  +-------------------+
 ```
 
 ### App responsibilities
@@ -68,8 +74,9 @@ Desktop shell relationship:
   - Application authority
   - Reads/writes SQLite, validates actions, serves thumbnails/video, coordinates heavy work
 - `apps/desktop`
-  - Optional Tauri shell around the web UI
-  - Useful when native windowing is needed, but not the primary target right now
+  - Tauri desktop app
+  - In development: optional shell around the UI
+  - In packaged builds: local controller with tray icon, service lifecycle, and bundled browser UI host
 - `crates/db`
   - SQLite schema, migrations, repositories
 - `crates/media`
@@ -145,7 +152,7 @@ pnpm.cmd web:dev
 
 ### Desktop shell mode
 
-Desktop exists, but is not the primary workflow right now.
+Desktop exists, but is not the primary workflow for feature development.
 
 ```powershell
 pnpm.cmd desktop:fixed
@@ -159,10 +166,17 @@ Tauri dev mode:
 pnpm.cmd desktop:dev
 ```
 
-Packaged desktop build:
+Packaged desktop installer build:
 
 ```powershell
 pnpm.cmd desktop:build
+```
+
+Equivalent explicit commands:
+
+```powershell
+pnpm.cmd desktop:bundle-resources
+pnpm.cmd desktop:installer
 ```
 
 ## Fixed runtime workflow on Windows
@@ -200,6 +214,38 @@ Related scripts:
 - [C:\Users\mail\Documents\git\ghiaccio-vault\scripts\start-local-api.ps1](C:\Users\mail\Documents\git\ghiaccio-vault\scripts\start-local-api.ps1)
 - [C:\Users\mail\Documents\git\ghiaccio-vault\scripts\start-desktop-shell.ps1](C:\Users\mail\Documents\git\ghiaccio-vault\scripts\start-desktop-shell.ps1)
 - [C:\Users\mail\Documents\git\ghiaccio-vault\scripts\start-web.ps1](C:\Users\mail\Documents\git\ghiaccio-vault\scripts\start-web.ps1)
+- [C:\Users\mail\Documents\git\ghiaccio-vault\scripts\prepare-desktop-bundle-resources.ps1](C:\Users\mail\Documents\git\ghiaccio-vault\scripts\prepare-desktop-bundle-resources.ps1)
+
+## Build and maintenance scripts
+
+Primary package scripts:
+
+- `api:fixed`
+  - sync `run\` binaries and start the fixed-path API on `43124`
+- `web:fixed`
+  - start the local Vite web server on `1425`
+- `stack:status`
+  - show API / web dev stack status
+- `stack:stop`
+  - stop API / web dev stack
+- `desktop:fixed`
+  - sync `run\` binaries and start the fixed desktop shell from `run\ghiaccio-desktop.exe`
+- `desktop:status`
+  - show desktop shell process status
+- `desktop:stop`
+  - stop desktop shell processes
+- `desktop:bundle-resources`
+  - rebuild `apps/web` and refresh `apps/desktop/src-tauri/bundle-resources`
+- `desktop:build`
+  - create MSI and NSIS installers
+- `desktop:installer`
+  - alias for `desktop:build`
+
+Desktop build notes:
+
+- `desktop:build` now depends on a fresh `apps/web` production build
+- bundled web assets are staged under `apps/desktop/src-tauri/bundle-resources/`
+- that staging directory is generated and ignored by git
 
 ## Running on another machine
 
@@ -228,26 +274,34 @@ Suggested setup:
 3. Start the API
 4. Serve the web UI and point it at that API
 
-### Option 2: Desktop shell
+### Option 2: Desktop controller installer
 
-Use this if the target machine should launch a native desktop window.
+Use this if the target machine should run the packaged controller with tray management and bundled browser UI.
 
 Required runtime pieces:
 
-- `run\ghiaccio-desktop.exe`
-- `run\ghiaccio-api.exe`
+- installed desktop app from one of:
+  - [C:\Users\mail\Documents\git\ghiaccio-vault\target\release\bundle\msi\Ghiaccio Vault_0.1.0_x64_en-US.msi](C:\Users\mail\Documents\git\ghiaccio-vault\target\release\bundle\msi\Ghiaccio Vault_0.1.0_x64_en-US.msi)
+  - [C:\Users\mail\Documents\git\ghiaccio-vault\target\release\bundle\nsis\Ghiaccio Vault_0.1.0_x64-setup.exe](C:\Users\mail\Documents\git\ghiaccio-vault\target\release\bundle\nsis\Ghiaccio Vault_0.1.0_x64-setup.exe)
 
 Notes:
 
-- the desktop shell talks to the local API, so `ghiaccio-api.exe` is still required
-- the desktop frontend is bundled into the desktop executable during the Tauri build
+- the installer includes the controller app plus bundled resources
+- bundled resources include:
+  - `ghiaccio-api.exe`
+  - `apps/web` production dist
+- default packaged ports are:
+  - API: `43134`
+  - browser UI: `1435`
+- the controller tray can start, stop, and restart both services
 - on Windows, WebView2 runtime must be available
 
 Suggested setup:
 
-1. Copy both `run\ghiaccio-desktop.exe` and `run\ghiaccio-api.exe` to the target machine
-2. Start `ghiaccio-api.exe`
-3. Start `ghiaccio-desktop.exe`
+1. Install the MSI or NSIS package
+2. Launch the desktop app
+3. Use tray `Start services`
+4. Open the browser UI from tray or the Service screen
 
 ### Media tool requirements
 
@@ -284,7 +338,7 @@ That profile contains:
 If the question is strictly "which executables are needed", the answer is:
 
 - browser mode: `ghiaccio-api.exe`
-- desktop mode: `ghiaccio-api.exe` and `ghiaccio-desktop.exe`
+- packaged desktop mode: the installed `ghiaccio-desktop.exe` plus its bundled `ghiaccio-api.exe`
 
 The browser client itself is not currently packaged as a separate `.exe`.
 
@@ -348,7 +402,9 @@ Useful package scripts from [C:\Users\mail\Documents\git\ghiaccio-vault\package.
 - `api:dev`
 - `api:sync`
 - `api:fixed`
+- `desktop:bundle-resources`
 - `desktop:fixed`
+- `desktop:installer`
 - `desktop:status`
 - `desktop:stop`
 - `stack:status`

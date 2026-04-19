@@ -135,6 +135,13 @@ const INBOX_VIEW_OPTIONS_KEY = 'ghiaccio-inbox-view-options'
 const REVIEW_VIEW_OPTIONS_KEY = 'ghiaccio-review-view-options'
 const INBOX_PAGE_SIZE_KEY = 'ghiaccio-inbox-page-size'
 const REVIEW_PAGE_SIZE_KEY = 'ghiaccio-review-page-size'
+const INBOX_THUMBNAIL_SIZE_KEY = 'ghiaccio-inbox-thumbnail-size'
+const MIN_INBOX_THUMBNAIL_SIZE = 72
+const MAX_INBOX_THUMBNAIL_SIZE = 132
+
+function clampInboxThumbnailSize(value: number) {
+  return Math.max(MIN_INBOX_THUMBNAIL_SIZE, Math.min(MAX_INBOX_THUMBNAIL_SIZE, Math.round(value)))
+}
 
 function defaultAssetListViewOptions(): AssetListViewOptions {
   return {
@@ -1174,6 +1181,9 @@ export function App() {
   const [isReviewViewOptionsOpen, setIsReviewViewOptionsOpen] = useState(false)
   const [inboxViewMode, setInboxViewMode] = useState<AssetViewMode>('list')
   const [reviewViewMode, setReviewViewMode] = useState<AssetViewMode>('list')
+  const [inboxThumbnailSize, setInboxThumbnailSize] = useState(() =>
+    clampInboxThumbnailSize(loadSessionNumber(INBOX_THUMBNAIL_SIZE_KEY, 84)),
+  )
   const [inboxRandomNonce, setInboxRandomNonce] = useState(() =>
     loadSessionJson(INBOX_VIEW_OPTIONS_KEY, defaultAssetListViewOptions()).sort === 'random' ? nextRandomSeed() : 0,
   )
@@ -1843,6 +1853,21 @@ export function App() {
   const activeProfile =
     state.profiles?.profiles.find((profile) => profile.id === activeProfileId) ?? null
   const inputRoots = (state.storage?.storageRoots ?? []).filter((root) => root.role === 'InboxSource')
+  const inboxCompactThumbHeight = Math.round((inboxThumbnailSize * 52) / 84)
+  const inboxRegularThumbWidth = Math.round((inboxThumbnailSize * 92) / 84)
+  const inboxRegularThumbHeight = Math.round((inboxThumbnailSize * 56) / 84)
+  const inboxThumbStackStep = Math.round((inboxThumbnailSize * 24) / 84)
+  const inboxListThumbWidth = inboxThumbnailSize + inboxThumbStackStep * 5 + 16
+  const inboxGridMinWidth = Math.max(220, Math.round((240 * inboxThumbnailSize) / 84))
+  const inboxAssetListStyle = {
+    '--asset-thumb-width': `${inboxRegularThumbWidth}px`,
+    '--asset-thumb-height': `${inboxRegularThumbHeight}px`,
+    '--asset-thumb-compact-width': `${inboxThumbnailSize}px`,
+    '--asset-thumb-compact-height': `${inboxCompactThumbHeight}px`,
+    '--asset-list-thumb-column-width': `${inboxListThumbWidth}px`,
+    '--asset-thumb-stack-step': `${inboxThumbStackStep}px`,
+    '--asset-grid-min-width': `${inboxGridMinWidth}px`,
+  } as CSSProperties
   const activeFolderSelectionCount = includeRootSelection ? 1 : folderSelection.size
   const scanStatus = state.dashboard?.scanSummary.status ?? 'Idle'
   const isScanRunning = scanStatus === 'Running'
@@ -1904,6 +1929,10 @@ export function App() {
   useEffect(() => {
     window.sessionStorage.setItem(INBOX_PAGE_SIZE_KEY, String(state.inbox.limit))
   }, [state.inbox.limit])
+
+  useEffect(() => {
+    window.sessionStorage.setItem(INBOX_THUMBNAIL_SIZE_KEY, String(inboxThumbnailSize))
+  }, [inboxThumbnailSize])
 
   useEffect(() => {
     window.sessionStorage.setItem(REVIEW_PAGE_SIZE_KEY, String(state.review.limit))
@@ -4023,6 +4052,19 @@ export function App() {
                       </span>
                       <span>{inboxViewOptions.sort === 'random' ? 'Refresh random' : 'Random'}</span>
                     </button>
+                    <label className="thumbnail-size-control" title={`Thumbnail size: ${inboxThumbnailSize}px`}>
+                      <span className="thumbnail-size-control__label">Thumbs</span>
+                      <input
+                        type="range"
+                        min={MIN_INBOX_THUMBNAIL_SIZE}
+                        max={MAX_INBOX_THUMBNAIL_SIZE}
+                        step={4}
+                        value={inboxThumbnailSize}
+                        onChange={(event) => setInboxThumbnailSize(clampInboxThumbnailSize(Number(event.target.value)))}
+                        aria-label="Inbox thumbnail size"
+                      />
+                      <span className="thumbnail-size-control__value">{inboxThumbnailSize}</span>
+                    </label>
                   </div>
                   <div className="toolbar-group toolbar-group--tight">
                     <span className="toolbar-group__label">Selection</span>
@@ -4151,8 +4193,8 @@ export function App() {
                 className={`split-view split-view--drawer ${isInboxDetailOpen ? '' : 'split-view--drawer-closed'}`}
                 style={
                   isInboxDetailOpen
-                    ? ({ '--detail-pane-width': `${inboxDetailWidth}px` } as CSSProperties)
-                    : undefined
+                    ? ({ ...inboxAssetListStyle, '--detail-pane-width': `${inboxDetailWidth}px` } as CSSProperties)
+                    : inboxAssetListStyle
                 }
               >
               <div
@@ -4160,7 +4202,11 @@ export function App() {
                 className={`asset-list asset-list--${inboxViewMode}`}
                 tabIndex={0}
                 onKeyDown={handleInboxListKeyDown}
-                style={isInboxDetailOpen && inboxListHeight ? { height: `${inboxListHeight}px` } : undefined}
+                style={
+                  isInboxDetailOpen && inboxListHeight
+                    ? ({ ...inboxAssetListStyle, height: `${inboxListHeight}px` } as CSSProperties)
+                    : inboxAssetListStyle
+                }
               >
                   {state.inbox.assets.map((asset) => (
                     <AssetRow
