@@ -2,11 +2,24 @@
 use std::env;
 use std::fs;
 use std::io::{self, Read, Seek};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
 
+use axum::{
+    body::{to_bytes, Body},
+    middleware,
+    extract::{Request, State},
+    http::{header, HeaderValue, StatusCode},
+    response::Response,
+    routing::any,
+    Router,
+};
 use chrono::{Local, TimeZone};
 use ghiaccio_core::domain::{
     AssetArea, AssetInstance, AssetInstanceId, AssetInstanceKind, AssetInstanceStatus,
@@ -29,14 +42,124 @@ use ghiaccio_organizer::{plan_destination_relative_path, plan_organization};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tauri::Manager;
+use tauri::Emitter;
+use tower_http::services::{ServeDir, ServeFile};
 use zip::ZipArchive;
 
 const FFMPEG_RELEASE_API_URL: &str = "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/latest";
 const FFMPEG_USER_AGENT: &str = "ghiaccio-vault/0.1";
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[tauri::command]
 fn app_summary() -> String {
     format!("Desktop shell is ready. First area: {:?}", AssetArea::Inbox)
+}
+
+#[tauri::command]
+fn desktop_service_configuration(app: tauri::AppHandle) -> Result<DesktopServiceConfig, String> {
+    load_desktop_service_config(&app)
+}
+
+#[tauri::command]
+fn desktop_service_status(app: tauri::AppHandle) -> Result<DesktopServiceStatus, String> {
+    current_service_status(&app)
+}
+
+#[tauri::command]
+fn save_desktop_service_configuration(
+    app: tauri::AppHandle,
+    input: DesktopServiceConfig,
+) -> Result<OperationResult, String> {
+    let config = DesktopServiceConfig {
+        api_port: input.api_port.clamp(1024, 65535),
+        web_port: input.web_port.clamp(1024, 65535),
+        auto_launch_at_login: input.auto_launch_at_login,
+        start_hidden_on_launch: input.start_hidden_on_launch,
+    };
+    save_desktop_service_config_to_disk(&app, &config)?;
+    set_windows_auto_launch(config.auto_launch_at_login, config.start_hidden_on_launch)?;
+    emit_service_status(&app);
+    Ok(OperationResult {
+        message: "Saved desktop controller settings".into(),
+    })
+}
+
+#[tauri::command]
+fn start_desktop_service(app: tauri::AppHandle) -> Result<OperationResult, String> {
+    let api_result = match start_api_service_internal(&app) {
+        Ok(result) => result,
+        Err(error) => {
+            set_last_controller_error(&app, &error);
+            return Err(error);
+        }
+    };
+    let web_result = match start_web_server_internal(&app) {
+        Ok(result) => result,
+        Err(error) => {
+            set_last_controller_error(&app, &error);
+            let _ = stop_api_service_internal(&app);
+            return Err(error);
+        }
+    };
+    Ok(OperationResult {
+        message: format!("{}; {}", api_result.message, web_result.message),
+    })
+}
+
+#[tauri::command]
+fn stop_desktop_service(app: tauri::AppHandle) -> Result<OperationResult, String> {
+    let api_result = stop_api_service_internal(&app).map_err(|error| {
+        set_last_controller_error(&app, &error);
+        error
+    })?;
+    let web_result = stop_web_server_internal(&app).map_err(|error| {
+        set_last_controller_error(&app, &error);
+        error
+    })?;
+    Ok(OperationResult {
+        message: format!("{}; {}", api_result.message, web_result.message),
+    })
+}
+
+#[tauri::command]
+fn restart_desktop_service(app: tauri::AppHandle) -> Result<OperationResult, String> {
+    let _ = stop_api_service_internal(&app);
+    let _ = stop_web_server_internal(&app);
+    let api_result = start_api_service_internal(&app).map_err(|error| {
+        set_last_controller_error(&app, &error);
+        error
+    })?;
+    let web_result = start_web_server_internal(&app).map_err(|error| {
+        set_last_controller_error(&app, &error);
+        error
+    })?;
+    Ok(OperationResult {
+        message: format!("{}; {}", api_result.message, web_result.message),
+    })
+}
+
+#[tauri::command]
+fn open_desktop_service_browser(app: tauri::AppHandle) -> Result<OperationResult, String> {
+    let config = load_desktop_service_config(&app)?;
+    let url = format!("http://127.0.0.1:{}", config.web_port);
+    if cfg!(target_os = "windows") {
+        let mut command = Command::new("cmd");
+        command.args(["/C", "start", "", &url]);
+        hide_command_window(&mut command);
+        command.spawn().map_err(|error| {
+            let message = format!("failed to open browser: {error}");
+            set_last_controller_error(&app, &message);
+            message
+        })?;
+    } else {
+        return Err("open browser is currently implemented for Windows only".into());
+    }
+
+    append_controller_log(&app, "INFO", format!("Opened browser at {url}"));
+    Ok(OperationResult {
+        message: format!("Opened browser at {url}"),
+    })
 }
 
 #[derive(Debug, Serialize)]
@@ -120,6 +243,51 @@ struct DashboardMediaSummary {
     failed: usize,
     succeeded: usize,
     estimated_remaining_seconds: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DesktopServiceConfig {
+    api_port: u16,
+    web_port: u16,
+    auto_launch_at_login: bool,
+    start_hidden_on_launch: bool,
+}
+
+impl Default for DesktopServiceConfig {
+    fn default() -> Self {
+        Self {
+            api_port: 43134,
+            web_port: 1435,
+            auto_launch_at_login: false,
+            start_hidden_on_launch: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DesktopServiceStatus {
+    running: bool,
+    pid: Option<u32>,
+    api_port: u16,
+    api_url: String,
+    health_ok: bool,
+    web_running: bool,
+    web_port: u16,
+    web_url: String,
+    web_health_ok: bool,
+    last_error: Option<String>,
+    log_path: String,
+    binary_path: Option<String>,
+    web_root_path: Option<String>,
+    auto_launch_at_login: bool,
+    start_hidden_on_launch: bool,
+}
+
+#[derive(Clone)]
+struct WebProxyState {
+    upstream_base_url: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -494,6 +662,14 @@ struct DownloadState {
     media_queue_active: AtomicBool,
 }
 
+#[derive(Default)]
+struct ServiceControllerState {
+    child: Mutex<Option<std::process::Child>>,
+    web_shutdown: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    last_error: Mutex<Option<String>>,
+    quitting: AtomicBool,
+}
+
 enum WorkerMode {
     Scan,
     Media,
@@ -582,6 +758,604 @@ fn parse_worker_mode_args() -> Result<Option<(WorkerMode, PathBuf)>, String> {
         (Some(_), None) => Err("missing --app-data-dir for worker mode".into()),
         (None, Some(_)) => Err("missing --worker-mode".into()),
     }
+}
+
+fn should_start_hidden() -> bool {
+    env::args().any(|arg| arg == "--start-hidden")
+}
+
+fn controller_settings_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let app_data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| format!("failed to resolve app data dir: {error}"))?;
+    fs::create_dir_all(&app_data_dir)
+        .map_err(|error| format!("failed to create app data dir {}: {error}", app_data_dir.display()))?;
+    Ok(app_data_dir.join("desktop-controller.json"))
+}
+
+fn controller_log_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let app_data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| format!("failed to resolve app data dir: {error}"))?;
+    fs::create_dir_all(&app_data_dir)
+        .map_err(|error| format!("failed to create app data dir {}: {error}", app_data_dir.display()))?;
+    Ok(app_data_dir.join("desktop-controller.log"))
+}
+
+fn append_controller_log(app: &tauri::AppHandle, level: &str, message: impl AsRef<str>) {
+    let Ok(path) = controller_log_path(app) else {
+        return;
+    };
+    let timestamp = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let line = format!("[{timestamp}] [{level}] {}\n", message.as_ref());
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, line.as_bytes()));
+}
+
+fn set_last_controller_error(app: &tauri::AppHandle, message: impl Into<String>) {
+    let message = message.into();
+    if let Ok(mut guard) = app.state::<ServiceControllerState>().last_error.lock() {
+        *guard = Some(message.clone());
+    }
+    append_controller_log(app, "ERROR", &message);
+}
+
+fn clear_last_controller_error(app: &tauri::AppHandle) {
+    if let Ok(mut guard) = app.state::<ServiceControllerState>().last_error.lock() {
+        *guard = None;
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn hide_command_window(command: &mut Command) {
+    command.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(target_os = "windows"))]
+fn hide_command_window(_command: &mut Command) {}
+
+fn load_desktop_service_config(app: &tauri::AppHandle) -> Result<DesktopServiceConfig, String> {
+    let path = controller_settings_path(app)?;
+    if !path.exists() {
+        return Ok(DesktopServiceConfig::default());
+    }
+    let raw = fs::read_to_string(&path)
+        .map_err(|error| format!("failed to read desktop controller settings {}: {error}", path.display()))?;
+    serde_json::from_str(&raw)
+        .map_err(|error| format!("failed to parse desktop controller settings {}: {error}", path.display()))
+}
+
+fn save_desktop_service_config_to_disk(
+    app: &tauri::AppHandle,
+    config: &DesktopServiceConfig,
+) -> Result<(), String> {
+    let path = controller_settings_path(app)?;
+    let payload = serde_json::to_string_pretty(config)
+        .map_err(|error| format!("failed to serialize desktop controller settings: {error}"))?;
+    fs::write(&path, payload)
+        .map_err(|error| format!("failed to write desktop controller settings {}: {error}", path.display()))
+}
+
+fn current_desktop_command(enable_hidden_flag: bool) -> Result<String, String> {
+    let exe = env::current_exe().map_err(|error| format!("failed to resolve current exe: {error}"))?;
+    let mut command = format!("\"{}\"", exe.display());
+    if enable_hidden_flag {
+        command.push_str(" --start-hidden");
+    }
+    Ok(command)
+}
+
+fn set_windows_auto_launch(enable: bool, start_hidden: bool) -> Result<(), String> {
+    if !cfg!(target_os = "windows") {
+        return Ok(());
+    }
+
+    let value_name = "GhiaccioVaultController";
+    if enable {
+        let value = current_desktop_command(start_hidden)?;
+        let status = Command::new("reg")
+            .args([
+                "add",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                value_name,
+                "/t",
+                "REG_SZ",
+                "/d",
+                &value,
+                "/f",
+            ])
+            .status()
+            .map_err(|error| format!("failed to configure Windows auto launch: {error}"))?;
+        if !status.success() {
+            return Err("failed to configure Windows auto launch".into());
+        }
+    } else {
+        let status = Command::new("reg")
+            .args([
+                "delete",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                value_name,
+                "/f",
+            ])
+            .status()
+            .map_err(|error| format!("failed to remove Windows auto launch: {error}"))?;
+        if !status.success() {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+fn resolve_api_executable_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let mut candidates = Vec::<PathBuf>::new();
+    if let Ok(current_exe) = env::current_exe() {
+        if let Some(dir) = current_exe.parent() {
+            candidates.push(dir.join("ghiaccio-api.exe"));
+            candidates.push(dir.join("resources").join("ghiaccio-api.exe"));
+        }
+    }
+    if let Ok(resource_dir) = app.path().resource_dir() {
+        candidates.push(
+            resource_dir
+                .join("bundle-resources")
+                .join("api")
+                .join("ghiaccio-api.exe"),
+        );
+        candidates.push(resource_dir.join("ghiaccio-api.exe"));
+    }
+    if let Ok(current_dir) = env::current_dir() {
+        candidates.push(current_dir.join("run").join("ghiaccio-api.exe"));
+        candidates.push(current_dir.join("ghiaccio-api.exe"));
+    }
+
+    candidates
+        .into_iter()
+        .find(|candidate| candidate.exists())
+        .or_else(|| {
+            app.path()
+                .resource_dir()
+                .ok()
+                .and_then(|resource_dir| find_file_recursively(&resource_dir, "ghiaccio-api.exe", 6))
+        })
+        .ok_or_else(|| "failed to locate ghiaccio-api.exe for desktop controller".to_string())
+}
+
+fn resolve_web_dist_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let mut candidates = Vec::<PathBuf>::new();
+    if let Ok(current_dir) = env::current_dir() {
+        candidates.push(current_dir.join("apps").join("web").join("dist"));
+        candidates.push(current_dir.join("dist"));
+    }
+    if let Ok(resource_dir) = app.path().resource_dir() {
+        candidates.push(
+            resource_dir
+                .join("bundle-resources")
+                .join("web")
+                .join("dist"),
+        );
+        candidates.push(resource_dir.join("dist"));
+        candidates.push(resource_dir.join("resources").join("dist"));
+    }
+    if let Ok(current_exe) = env::current_exe() {
+        if let Some(dir) = current_exe.parent() {
+            candidates.push(dir.join("resources").join("dist"));
+            candidates.push(dir.join("dist"));
+        }
+    }
+
+    candidates
+        .into_iter()
+        .find(|candidate| candidate.join("index.html").exists())
+        .or_else(|| {
+            app.path()
+                .resource_dir()
+                .ok()
+                .and_then(|resource_dir| find_directory_with_file_recursively(&resource_dir, "index.html", 6))
+        })
+        .ok_or_else(|| "failed to locate bundled web dist for desktop controller".to_string())
+}
+
+fn find_file_recursively(root: &Path, file_name: &str, depth: usize) -> Option<PathBuf> {
+    if depth == 0 {
+        return None;
+    }
+    let entries = fs::read_dir(root).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file()
+            && path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case(file_name))
+        {
+            return Some(path);
+        }
+        if path.is_dir() {
+            if let Some(found) = find_file_recursively(&path, file_name, depth - 1) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn find_directory_with_file_recursively(root: &Path, file_name: &str, depth: usize) -> Option<PathBuf> {
+    if depth == 0 {
+        return None;
+    }
+    if root.join(file_name).exists() {
+        return Some(root.to_path_buf());
+    }
+    let entries = fs::read_dir(root).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(found) = find_directory_with_file_recursively(&path, file_name, depth - 1) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+async fn proxy_api_request(
+    State(state): State<WebProxyState>,
+    request: Request<Body>,
+) -> Result<Response<Body>, StatusCode> {
+    let (parts, body) = request.into_parts();
+    let path_and_query = parts
+        .uri
+        .path_and_query()
+        .map(|value| value.as_str())
+        .unwrap_or("/");
+    let target_url = format!("{}{}", state.upstream_base_url, path_and_query);
+
+    let client = reqwest::Client::builder()
+        .build()
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let method = reqwest::Method::from_bytes(parts.method.as_str().as_bytes())
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let body_bytes = to_bytes(body, usize::MAX)
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+
+    let mut upstream = client.request(method, target_url);
+    for (name, value) in parts.headers.iter() {
+        if name.as_str().eq_ignore_ascii_case("host") {
+            continue;
+        }
+        upstream = upstream.header(name, value);
+    }
+    let upstream_response = upstream
+        .body(body_bytes)
+        .send()
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+
+    let status = upstream_response.status();
+    let headers = upstream_response.headers().clone();
+    let bytes = upstream_response
+        .bytes()
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+
+    let mut response = Response::builder().status(status);
+    if let Some(header_map) = response.headers_mut() {
+        for (name, value) in headers.iter() {
+            if name.as_str().eq_ignore_ascii_case("transfer-encoding") {
+                continue;
+            }
+            header_map.insert(name, value.clone());
+        }
+    }
+
+    response
+        .body(Body::from(bytes))
+        .map_err(|_| StatusCode::BAD_GATEWAY)
+}
+
+async fn apply_desktop_cache_headers(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store, no-cache, must-revalidate, max-age=0"),
+    );
+    headers.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    headers.insert(header::EXPIRES, HeaderValue::from_static("0"));
+    response
+}
+
+fn start_web_server_internal(app: &tauri::AppHandle) -> Result<OperationResult, String> {
+    let config = load_desktop_service_config(app)?;
+    let state = app.state::<ServiceControllerState>();
+
+    if state
+        .web_shutdown
+        .lock()
+        .map_err(|_| "failed to lock web service controller state")?
+        .is_some()
+    {
+        return Ok(OperationResult {
+            message: format!("Web server already running on port {}", config.web_port),
+        });
+    }
+
+    let web_root = resolve_web_dist_path(app)?;
+    let std_listener = TcpListener::bind(("127.0.0.1", config.web_port))
+        .map_err(|error| format!("failed to bind web server on 127.0.0.1:{}: {error}", config.web_port))?;
+    std_listener
+        .set_nonblocking(true)
+        .map_err(|error| format!("failed to set nonblocking web listener: {error}"))?;
+
+    let index_file = web_root.join("index.html");
+    let router = Router::new()
+        .route("/health", any(proxy_api_request))
+        .route("/version", any(proxy_api_request))
+        .route("/api/{*path}", any(proxy_api_request))
+        .with_state(WebProxyState {
+            upstream_base_url: format!("http://127.0.0.1:{}", config.api_port),
+        })
+        .fallback_service(
+            ServeDir::new(&web_root)
+                .not_found_service(ServeFile::new(index_file)),
+        )
+        .layer(middleware::map_response(apply_desktop_cache_headers));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let listener = match tokio::net::TcpListener::from_std(std_listener) {
+            Ok(listener) => listener,
+            Err(error) => {
+                append_controller_log(
+                    &app_handle,
+                    "ERROR",
+                    format!("failed to create web listener inside runtime: {error}"),
+                );
+                return;
+            }
+        };
+        let _ = axum::serve(listener, router)
+            .with_graceful_shutdown(async {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+        emit_service_status(&app_handle);
+    });
+
+    *state
+        .web_shutdown
+        .lock()
+        .map_err(|_| "failed to lock web service controller state")? = Some(shutdown_tx);
+    append_controller_log(
+        app,
+        "INFO",
+        format!(
+            "Started web server on {} using {}",
+            config.web_port,
+            web_root.display()
+        ),
+    );
+    emit_service_status(app);
+    Ok(OperationResult {
+        message: format!("Started web server on port {}", config.web_port),
+    })
+}
+
+fn stop_web_server_internal(app: &tauri::AppHandle) -> Result<OperationResult, String> {
+    let state = app.state::<ServiceControllerState>();
+    let mut guard = state
+        .web_shutdown
+        .lock()
+        .map_err(|_| "failed to lock web service controller state")?;
+    let Some(shutdown) = guard.take() else {
+        return Ok(OperationResult {
+            message: "Web server is not running".into(),
+        });
+    };
+    let _ = shutdown.send(());
+    append_controller_log(app, "INFO", "Stopped web server");
+    drop(guard);
+    emit_service_status(app);
+    Ok(OperationResult {
+        message: "Stopped web server".into(),
+    })
+}
+
+fn current_service_status(app: &tauri::AppHandle) -> Result<DesktopServiceStatus, String> {
+    let config = load_desktop_service_config(app)?;
+    let state = app.state::<ServiceControllerState>();
+
+    let mut child_guard = state.child.lock().map_err(|_| "failed to lock service controller state")?;
+    let mut running = false;
+    let mut pid = None;
+    if let Some(child) = child_guard.as_mut() {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                *state
+                    .last_error
+                    .lock()
+                    .map_err(|_| "failed to lock service controller error state")? =
+                    Some(format!("API exited with status {status}"));
+                *child_guard = None;
+            }
+            Ok(None) => {
+                running = true;
+                pid = Some(child.id());
+            }
+            Err(error) => {
+                *state
+                    .last_error
+                    .lock()
+                    .map_err(|_| "failed to lock service controller error state")? =
+                    Some(format!("failed to inspect API process: {error}"));
+                *child_guard = None;
+            }
+        }
+    }
+
+    let api_url = format!("http://127.0.0.1:{}", config.api_port);
+    let health_ok = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_millis(800))
+        .build()
+        .ok()
+        .and_then(|client| client.get(format!("{api_url}/health")).send().ok())
+        .map(|response| response.status().is_success())
+        .unwrap_or(false);
+    let web_url = format!("http://127.0.0.1:{}", config.web_port);
+    let web_running = state
+        .web_shutdown
+        .lock()
+        .map_err(|_| "failed to lock web service controller state")?
+        .is_some();
+    let web_health_ok = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_millis(800))
+        .build()
+        .ok()
+        .and_then(|client| client.get(&web_url).send().ok())
+        .map(|response| response.status().is_success())
+        .unwrap_or(false);
+    if !running && health_ok {
+        running = true;
+    }
+
+    let last_error = state
+        .last_error
+        .lock()
+        .map_err(|_| "failed to lock service controller error state")?
+        .clone();
+    let log_path = controller_log_path(app)
+        .map(|path| path.to_string_lossy().to_string())
+        .unwrap_or_else(|_| "unavailable".into());
+    let binary_path = resolve_api_executable_path(app)
+        .ok()
+        .map(|path| path.to_string_lossy().to_string());
+    let web_root_path = resolve_web_dist_path(app)
+        .ok()
+        .map(|path| path.to_string_lossy().to_string());
+
+    Ok(DesktopServiceStatus {
+        running,
+        pid,
+        api_port: config.api_port,
+        api_url,
+        health_ok,
+        web_running,
+        web_port: config.web_port,
+        web_url,
+        web_health_ok,
+        last_error,
+        log_path,
+        binary_path,
+        web_root_path,
+        auto_launch_at_login: config.auto_launch_at_login,
+        start_hidden_on_launch: config.start_hidden_on_launch,
+    })
+}
+
+fn emit_service_status(app: &tauri::AppHandle) {
+    if let Ok(status) = current_service_status(app) {
+        let _ = app.emit("desktop-service-status", &status);
+        if let Some(tray) = app.tray_by_id("service-tray") {
+            let tooltip = if status.running || status.web_running {
+                format!(
+                    "API {} | Web {}",
+                    if status.running { &status.api_url } else { "stopped" },
+                    if status.web_running { &status.web_url } else { "stopped" }
+                )
+            } else {
+                format!(
+                    "Ghiaccio Vault services stopped (API {}, Web {})",
+                    status.api_port, status.web_port
+                )
+            };
+            let _ = tray.set_tooltip(Some(tooltip));
+        }
+    }
+}
+
+fn start_api_service_internal(app: &tauri::AppHandle) -> Result<OperationResult, String> {
+    let config = load_desktop_service_config(app)?;
+    let state = app.state::<ServiceControllerState>();
+
+    {
+        let mut child_guard = state.child.lock().map_err(|_| "failed to lock service controller state")?;
+        if let Some(child) = child_guard.as_mut() {
+            if child.try_wait().map_err(|error| format!("failed to inspect API process: {error}"))?.is_none() {
+                return Ok(OperationResult {
+                    message: format!("API already running on port {}", config.api_port),
+                });
+            }
+            *child_guard = None;
+        }
+    }
+
+    let api_exe = resolve_api_executable_path(app)?;
+    let working_dir = api_exe
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let mut command = Command::new(&api_exe);
+    command
+        .arg("--host")
+        .arg("127.0.0.1")
+        .arg("--port")
+        .arg(config.api_port.to_string())
+        .current_dir(working_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    hide_command_window(&mut command);
+    let child = command
+        .spawn()
+        .map_err(|error| format!("failed to start API service {}: {error}", api_exe.display()))?;
+
+    let pid = child.id();
+    *state.child.lock().map_err(|_| "failed to lock service controller state")? = Some(child);
+    clear_last_controller_error(app);
+    append_controller_log(
+        app,
+        "INFO",
+        format!(
+            "Started API service on {} using {} (pid {pid})",
+            config.api_port,
+            api_exe.display()
+        ),
+    );
+    emit_service_status(app);
+
+    Ok(OperationResult {
+        message: format!("Started API service on port {} (pid {pid})", config.api_port),
+    })
+}
+
+fn stop_api_service_internal(app: &tauri::AppHandle) -> Result<OperationResult, String> {
+    let state = app.state::<ServiceControllerState>();
+    let mut child_guard = state.child.lock().map_err(|_| "failed to lock service controller state")?;
+    let Some(mut child) = child_guard.take() else {
+        return Ok(OperationResult {
+            message: "API service is not running".into(),
+        });
+    };
+
+    child
+        .kill()
+        .map_err(|error| format!("failed to stop API service: {error}"))?;
+    let _ = child.wait();
+    clear_last_controller_error(app);
+    append_controller_log(app, "INFO", "Stopped API service");
+    drop(child_guard);
+    emit_service_status(app);
+
+    Ok(OperationResult {
+        message: "Stopped API service".into(),
+    })
 }
 
 struct DemoPaths {
@@ -4945,6 +5719,7 @@ async fn run_pending_jobs(app: tauri::AppHandle) -> Result<JobExecutionResult, S
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let start_hidden = should_start_hidden();
     match parse_worker_mode_args() {
         Ok(Some((mode, app_data_dir))) => {
             let exit_code = match run_worker_mode(mode, app_data_dir) {
@@ -4966,6 +5741,13 @@ pub fn run() {
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             app_summary,
+            desktop_service_configuration,
+            desktop_service_status,
+            save_desktop_service_configuration,
+            start_desktop_service,
+            stop_desktop_service,
+            restart_desktop_service,
+            open_desktop_service_browser,
             bootstrap_storage_state,
             dashboard_data,
             storage_configuration,
@@ -5001,8 +5783,16 @@ pub fn run() {
             defer_review_asset,
             run_pending_jobs
         ])
-        .setup(|app| {
+        .setup(move |app| {
+            let app_handle = app.handle().clone();
             app.manage(DownloadState::default());
+            app.manage(ServiceControllerState::default());
+            std::panic::set_hook(Box::new({
+                let app_handle = app_handle.clone();
+                move |panic_info| {
+                    append_controller_log(&app_handle, "PANIC", format!("{panic_info}"));
+                }
+            }));
             if cfg!(debug_assertions) {
                 app.handle().plugin(
                     tauri_plugin_log::Builder::default()
@@ -5010,6 +5800,132 @@ pub fn run() {
                         .build(),
                 )?;
             }
+
+            let default_config = load_desktop_service_config(&app_handle).unwrap_or_default();
+            let api_status_item = tauri::menu::MenuItem::with_id(
+                app,
+                "status-api",
+                format!("API status: see tooltip ({})", default_config.api_port),
+                false,
+                None::<&str>,
+            )?;
+            let web_status_item = tauri::menu::MenuItem::with_id(
+                app,
+                "status-web",
+                format!("Web status: see tooltip ({})", default_config.web_port),
+                false,
+                None::<&str>,
+            )?;
+            let show_item = tauri::menu::MenuItem::with_id(app, "show", "Open controller", true, None::<&str>)?;
+            let open_browser_item =
+                tauri::menu::MenuItem::with_id(app, "open-browser", "Open browser UI", false, None::<&str>)?;
+            let start_item =
+                tauri::menu::MenuItem::with_id(app, "start-api", "Start services", true, None::<&str>)?;
+            let restart_item =
+                tauri::menu::MenuItem::with_id(app, "restart-api", "Restart services", true, None::<&str>)?;
+            let stop_item =
+                tauri::menu::MenuItem::with_id(app, "stop-api", "Stop services", false, None::<&str>)?;
+            let quit_item = tauri::menu::MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+            let menu = tauri::menu::Menu::with_items(
+                app,
+                &[
+                    &api_status_item,
+                    &web_status_item,
+                    &show_item,
+                    &open_browser_item,
+                    &start_item,
+                    &restart_item,
+                    &stop_item,
+                    &quit_item,
+                ],
+            )?;
+
+            let mut tray_builder = tauri::tray::TrayIconBuilder::with_id("service-tray")
+                .menu(&menu)
+                .tooltip("Ghiaccio Vault controller")
+                .on_menu_event(|app, event| match event.id().as_ref() {
+                    "show" => {
+                        if let Some(window) = app.get_webview_window("main") {
+                            let _ = window.show();
+                            let _ = window.set_focus();
+                        }
+                    }
+                    "open-browser" => {
+                        if let Err(error) = open_desktop_service_browser(app.clone()) {
+                            set_last_controller_error(app, error);
+                        }
+                    }
+                    "start-api" => {
+                        if let Err(error) = start_desktop_service(app.clone()) {
+                            set_last_controller_error(app, error);
+                        }
+                    }
+                    "restart-api" => {
+                        if let Err(error) = restart_desktop_service(app.clone()) {
+                            set_last_controller_error(app, error);
+                        }
+                    }
+                    "stop-api" => {
+                        if let Err(error) = stop_desktop_service(app.clone()) {
+                            set_last_controller_error(app, error);
+                        }
+                    }
+                    "quit" => {
+                        app.state::<ServiceControllerState>()
+                            .quitting
+                            .store(true, Ordering::SeqCst);
+                        let _ = stop_api_service_internal(app);
+                        let _ = stop_web_server_internal(app);
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let tauri::tray::TrayIconEvent::Click {
+                        button: tauri::tray::MouseButton::Left,
+                        button_state: tauri::tray::MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        let app = tray.app_handle();
+                        if let Some(window) = app.get_webview_window("main") {
+                            let _ = window.show();
+                            let _ = window.set_focus();
+                        }
+                    }
+                });
+            if let Some(icon) = app.default_window_icon().cloned() {
+                tray_builder = tray_builder.icon(icon);
+            }
+            tray_builder.build(app)?;
+
+            if let Some(window) = app.get_webview_window("main") {
+                let handle = app.handle().clone();
+                window.on_window_event(move |event| {
+                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                        if handle
+                            .state::<ServiceControllerState>()
+                            .quitting
+                            .load(Ordering::SeqCst)
+                        {
+                            return;
+                        }
+                        api.prevent_close();
+                        let _ = handle.get_webview_window("main").map(|window| window.hide());
+                    }
+                });
+                if start_hidden {
+                    let _ = window.hide();
+                }
+            }
+
+            if load_desktop_service_config(&app_handle)
+                .map(|config| config.auto_launch_at_login)
+                .unwrap_or(false)
+            {
+                let _ = start_desktop_service(app_handle.clone());
+            }
+            emit_service_status(&app_handle);
             Ok(())
         })
         .run(tauri::generate_context!())

@@ -68,6 +68,18 @@ select {
   font: inherit;
 }
 
+input,
+select,
+textarea {
+  line-height: 1.4;
+}
+
+input::placeholder,
+textarea::placeholder {
+  color: var(--muted);
+  opacity: 1;
+}
+
 button {
   border: 1px solid var(--accent);
   background: var(--accent);
@@ -564,12 +576,52 @@ code {
 }
 
 .list-toolbar {
+  display: grid;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.list-toolbar__row {
   display: flex;
   gap: 12px;
-  margin-bottom: 14px;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
+}
+
+.list-toolbar__row--search {
+  justify-content: stretch;
+}
+
+.list-toolbar__row--search .search-input {
+  width: 100%;
+}
+
+.list-toolbar__row--controls {
+  align-items: end;
+}
+
+.toolbar-group {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel-muted);
+}
+
+.toolbar-group--tight {
+  gap: 8px;
+}
+
+.toolbar-group__label {
+  font-size: 0.76rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted);
 }
 
 .page-size-select {
@@ -593,19 +645,47 @@ code {
   gap: 10px;
   align-items: center;
   flex-wrap: wrap;
+}
+
+.selection-workbench {
+  display: grid;
+  gap: 10px;
   margin-bottom: 14px;
-  padding: 10px 12px;
+  padding: 12px;
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: 12px;
   background: var(--panel-muted);
+}
+
+.selection-workbench__header {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+
+.selection-workbench__meta {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.selection-toolbar-tabs {
+  display: inline-flex;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 .bulk-action-bar input {
   min-width: min(320px, 100%);
+  flex: 1 1 320px;
 }
 
 .bulk-action-bar select {
   min-width: 220px;
+  flex: 0 1 260px;
 }
 
 .profile-layout {
@@ -698,6 +778,7 @@ code {
   background: transparent;
   color: var(--text);
   padding: 11px 0;
+  line-height: 1.4;
   outline: none;
 }
 
@@ -728,6 +809,7 @@ code {
   padding: 10px 12px;
   background: var(--panel);
   color: var(--text);
+  line-height: 1.4;
   width: 100%;
 }
 
@@ -2068,6 +2150,27 @@ thead th {
     grid-template-columns: 1fr;
   }
 
+  .list-toolbar__row--controls {
+    align-items: stretch;
+  }
+
+  .toolbar-group,
+  .page-size-select {
+    width: 100%;
+  }
+
+  .selection-workbench__header {
+    align-items: stretch;
+  }
+
+  .selection-toolbar-tabs {
+    width: 100%;
+  }
+
+  .selection-toolbar-tabs button {
+    flex: 1 1 0;
+  }
+
   .search {
     min-width: 0;
     width: 100%;
@@ -2166,6 +2269,7 @@ thead th {
 .app-modal input,
 .app-modal select {
   width: 100%;
+  line-height: 1.4;
 }
 
 .segmented-control {

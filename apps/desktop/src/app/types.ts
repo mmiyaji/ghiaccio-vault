@@ -176,7 +176,32 @@ export type InboxPageData = {
 export type InboxSourceOption = { key: string; label: string; count: number }
 export type OperationResult = { message: string }
 export type JobExecutionResult = { processed: number; succeeded: number; failed: number; message: string }
-export type Section = 'dashboard' | 'review' | 'inbox' | 'storage' | 'presets'
+export type DesktopServiceConfig = {
+  apiPort: number
+  webPort: number
+  autoLaunchAtLogin: boolean
+  startHiddenOnLaunch: boolean
+}
+
+export type DesktopServiceStatus = {
+  running: boolean
+  pid: number | null
+  apiPort: number
+  apiUrl: string
+  healthOk: boolean
+  webRunning: boolean
+  webPort: number
+  webUrl: string
+  webHealthOk: boolean
+  lastError: string | null
+  logPath: string
+  binaryPath: string | null
+  webRootPath: string | null
+  autoLaunchAtLogin: boolean
+  startHiddenOnLaunch: boolean
+}
+
+export type Section = 'dashboard' | 'review' | 'inbox' | 'storage' | 'presets' | 'service'
 export type InboxViewMode = 'grid' | 'list'
 export type InboxSortKey = 'title' | 'source' | 'duration' | 'review' | 'importedAt' | 'fileTimestamp'
 export type InboxSortDirection = 'asc' | 'desc'
@@ -249,4 +274,11 @@ export const initialScanFilterForm: ScanFilterConfig = {
   ignoreDotfiles: true,
   minFileSizeMb: 0,
   ignoredNamePrefixes: '._, ~$',
+}
+
+export const initialDesktopServiceConfig: DesktopServiceConfig = {
+  apiPort: 43134,
+  webPort: 1435,
+  autoLaunchAtLogin: false,
+  startHiddenOnLaunch: true,
 }

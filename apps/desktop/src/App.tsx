@@ -4,10 +4,13 @@ import { DashboardSection } from './app/sections/DashboardSection'
 import { InboxSection } from './app/sections/InboxSection'
 import { PresetsSection } from './app/sections/PresetsSection'
 import { ReviewSection } from './app/sections/ReviewSection'
+import { ServiceSection } from './app/sections/ServiceSection'
 import { StorageSection } from './app/sections/StorageSection'
 import {
   type AssetDetailData,
   type BootstrapState,
+  type DesktopServiceConfig,
+  type DesktopServiceStatus,
   type DashboardData,
   type DashboardPreset,
   type FolderTreeNode,
@@ -25,6 +28,7 @@ import {
   type ScanFilterConfig,
   type Section,
   type StorageConfigurationData,
+  initialDesktopServiceConfig,
   initialMediaToolsForm,
   initialPresetForm,
   initialScanFilterForm,
@@ -62,6 +66,8 @@ function PanelToggleIcon({ pinned }: { pinned: boolean }) {
 
 function sectionTitle(section: Section) {
   switch (section) {
+    case 'service':
+      return 'Service'
     case 'dashboard':
       return 'ダッシュボード'
     case 'review':
@@ -88,6 +94,8 @@ function formatEta(seconds: number | null | undefined) {
 
 function workflowTitle(section: Section) {
   switch (section) {
+    case 'service':
+      return 'Local Service'
     case 'storage':
       return '1-2. Folder Setup'
     case 'presets':
@@ -161,6 +169,8 @@ function App() {
   )
   const [mediaTools, setMediaTools] = useState<MediaToolsConfig>(initialMediaToolsForm)
   const [scanFilters, setScanFilters] = useState<ScanFilterConfig>(initialScanFilterForm)
+  const [serviceConfig, setServiceConfig] = useState<DesktopServiceConfig>(initialDesktopServiceConfig)
+  const [serviceStatus, setServiceStatus] = useState<DesktopServiceStatus | null>(null)
   const [section, setSection] = useState<Section>('dashboard')
   const [selectedAssetId, setSelectedAssetId] = useState<string | null>(null)
   const [selectedAssetIds, setSelectedAssetIds] = useState<string[]>([])
@@ -182,6 +192,7 @@ function App() {
   const [isProcessingMediaQueue, setIsProcessingMediaQueue] = useState(false)
   const [mediaQueueSeenActive, setMediaQueueSeenActive] = useState(false)
   const [isDownloadingMediaTools, setIsDownloadingMediaTools] = useState(false)
+  const [isSubmittingService, setIsSubmittingService] = useState(false)
   const [downloadOverlayMessage, setDownloadOverlayMessage] = useState(
     'FFmpeg をダウンロードしています。',
   )
@@ -202,6 +213,8 @@ function App() {
   async function refreshShellState() {
     const results = await Promise.allSettled([
       invokeCommand<string>('app_summary'),
+      invokeCommand<DesktopServiceConfig>('desktop_service_configuration'),
+      invokeCommand<DesktopServiceStatus>('desktop_service_status'),
       invokeCommand<BootstrapState>('bootstrap_storage_state'),
       invokeCommand<DashboardData>('dashboard_data'),
       invokeCommand<StorageConfigurationData>('storage_configuration'),
@@ -219,37 +232,49 @@ function App() {
     }
 
     if (results[1].status === 'fulfilled') {
-      setBootstrap(results[1].value)
+      setServiceConfig(results[1].value)
     } else {
-      errors.push(`bootstrap_storage_state: ${String(results[1].reason)}`)
+      errors.push(`desktop_service_configuration: ${String(results[1].reason)}`)
     }
 
     if (results[2].status === 'fulfilled') {
-      setDashboard(results[2].value)
+      setServiceStatus(results[2].value)
     } else {
-      errors.push(`dashboard_data: ${String(results[2].reason)}`)
+      errors.push(`desktop_service_status: ${String(results[2].reason)}`)
     }
 
     let nextConfiguration: StorageConfigurationData | null = configuration
     if (results[3].status === 'fulfilled') {
-      nextConfiguration = results[3].value
-      setConfiguration(results[3].value)
+      setBootstrap(results[3].value)
     } else {
-      errors.push(`storage_configuration: ${String(results[3].reason)}`)
+      errors.push(`bootstrap_storage_state: ${String(results[3].reason)}`)
     }
 
     if (results[4].status === 'fulfilled') {
-      setMediaTools(results[4].value)
+      setDashboard(results[4].value)
     } else {
-      setMediaTools(initialMediaToolsForm)
-      errors.push(`media_tools_configuration: ${String(results[4].reason)}`)
+      errors.push(`dashboard_data: ${String(results[4].reason)}`)
     }
 
     if (results[5].status === 'fulfilled') {
-      setScanFilters(results[5].value)
+      nextConfiguration = results[5].value
+      setConfiguration(results[5].value)
+    } else {
+      errors.push(`storage_configuration: ${String(results[5].reason)}`)
+    }
+
+    if (results[6].status === 'fulfilled') {
+      setMediaTools(results[6].value)
+    } else {
+      setMediaTools(initialMediaToolsForm)
+      errors.push(`media_tools_configuration: ${String(results[6].reason)}`)
+    }
+
+    if (results[7].status === 'fulfilled') {
+      setScanFilters(results[7].value)
     } else {
       setScanFilters(initialScanFilterForm)
-      errors.push(`scan_filter_configuration: ${String(results[5].reason)}`)
+      errors.push(`scan_filter_configuration: ${String(results[7].reason)}`)
     }
 
     setLoadError(errors.length > 0 ? errors.join('\n') : null)
@@ -337,8 +362,76 @@ function App() {
     await Promise.all([refreshInboxPage(true), refreshReviewQueue()])
   }
 
+  async function refreshServiceStatus() {
+    const status = await invokeCommand<DesktopServiceStatus>('desktop_service_status')
+    setServiceStatus(status)
+  }
+
+  async function saveServiceSettings() {
+    setIsSubmittingService(true)
+    try {
+      const result = await invokeCommand<OperationResult>('save_desktop_service_configuration', {
+        input: serviceConfig,
+      })
+      setMessage(result.message)
+      await refreshServiceStatus()
+    } finally {
+      setIsSubmittingService(false)
+    }
+  }
+
+  async function startDesktopService() {
+    setIsSubmittingService(true)
+    try {
+      const result = await invokeCommand<OperationResult>('start_desktop_service')
+      setMessage(result.message)
+      await refreshServiceStatus()
+    } finally {
+      setIsSubmittingService(false)
+    }
+  }
+
+  async function stopDesktopService() {
+    setIsSubmittingService(true)
+    try {
+      const result = await invokeCommand<OperationResult>('stop_desktop_service')
+      setMessage(result.message)
+      await refreshServiceStatus()
+    } finally {
+      setIsSubmittingService(false)
+    }
+  }
+
+  async function restartDesktopService() {
+    setIsSubmittingService(true)
+    try {
+      const result = await invokeCommand<OperationResult>('restart_desktop_service')
+      setMessage(result.message)
+      await refreshServiceStatus()
+    } finally {
+      setIsSubmittingService(false)
+    }
+  }
+
+  async function openDesktopServiceBrowser() {
+    setIsSubmittingService(true)
+    try {
+      const result = await invokeCommand<OperationResult>('open_desktop_service_browser')
+      setMessage(result.message)
+    } finally {
+      setIsSubmittingService(false)
+    }
+  }
+
   useEffect(() => {
     void refreshAll()
+  }, [])
+
+  useEffect(() => {
+    const interval = window.setInterval(() => {
+      void refreshServiceStatus()
+    }, 5000)
+    return () => window.clearInterval(interval)
   }, [])
 
   useEffect(() => {
@@ -1094,6 +1187,14 @@ function App() {
         <nav className="sidebar-nav" aria-label="主ナビゲーション">
           <button
             type="button"
+            aria-label="Service"
+            className={`nav-item ${section === 'service' ? 'active' : ''}`}
+            onClick={() => handleSectionChange('service')}
+          >
+            Service
+          </button>
+          <button
+            type="button"
             aria-label="1-2. Folder Setup"
             className={`nav-item ${section === 'storage' ? 'active' : ''}`}
             onClick={() => handleSectionChange('storage')}
@@ -1229,6 +1330,20 @@ function App() {
             ? <DashboardSection dashboard={dashboard} />
             : renderSectionFallback('ダッシュボードを読み込めません')
           : null}
+        {section === 'service' ? (
+          <ServiceSection
+            config={serviceConfig}
+            status={serviceStatus}
+            submitting={isSubmittingService}
+            onConfigChange={setServiceConfig}
+            onSave={() => void saveServiceSettings()}
+            onStart={() => void startDesktopService()}
+            onStop={() => void stopDesktopService()}
+            onRestart={() => void restartDesktopService()}
+            onOpenBrowser={() => void openDesktopServiceBrowser()}
+            onRefresh={() => void refreshServiceStatus()}
+          />
+        ) : null}
         {section === 'review' ? (
           <ReviewSection
             assets={reviewAssets}

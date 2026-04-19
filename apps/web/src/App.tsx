@@ -69,6 +69,7 @@ type AssetListViewOptions = {
 
 type AssetViewMode = 'list' | 'grid'
 type BulkAssetAction = '' | 'regenerateThumbnails' | 'deleteSelected'
+type SelectionToolPanel = 'tags' | 'actions'
 
 type LoadState = {
   health: HealthResponse | null
@@ -1187,6 +1188,8 @@ export function App() {
   const [isReviewSelectionMode, setIsReviewSelectionMode] = useState(false)
   const [selectedInboxAssetIds, setSelectedInboxAssetIds] = useState<Set<string>>(new Set())
   const [selectedReviewAssetIds, setSelectedReviewAssetIds] = useState<Set<string>>(new Set())
+  const [inboxSelectionPanel, setInboxSelectionPanel] = useState<SelectionToolPanel>('tags')
+  const [reviewSelectionPanel, setReviewSelectionPanel] = useState<SelectionToolPanel>('tags')
   const [bulkInboxTags, setBulkInboxTags] = useState('')
   const [bulkReviewTags, setBulkReviewTags] = useState('')
   const [bulkInboxAction, setBulkInboxAction] = useState<BulkAssetAction>('')
@@ -1252,6 +1255,9 @@ export function App() {
   const [loadingFolderNodes, setLoadingFolderNodes] = useState<Set<string>>(new Set())
   const [includeRootSelection, setIncludeRootSelection] = useState(false)
   const [isSavingStorage, setIsSavingStorage] = useState(false)
+  const [uploadTargetRootId, setUploadTargetRootId] = useState<string>('')
+  const [uploadFiles, setUploadFiles] = useState<File[]>([])
+  const [isUploadingFiles, setIsUploadingFiles] = useState(false)
   const [runtimeSettingsForm, setRuntimeSettingsForm] = useState({
     scanConcurrency: 1,
     mediaConcurrency: 2,
@@ -1264,6 +1270,7 @@ export function App() {
   const reviewSplitViewRef = useRef<HTMLDivElement | null>(null)
   const inboxListRef = useRef<HTMLDivElement | null>(null)
   const reviewListRef = useRef<HTMLDivElement | null>(null)
+  const uploadInputRef = useRef<HTMLInputElement | null>(null)
   const [inboxListHeight, setInboxListHeight] = useState<number | null>(null)
   const [reviewListHeight, setReviewListHeight] = useState<number | null>(null)
   const [currentInboxPreviewSeconds, setCurrentInboxPreviewSeconds] = useState(0)
@@ -1284,6 +1291,9 @@ export function App() {
       ...state.review.assets.flatMap((asset) => asset.tags ?? []),
     ].filter(Boolean)),
   ).sort((left, right) => left.localeCompare(right, 'ja'))
+  const uploadableRoots = (state.storage?.storageRoots ?? []).filter(
+    (root) => root.role === 'InboxSource' && root.writable,
+  )
 
   function estimateGridColumns(container: HTMLDivElement | null) {
     if (!container) return 1
@@ -1402,6 +1412,25 @@ export function App() {
       setError(nextError instanceof Error ? nextError.message : String(nextError))
     } finally {
       setSectionLoading((current) => ({ ...current, storage: false }))
+    }
+  }
+
+  async function submitUploadFiles() {
+    if (uploadFiles.length === 0) return
+    setIsUploadingFiles(true)
+    setError(null)
+    try {
+      const result = await api.uploadFiles(uploadFiles, uploadTargetRootId || null)
+      setMessage(result.message)
+      setUploadFiles([])
+      if (uploadInputRef.current) {
+        uploadInputRef.current.value = ''
+      }
+      await Promise.all([refreshCore(), loadStorage(), loadInbox(0, state.inbox.limit)])
+    } catch (nextError) {
+      setError(nextError instanceof Error ? nextError.message : String(nextError))
+    } finally {
+      setIsUploadingFiles(false)
     }
   }
 
@@ -3946,110 +3975,151 @@ export function App() {
                 </div>
               </div>
               <div className="list-toolbar">
-                <label className="search-input">
-                  <Search aria-hidden="true" />
-                  <input
-                  value={inboxViewOptions.search}
-                  onChange={(event) => updateInboxViewOptions('search', event.target.value)}
-                  placeholder="Search title, path, or source (^prefix = filename starts with)"
-                />
-                </label>
-                <div className="view-mode-toggle" role="group" aria-label="Inbox view mode">
-                  <button
-                    type="button"
-                    className={`secondary-button icon-only-button ${inboxViewMode === 'list' ? 'is-active' : ''}`}
-                    onClick={() => setInboxViewMode('list')}
-                    aria-label="List view"
-                    title="List view"
-                  >
-                    <span className="button-icon">
-                      <List aria-hidden="true" />
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    className={`secondary-button icon-only-button ${inboxViewMode === 'grid' ? 'is-active' : ''}`}
-                    onClick={() => setInboxViewMode('grid')}
-                    aria-label="Grid view"
-                    title="Grid view"
-                  >
-                    <span className="button-icon">
-                      <Grid2x2 aria-hidden="true" />
-                    </span>
-                  </button>
+                <div className="list-toolbar__row list-toolbar__row--search">
+                  <label className="search-input">
+                    <Search aria-hidden="true" />
+                    <input
+                      value={inboxViewOptions.search}
+                      onChange={(event) => updateInboxViewOptions('search', event.target.value)}
+                      placeholder="Search title, path, or source (^prefix = filename starts with)"
+                    />
+                  </label>
                 </div>
-                <button
-                  type="button"
-                  className={`secondary-button button-with-icon ${inboxViewOptions.sort === 'random' ? 'is-active' : ''}`}
-                  onClick={triggerInboxRandom}
-                  title={inboxViewOptions.sort === 'random' ? 'Refresh random order' : 'Random order'}
-                >
-                  <span className="button-icon">
-                    <Shuffle aria-hidden="true" />
-                  </span>
-                  <span>{inboxViewOptions.sort === 'random' ? 'Refresh random' : 'Random'}</span>
-                </button>
-                <button
-                  type="button"
-                  className={`secondary-button ${isInboxSelectionMode ? 'is-active' : ''}`}
-                  onClick={() => setIsInboxSelectionMode((current) => !current)}
-                >
-                  {isInboxSelectionMode ? 'Done selecting' : 'Select'}
-                </button>
-                <label className="page-size-select">
-                  <span className="muted">Per page</span>
-                  <select value={state.inbox.limit} onChange={(event) => updateInboxPageSize(Number(event.target.value))}>
-                    {[25, 50, 100, 200, 500, 1000].map((size) => (
-                      <option key={size} value={size}>
-                        {size}
-                      </option>
-                    ))}
-                  </select>
-                </label>
+                <div className="list-toolbar__row list-toolbar__row--controls">
+                  <div className="toolbar-group">
+                    <span className="toolbar-group__label">View</span>
+                    <div className="view-mode-toggle" role="group" aria-label="Inbox view mode">
+                      <button
+                        type="button"
+                        className={`secondary-button icon-only-button ${inboxViewMode === 'list' ? 'is-active' : ''}`}
+                        onClick={() => setInboxViewMode('list')}
+                        aria-label="List view"
+                        title="List view"
+                      >
+                        <span className="button-icon">
+                          <List aria-hidden="true" />
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        className={`secondary-button icon-only-button ${inboxViewMode === 'grid' ? 'is-active' : ''}`}
+                        onClick={() => setInboxViewMode('grid')}
+                        aria-label="Grid view"
+                        title="Grid view"
+                      >
+                        <span className="button-icon">
+                          <Grid2x2 aria-hidden="true" />
+                        </span>
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      className={`secondary-button button-with-icon ${inboxViewOptions.sort === 'random' ? 'is-active' : ''}`}
+                      onClick={triggerInboxRandom}
+                      title={inboxViewOptions.sort === 'random' ? 'Refresh random order' : 'Random order'}
+                    >
+                      <span className="button-icon">
+                        <Shuffle aria-hidden="true" />
+                      </span>
+                      <span>{inboxViewOptions.sort === 'random' ? 'Refresh random' : 'Random'}</span>
+                    </button>
+                  </div>
+                  <div className="toolbar-group toolbar-group--tight">
+                    <span className="toolbar-group__label">Selection</span>
+                    <button
+                      type="button"
+                      className={`secondary-button ${isInboxSelectionMode ? 'is-active' : ''}`}
+                      onClick={() => setIsInboxSelectionMode((current) => !current)}
+                    >
+                      {isInboxSelectionMode ? 'Done selecting' : 'Select'}
+                    </button>
+                  </div>
+                  <label className="page-size-select">
+                    <span className="muted">Per page</span>
+                    <select value={state.inbox.limit} onChange={(event) => updateInboxPageSize(Number(event.target.value))}>
+                      {[25, 50, 100, 200, 500, 1000].map((size) => (
+                        <option key={size} value={size}>
+                          {size}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
               </div>
               {isInboxSelectionMode && selectedInboxAssetIds.size > 0 ? (
-                <div className="bulk-action-bar">
-                  <span className="pill">{formatCount(selectedInboxAssetIds.size)} selected</span>
-                  <button
-                    type="button"
-                    className="secondary-button"
-                    onClick={() => setSelectedInboxAssetIds(new Set(state.inbox.assets.map((asset) => asset.id)))}
-                  >
-                    Select all on page
-                  </button>
-                <input
-                  value={bulkInboxTags}
-                  onChange={(event) => setBulkInboxTags(event.target.value)}
-                  placeholder="Add tags to selected assets"
-                />
-                <button type="button" onClick={() => void applyBulkInboxTags()} disabled={isInboxSubmitting}>
-                  Apply tags
-                </button>
-                <select
-                  value={bulkInboxAction}
-                  onChange={(event) => setBulkInboxAction(event.target.value as BulkAssetAction)}
-                  disabled={isInboxSubmitting}
-                  aria-label="Other actions for selected inbox assets"
-                >
-                  <option value="">Other actions</option>
-                  <option value="regenerateThumbnails">Regenerate thumbnails</option>
-                  <option value="deleteSelected">Delete selected</option>
-                </select>
-                <button
-                  type="button"
-                  className="secondary-button"
-                  onClick={() => void runInboxBulkAction()}
-                  disabled={isInboxSubmitting || !bulkInboxAction}
-                >
-                  Run action
-                </button>
-                <button
-                  type="button"
-                  className="secondary-button"
-                  onClick={() => setSelectedInboxAssetIds(new Set())}
-                >
-                    Clear
-                  </button>
+                <div className="selection-workbench">
+                  <div className="selection-workbench__header">
+                    <div className="selection-workbench__meta">
+                      <span className="pill">{formatCount(selectedInboxAssetIds.size)} selected</span>
+                      <button
+                        type="button"
+                        className="secondary-button"
+                        onClick={() => setSelectedInboxAssetIds(new Set(state.inbox.assets.map((asset) => asset.id)))}
+                      >
+                        Select all on page
+                      </button>
+                      <button
+                        type="button"
+                        className="secondary-button"
+                        onClick={() => setSelectedInboxAssetIds(new Set())}
+                      >
+                        Clear
+                      </button>
+                    </div>
+                    <div className="selection-toolbar-tabs" role="tablist" aria-label="Inbox selection tools">
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={inboxSelectionPanel === 'tags'}
+                        className={`secondary-button ${inboxSelectionPanel === 'tags' ? 'is-active' : ''}`}
+                        onClick={() => setInboxSelectionPanel('tags')}
+                      >
+                        Tags
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={inboxSelectionPanel === 'actions'}
+                        className={`secondary-button ${inboxSelectionPanel === 'actions' ? 'is-active' : ''}`}
+                        onClick={() => setInboxSelectionPanel('actions')}
+                      >
+                        Actions
+                      </button>
+                    </div>
+                  </div>
+                  {inboxSelectionPanel === 'tags' ? (
+                    <div className="bulk-action-bar">
+                      <input
+                        value={bulkInboxTags}
+                        onChange={(event) => setBulkInboxTags(event.target.value)}
+                        placeholder="Add tags to selected assets"
+                      />
+                      <button type="button" onClick={() => void applyBulkInboxTags()} disabled={isInboxSubmitting}>
+                        Apply tags
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="bulk-action-bar">
+                      <select
+                        value={bulkInboxAction}
+                        onChange={(event) => setBulkInboxAction(event.target.value as BulkAssetAction)}
+                        disabled={isInboxSubmitting}
+                        aria-label="Other actions for selected inbox assets"
+                      >
+                        <option value="">Other actions</option>
+                        <option value="regenerateThumbnails">Regenerate thumbnails</option>
+                        <option value="deleteSelected">Delete selected</option>
+                      </select>
+                      <button
+                        type="button"
+                        className="secondary-button"
+                        onClick={() => void runInboxBulkAction()}
+                        disabled={isInboxSubmitting || !bulkInboxAction}
+                      >
+                        Run action
+                      </button>
+                    </div>
+                  )}
                 </div>
               ) : null}
               {isInboxSelectionMode && selectedInboxAssetIds.size === 0 && state.inbox.assets.length > 0 ? (
@@ -4358,110 +4428,151 @@ export function App() {
               </div>
             </div>
             <div className="list-toolbar">
-              <label className="search-input">
-                <Search aria-hidden="true" />
-                <input
-                  value={reviewViewOptions.search}
-                  onChange={(event) => updateReviewViewOptions('search', event.target.value)}
-                  placeholder="Search title, path, or source (^prefix = filename starts with)"
-                />
-              </label>
-                <div className="view-mode-toggle" role="group" aria-label="Review view mode">
+              <div className="list-toolbar__row list-toolbar__row--search">
+                <label className="search-input">
+                  <Search aria-hidden="true" />
+                  <input
+                    value={reviewViewOptions.search}
+                    onChange={(event) => updateReviewViewOptions('search', event.target.value)}
+                    placeholder="Search title, path, or source (^prefix = filename starts with)"
+                  />
+                </label>
+              </div>
+              <div className="list-toolbar__row list-toolbar__row--controls">
+                <div className="toolbar-group">
+                  <span className="toolbar-group__label">View</span>
+                  <div className="view-mode-toggle" role="group" aria-label="Review view mode">
+                    <button
+                      type="button"
+                      className={`secondary-button icon-only-button ${reviewViewMode === 'list' ? 'is-active' : ''}`}
+                      onClick={() => setReviewViewMode('list')}
+                      aria-label="List view"
+                      title="List view"
+                    >
+                      <span className="button-icon">
+                        <List aria-hidden="true" />
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`secondary-button icon-only-button ${reviewViewMode === 'grid' ? 'is-active' : ''}`}
+                      onClick={() => setReviewViewMode('grid')}
+                      aria-label="Grid view"
+                      title="Grid view"
+                    >
+                      <span className="button-icon">
+                        <Grid2x2 aria-hidden="true" />
+                      </span>
+                    </button>
+                  </div>
                   <button
                     type="button"
-                  className={`secondary-button icon-only-button ${reviewViewMode === 'list' ? 'is-active' : ''}`}
-                  onClick={() => setReviewViewMode('list')}
-                  aria-label="List view"
-                  title="List view"
-                >
-                  <span className="button-icon">
-                    <List aria-hidden="true" />
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  className={`secondary-button icon-only-button ${reviewViewMode === 'grid' ? 'is-active' : ''}`}
-                  onClick={() => setReviewViewMode('grid')}
-                  aria-label="Grid view"
-                  title="Grid view"
-                >
-                  <span className="button-icon">
-                      <Grid2x2 aria-hidden="true" />
+                    className={`secondary-button button-with-icon ${reviewViewOptions.sort === 'random' ? 'is-active' : ''}`}
+                    onClick={triggerReviewRandom}
+                    title={reviewViewOptions.sort === 'random' ? 'Refresh random order' : 'Random order'}
+                  >
+                    <span className="button-icon">
+                      <Shuffle aria-hidden="true" />
                     </span>
+                    <span>{reviewViewOptions.sort === 'random' ? 'Refresh random' : 'Random'}</span>
                   </button>
                 </div>
-                <button
-                  type="button"
-                  className={`secondary-button button-with-icon ${reviewViewOptions.sort === 'random' ? 'is-active' : ''}`}
-                  onClick={triggerReviewRandom}
-                  title={reviewViewOptions.sort === 'random' ? 'Refresh random order' : 'Random order'}
-                >
-                  <span className="button-icon">
-                    <Shuffle aria-hidden="true" />
-                  </span>
-                  <span>{reviewViewOptions.sort === 'random' ? 'Refresh random' : 'Random'}</span>
-                </button>
-                <button
-                  type="button"
-                  className={`secondary-button ${isReviewSelectionMode ? 'is-active' : ''}`}
-                  onClick={() => setIsReviewSelectionMode((current) => !current)}
-              >
-                {isReviewSelectionMode ? 'Done selecting' : 'Select'}
-              </button>
-              <label className="page-size-select">
-                <span className="muted">Per page</span>
-                <select value={state.review.limit} onChange={(event) => updateReviewPageSize(Number(event.target.value))}>
-                  {[25, 50, 100, 200, 500, 1000].map((size) => (
-                    <option key={size} value={size}>
-                      {size}
-                    </option>
-                  ))}
-                </select>
-              </label>
+                <div className="toolbar-group toolbar-group--tight">
+                  <span className="toolbar-group__label">Selection</span>
+                  <button
+                    type="button"
+                    className={`secondary-button ${isReviewSelectionMode ? 'is-active' : ''}`}
+                    onClick={() => setIsReviewSelectionMode((current) => !current)}
+                  >
+                    {isReviewSelectionMode ? 'Done selecting' : 'Select'}
+                  </button>
+                </div>
+                <label className="page-size-select">
+                  <span className="muted">Per page</span>
+                  <select value={state.review.limit} onChange={(event) => updateReviewPageSize(Number(event.target.value))}>
+                    {[25, 50, 100, 200, 500, 1000].map((size) => (
+                      <option key={size} value={size}>
+                        {size}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
             </div>
             {isReviewSelectionMode && selectedReviewAssetIds.size > 0 ? (
-              <div className="bulk-action-bar">
-                <span className="pill">{formatCount(selectedReviewAssetIds.size)} selected</span>
-                <button
-                  type="button"
-                  className="secondary-button"
-                  onClick={() => setSelectedReviewAssetIds(new Set(state.review.assets.map((asset) => asset.id)))}
-                >
-                  Select all on page
-                </button>
-                <input
-                  value={bulkReviewTags}
-                  onChange={(event) => setBulkReviewTags(event.target.value)}
-                  placeholder="Add tags to selected assets"
-                />
-                <button type="button" onClick={() => void applyBulkReviewTags()} disabled={isReviewSubmitting}>
-                  Apply tags
-                </button>
-                <select
-                  value={bulkReviewAction}
-                  onChange={(event) => setBulkReviewAction(event.target.value as BulkAssetAction)}
-                  disabled={isReviewSubmitting}
-                  aria-label="Other actions for selected review assets"
-                >
-                  <option value="">Other actions</option>
-                  <option value="regenerateThumbnails">Regenerate thumbnails</option>
-                  <option value="deleteSelected">Delete selected</option>
-                </select>
-                <button
-                  type="button"
-                  className="secondary-button"
-                  onClick={() => void runReviewBulkAction()}
-                  disabled={isReviewSubmitting || !bulkReviewAction}
-                >
-                  Run action
-                </button>
-                <button
-                  type="button"
-                  className="secondary-button"
-                  onClick={() => setSelectedReviewAssetIds(new Set())}
-                >
-                  Clear
-                </button>
+              <div className="selection-workbench">
+                <div className="selection-workbench__header">
+                  <div className="selection-workbench__meta">
+                    <span className="pill">{formatCount(selectedReviewAssetIds.size)} selected</span>
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      onClick={() => setSelectedReviewAssetIds(new Set(state.review.assets.map((asset) => asset.id)))}
+                    >
+                      Select all on page
+                    </button>
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      onClick={() => setSelectedReviewAssetIds(new Set())}
+                    >
+                      Clear
+                    </button>
+                  </div>
+                  <div className="selection-toolbar-tabs" role="tablist" aria-label="Review selection tools">
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={reviewSelectionPanel === 'tags'}
+                      className={`secondary-button ${reviewSelectionPanel === 'tags' ? 'is-active' : ''}`}
+                      onClick={() => setReviewSelectionPanel('tags')}
+                    >
+                      Tags
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={reviewSelectionPanel === 'actions'}
+                      className={`secondary-button ${reviewSelectionPanel === 'actions' ? 'is-active' : ''}`}
+                      onClick={() => setReviewSelectionPanel('actions')}
+                    >
+                      Actions
+                    </button>
+                  </div>
+                </div>
+                {reviewSelectionPanel === 'tags' ? (
+                  <div className="bulk-action-bar">
+                    <input
+                      value={bulkReviewTags}
+                      onChange={(event) => setBulkReviewTags(event.target.value)}
+                      placeholder="Add tags to selected assets"
+                    />
+                    <button type="button" onClick={() => void applyBulkReviewTags()} disabled={isReviewSubmitting}>
+                      Apply tags
+                    </button>
+                  </div>
+                ) : (
+                  <div className="bulk-action-bar">
+                    <select
+                      value={bulkReviewAction}
+                      onChange={(event) => setBulkReviewAction(event.target.value as BulkAssetAction)}
+                      disabled={isReviewSubmitting}
+                      aria-label="Other actions for selected review assets"
+                    >
+                      <option value="">Other actions</option>
+                      <option value="regenerateThumbnails">Regenerate thumbnails</option>
+                      <option value="deleteSelected">Delete selected</option>
+                    </select>
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      onClick={() => void runReviewBulkAction()}
+                      disabled={isReviewSubmitting || !bulkReviewAction}
+                    >
+                      Run action
+                    </button>
+                  </div>
+                )}
               </div>
             ) : null}
             {isReviewSelectionMode && selectedReviewAssetIds.size === 0 && state.review.assets.length > 0 ? (
@@ -4854,6 +4965,57 @@ export function App() {
               ) : (
                 <p className="table-note">Run the check to see likely alias roots and cleanup guidance.</p>
               )}
+            </section>
+
+            <section className="panel">
+              <div className="panel-heading">
+                <div>
+                  <span className="panel-kicker">DIRECT IMPORT</span>
+                  <h3>Upload files without a full scan</h3>
+                </div>
+              </div>
+              <div className="form-grid form-grid--compact">
+                <label className="field">
+                  <span>Destination root</span>
+                  <select
+                    value={uploadTargetRootId}
+                    onChange={(event) => setUploadTargetRootId(event.target.value)}
+                    disabled={isUploadingFiles}
+                  >
+                    <option value="">Managed uploads (profile-local)</option>
+                    {uploadableRoots.map((root) => (
+                      <option key={root.id} value={root.id}>
+                        {root.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="field">
+                  <span>Files</span>
+                  <input
+                    ref={uploadInputRef}
+                    type="file"
+                    multiple
+                    onChange={(event) => setUploadFiles(Array.from(event.target.files ?? []))}
+                    disabled={isUploadingFiles}
+                  />
+                </label>
+              </div>
+              <p className="table-note">
+                Browser uploads are stored into the selected InboxSource root. If none is selected, they go to this profile&apos;s managed upload area.
+              </p>
+              <div className="review-command-group">
+                <button
+                  type="button"
+                  onClick={() => void submitUploadFiles()}
+                  disabled={isUploadingFiles || uploadFiles.length === 0}
+                >
+                  {isUploadingFiles ? 'Uploading...' : 'Upload files'}
+                </button>
+                <span className="summary-label">
+                  {uploadFiles.length > 0 ? `${formatCount(uploadFiles.length)} selected` : 'No files selected'}
+                </span>
+              </div>
             </section>
 
             <section className="panel">

@@ -113,6 +113,15 @@ type MockState = {
     minFileSizeMb: number
     ignoredNamePrefixes: string
   }
+  serviceConfig: {
+    apiPort: number
+    webPort: number
+    autoLaunchAtLogin: boolean
+    startHiddenOnLaunch: boolean
+  }
+  serviceRunning: boolean
+  servicePid: number | null
+  serviceLastError: string | null
 }
 
 type FolderTreeNode = {
@@ -344,7 +353,72 @@ function createInitialState(): MockState {
       minFileSizeMb: 0,
       ignoredNamePrefixes: '._, ~$',
     },
+    serviceConfig: {
+      apiPort: 43134,
+      webPort: 1435,
+      autoLaunchAtLogin: false,
+      startHiddenOnLaunch: true,
+    },
+    serviceRunning: false,
+    servicePid: null,
+    serviceLastError: null,
   }
+}
+
+function desktopServiceConfigurationPayload() {
+  return mockState.serviceConfig
+}
+
+function desktopServiceStatusPayload() {
+  return {
+    running: mockState.serviceRunning,
+    pid: mockState.servicePid,
+    apiPort: mockState.serviceConfig.apiPort,
+    apiUrl: `http://127.0.0.1:${mockState.serviceConfig.apiPort}`,
+    healthOk: mockState.serviceRunning,
+    webRunning: mockState.serviceRunning,
+    webPort: mockState.serviceConfig.webPort,
+    webUrl: `http://127.0.0.1:${mockState.serviceConfig.webPort}`,
+    webHealthOk: mockState.serviceRunning,
+    lastError: mockState.serviceLastError,
+    logPath: 'mock://desktop-controller.log',
+    binaryPath: 'mock://ghiaccio-api.exe',
+    webRootPath: 'mock://apps/web/dist',
+    autoLaunchAtLogin: mockState.serviceConfig.autoLaunchAtLogin,
+    startHiddenOnLaunch: mockState.serviceConfig.startHiddenOnLaunch,
+  }
+}
+
+function saveDesktopServiceConfiguration(input: {
+  apiPort?: number
+  webPort?: number
+  autoLaunchAtLogin?: boolean
+  startHiddenOnLaunch?: boolean
+}) {
+  mockState.serviceConfig = {
+    apiPort: Number(input.apiPort ?? 43134),
+    webPort: Number(input.webPort ?? 1435),
+    autoLaunchAtLogin: !!input.autoLaunchAtLogin,
+    startHiddenOnLaunch: input.startHiddenOnLaunch ?? true,
+  }
+  return { message: 'Saved desktop controller settings' }
+}
+
+function startDesktopService() {
+  mockState.serviceRunning = true
+  mockState.servicePid = 43124
+  mockState.serviceLastError = null
+  return { message: 'Started API service' }
+}
+
+function stopDesktopService() {
+  mockState.serviceRunning = false
+  mockState.servicePid = null
+  return { message: 'Stopped API service' }
+}
+
+function openDesktopServiceBrowser() {
+  return { message: `Opened browser at http://127.0.0.1:${mockState.serviceConfig.webPort}` }
 }
 
 let mockState = createInitialState()
@@ -1002,6 +1076,21 @@ async function invokeMock<T>(command: string, args?: Record<string, unknown>): P
   switch (command) {
     case 'app_summary':
       return 'Web preview mode active.' as T
+    case 'desktop_service_configuration':
+      return desktopServiceConfigurationPayload() as T
+    case 'desktop_service_status':
+      return desktopServiceStatusPayload() as T
+    case 'save_desktop_service_configuration':
+      return saveDesktopServiceConfiguration(args?.input as never) as T
+    case 'start_desktop_service':
+      return startDesktopService() as T
+    case 'stop_desktop_service':
+      return stopDesktopService() as T
+    case 'restart_desktop_service':
+      stopDesktopService()
+      return startDesktopService() as T
+    case 'open_desktop_service_browser':
+      return openDesktopServiceBrowser() as T
     case 'bootstrap_storage_state':
       return {
         databasePath: 'mock://browser',
@@ -1105,4 +1194,3 @@ export function resolveAssetImageSrc(path: string | null | undefined) {
   }
   return convertFileSrc(path)
 }
-

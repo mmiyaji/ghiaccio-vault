@@ -307,6 +307,16 @@ export type OperationResponse = {
   message: string
 }
 
+export type FileImportResponse = {
+  accepted: boolean
+  importedCount: number
+  skippedCount: number
+  targetRootId: string
+  targetRootName: string
+  managedRootUsed: boolean
+  message: string
+}
+
 export type TagSuggestionsResponse = {
   tags: string[]
 }
@@ -316,6 +326,10 @@ function resolveApiBaseUrl() {
   const fallbackPort = (import.meta.env.VITE_API_PORT as string | undefined)?.trim() || '43121'
 
   if (!configuredBaseUrl) {
+    const currentPort = window.location.port
+    if (currentPort && !['1420', '1421', '1425'].includes(currentPort)) {
+      return window.location.origin
+    }
     return `${window.location.protocol}//${window.location.hostname}:${fallbackPort}`
   }
 
@@ -357,6 +371,25 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
       if (errorBody.error) message = errorBody.error
     } catch {
       // Ignore JSON parse errors for non-JSON failures.
+    }
+    throw new Error(message)
+  }
+
+  return (await response.json()) as T
+}
+
+async function requestFormData<T>(path: string, body: FormData): Promise<T> {
+  const response = await fetch(`${apiBaseUrl}${path}`, {
+    method: 'POST',
+    body,
+  })
+
+  if (!response.ok) {
+    let message = `${response.status} ${response.statusText}`
+    try {
+      const errorBody = (await response.json()) as { error?: string }
+      if (errorBody.error) message = errorBody.error
+    } catch {
     }
     throw new Error(message)
   }
@@ -433,6 +466,16 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(input),
     }),
+  uploadFiles: (files: File[], targetRootId?: string | null) => {
+    const body = new FormData()
+    if (targetRootId) {
+      body.append('targetRootId', targetRootId)
+    }
+    for (const file of files) {
+      body.append('files', file, file.name)
+    }
+    return requestFormData<FileImportResponse>('/api/v1/import/files', body)
+  },
   tags: () => request<TagSuggestionsResponse>('/api/v1/tags'),
   reviewQueue: (input?: AssetListQuery) =>
     request<PagedAssetResponse>(withPaging('/api/v1/review-queue', input)),

@@ -16,7 +16,7 @@ use argon2::{
     password_hash::SaltString,
 };
 use axum::body::Body;
-use axum::extract::{Path as AxumPath, Query, State};
+use axum::extract::{Multipart, Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
@@ -422,6 +422,18 @@ pub struct OperationResponse {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct FileImportResponse {
+    accepted: bool,
+    imported_count: usize,
+    skipped_count: usize,
+    target_root_id: String,
+    target_root_name: String,
+    managed_root_used: bool,
+    message: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TagSuggestionsResponse {
     tags: Vec<String>,
 }
@@ -705,6 +717,7 @@ pub async fn run_server(config: ApiServerConfig) -> anyhow::Result<()> {
         )
         .route("/api/v1/assets/{asset_id}/rating", post(update_asset_rating))
         .route("/api/v1/assets/bulk-tags", post(update_asset_tags_bulk))
+        .route("/api/v1/import/files", post(import_files))
         .route("/api/v1/review-queue/{asset_id}/apply", post(apply_review_decision))
         .route("/api/v1/review-queue/{asset_id}/defer", post(defer_review_asset))
         .route("/api/v1/scan-jobs", post(start_scan_job))
@@ -3519,6 +3532,97 @@ async fn apply_review_decision(
     Ok((StatusCode::OK, Json(result)))
 }
 
+async fn import_files(
+    State(state): State<ApiState>,
+    mut multipart: Multipart,
+) -> Result<(StatusCode, Json<FileImportResponse>), ApiError> {
+    let database = open_database_for_state(&state)?;
+    let app_data_dir = current_app_data_dir(&state);
+
+    let mut requested_root_id: Option<String> = None;
+    let mut imported_count = 0usize;
+    let mut skipped_count = 0usize;
+    let mut resolved_target: Option<(ghiaccio_core::domain::StorageRoot, bool)> = None;
+
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|error| ApiError::bad_request(format!("failed to read multipart field: {error}")))?
+    {
+        let name = field.name().unwrap_or_default().to_string();
+        if name == "targetRootId" {
+            let value = field
+                .text()
+                .await
+                .map_err(|error| ApiError::bad_request(format!("failed to read target root id: {error}")))?;
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                requested_root_id = Some(trimmed.to_string());
+            }
+            continue;
+        }
+
+        if name != "files" {
+            continue;
+        }
+
+        let file_name = field
+            .file_name()
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| format!("upload-{}", now_epoch_ms()));
+
+        if !is_supported_video_filename(&file_name) {
+            skipped_count += 1;
+            continue;
+        }
+
+        if resolved_target.is_none() {
+            resolved_target = Some(resolve_upload_target_root(&database, &app_data_dir, requested_root_id.as_deref())?);
+        }
+        let (target_root, _) = resolved_target
+            .as_ref()
+            .expect("resolved target root should exist before importing");
+
+        let bytes = field
+            .bytes()
+            .await
+            .map_err(|error| ApiError::bad_request(format!("failed to read uploaded file {file_name}: {error}")))?;
+
+        import_uploaded_file_bytes(&database, target_root, &file_name, &bytes, requested_root_id.as_deref())?;
+        imported_count += 1;
+    }
+
+    let (target_root, managed_root_used) = resolved_target
+        .unwrap_or(resolve_upload_target_root(&database, &app_data_dir, requested_root_id.as_deref())?);
+
+    Ok((
+        StatusCode::OK,
+        Json(FileImportResponse {
+            accepted: imported_count > 0,
+            imported_count,
+            skipped_count,
+            target_root_id: target_root.id.0.clone(),
+            target_root_name: target_root.name.clone(),
+            managed_root_used,
+            message: if imported_count > 0 {
+                format!(
+                    "Imported {imported_count} file(s) into {}{}",
+                    target_root.name,
+                    if skipped_count > 0 {
+                        format!(" and skipped {skipped_count} unsupported file(s)")
+                    } else {
+                        String::new()
+                    }
+                )
+            } else if skipped_count > 0 {
+                format!("Skipped {skipped_count} unsupported file(s)")
+            } else {
+                "No files were uploaded".into()
+            },
+        }),
+    ))
+}
+
 async fn defer_review_asset(
     State(state): State<ApiState>,
     AxumPath(asset_id): AxumPath<String>,
@@ -3785,6 +3889,328 @@ fn find_storage_root(
         .into_iter()
         .find(|root| root.id.0 == storage_root_id)
         .ok_or_else(|| ApiError::bad_request(format!("storage root not found: {storage_root_id}")))
+}
+
+fn resolve_upload_target_root(
+    database: &SqliteDatabase,
+    app_data_dir: &Path,
+    requested_root_id: Option<&str>,
+) -> Result<(ghiaccio_core::domain::StorageRoot, bool), ApiError> {
+    if let Some(storage_root_id) = requested_root_id {
+        let root = find_storage_root(database, storage_root_id)?;
+        if root.role != StorageRole::InboxSource {
+            return Err(ApiError::bad_request("uploads are only supported for InboxSource roots"));
+        }
+        if !root.writable {
+            return Err(ApiError::bad_request("selected storage root is not writable"));
+        }
+        fs::create_dir_all(&root.root_path).map_err(|error| {
+            ApiError::internal(format!(
+                "failed to prepare upload directory {}: {error}",
+                root.root_path.display()
+            ))
+        })?;
+        return Ok((root, false));
+    }
+
+    ensure_managed_upload_root(database, app_data_dir).map(|root| (root, true))
+}
+
+fn ensure_managed_upload_root(
+    database: &SqliteDatabase,
+    app_data_dir: &Path,
+) -> Result<ghiaccio_core::domain::StorageRoot, ApiError> {
+    const MANAGED_UPLOAD_ROOT_ID: &str = "root-managed-uploads";
+
+    if let Ok(existing) = find_storage_root(database, MANAGED_UPLOAD_ROOT_ID) {
+        fs::create_dir_all(&existing.root_path).map_err(|error| {
+            ApiError::internal(format!(
+                "failed to prepare managed upload root {}: {error}",
+                existing.root_path.display()
+            ))
+        })?;
+        return Ok(existing);
+    }
+
+    let root_path = app_data_dir.join("uploads");
+    fs::create_dir_all(&root_path).map_err(|error| {
+        ApiError::internal(format!(
+            "failed to create managed upload root {}: {error}",
+            root_path.display()
+        ))
+    })?;
+
+    let root = ghiaccio_core::domain::StorageRoot {
+        id: StorageRootId(MANAGED_UPLOAD_ROOT_ID.into()),
+        name: "Managed uploads".into(),
+        root_path,
+        storage_type: StorageType::Local,
+        role: StorageRole::InboxSource,
+        availability: StorageAvailability::Online,
+        writable: true,
+    };
+    database
+        .save_storage_root(&root)
+        .map_err(|error| ApiError::internal(format!("failed to save managed upload root: {error}")))?;
+    Ok(root)
+}
+
+fn import_uploaded_file_bytes(
+    database: &SqliteDatabase,
+    target_root: &ghiaccio_core::domain::StorageRoot,
+    original_file_name: &str,
+    bytes: &[u8],
+    requested_root_id: Option<&str>,
+) -> Result<(), ApiError> {
+    let imported_at_epoch_ms = now_epoch_ms();
+    let safe_file_name = sanitize_upload_file_name(original_file_name);
+    let now = Local::now();
+    let target_directory = target_root
+        .root_path
+        .join("uploaded")
+        .join(now.format("%Y").to_string())
+        .join(now.format("%m").to_string())
+        .join(now.format("%d").to_string());
+    fs::create_dir_all(&target_directory).map_err(|error| {
+        ApiError::internal(format!(
+            "failed to create upload subdirectory {}: {error}",
+            target_directory.display()
+        ))
+    })?;
+
+    let target_path = unique_upload_path(&target_directory, &safe_file_name);
+    fs::write(&target_path, bytes).map_err(|error| {
+        ApiError::internal(format!("failed to write uploaded file {}: {error}", target_path.display()))
+    })?;
+
+    let file_size_bytes = fs::metadata(&target_path)
+        .map_err(|error| ApiError::internal(format!("failed to stat uploaded file {}: {error}", target_path.display())))?
+        .len();
+    let content_signature = compute_uploaded_content_signature(&target_path, file_size_bytes)?;
+    let file_stem = target_path
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or("upload");
+    let asset_id = VideoAssetId(make_id("asset", &format!("{file_stem}-{imported_at_epoch_ms}")));
+    let asset = VideoAsset {
+        id: asset_id.clone(),
+        area: AssetArea::Inbox,
+        review_status: ReviewStatus::New,
+        retention_class: RetentionClass::Normal,
+        imported_at_epoch_ms,
+        play_count: 0,
+        last_played_at_epoch_ms: None,
+        last_reviewed_at_epoch_ms: None,
+        metadata_status: ghiaccio_core::domain::MetadataStatus::Queued,
+        thumbnail_status: ThumbnailStatus::Queued,
+        media_health_status: MediaHealthStatus::Healthy,
+        media_health_note: None,
+        metadata: None,
+        primary_thumbnail_id: None,
+        tags: vec![],
+        rating: None,
+        comment: Some(match requested_root_id {
+            Some(_) => format!("Uploaded via web UI into {}", target_root.name),
+            None => "Uploaded via web UI into managed uploads".into(),
+        }),
+        deleted_at_epoch_ms: None,
+    };
+    let instance = AssetInstance {
+        id: ghiaccio_core::domain::AssetInstanceId(make_id("instance", &asset_id.0)),
+        asset_id: asset_id.clone(),
+        storage_root_id: target_root.id.clone(),
+        watch_folder_id: None,
+        path: target_path.clone(),
+        file_size_bytes,
+        kind: AssetInstanceKind::Primary,
+        status: AssetInstanceStatus::Present,
+        discovered_at_epoch_ms: imported_at_epoch_ms,
+        created_at_epoch_ms: imported_at_epoch_ms,
+        modified_at_epoch_ms: Some(imported_at_epoch_ms),
+        content_signature: Some(content_signature),
+        last_seen_scan_session_id: None,
+    };
+
+    database
+        .upsert_asset(&asset)
+        .map_err(|error| ApiError::internal(format!("failed to save uploaded asset: {error}")))?;
+    database
+        .upsert_instance(&instance)
+        .map_err(|error| ApiError::internal(format!("failed to save uploaded asset instance: {error}")))?;
+    queue_media_enrichment_job(database, &asset.id, 250)?;
+    database
+        .record_history_event(
+            &asset.id,
+            "asset_uploaded",
+            Some(
+                &json!({
+                    "path": target_path.display().to_string(),
+                    "storageRootId": target_root.id.0,
+                    "storageRootName": target_root.name,
+                    "source": "web-upload"
+                })
+                .to_string(),
+            ),
+        )
+        .map_err(|error| ApiError::internal(format!("failed to record upload history: {error}")))?;
+
+    Ok(())
+}
+
+fn unique_upload_path(directory: &Path, file_name: &str) -> PathBuf {
+    let candidate = directory.join(file_name);
+    if !candidate.exists() {
+        return candidate;
+    }
+
+    let stem = Path::new(file_name)
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .unwrap_or("upload");
+    let extension = Path::new(file_name)
+        .extension()
+        .and_then(|value| value.to_str())
+        .filter(|value| !value.is_empty());
+
+    for index in 2..10_000 {
+        let file_name = match extension {
+            Some(extension) => format!("{stem}-{index}.{extension}"),
+            None => format!("{stem}-{index}"),
+        };
+        let next = directory.join(file_name);
+        if !next.exists() {
+            return next;
+        }
+    }
+
+    directory.join(format!("{}-{}", stem, now_epoch_ms()))
+}
+
+fn sanitize_upload_file_name(file_name: &str) -> String {
+    let filtered = file_name
+        .chars()
+        .map(|character| match character {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            character if character.is_control() => '_',
+            character => character,
+        })
+        .collect::<String>();
+    let trimmed = filtered.trim().trim_matches('.').trim();
+    if trimmed.is_empty() {
+        format!("upload-{}.bin", now_epoch_ms())
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn is_supported_video_filename(file_name: &str) -> bool {
+    Path::new(file_name)
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(|value| value.to_ascii_lowercase())
+        .is_some_and(|extension| {
+            matches!(
+                extension.as_str(),
+                "mp4"
+                    | "mp4v"
+                    | "mov"
+                    | "m4v"
+                    | "mkv"
+                    | "avi"
+                    | "wmv"
+                    | "flv"
+                    | "ts"
+                    | "mts"
+                    | "m2ts"
+                    | "mpg"
+                    | "mpeg"
+                    | "webm"
+                    | "ogv"
+                    | "3gp"
+                    | "mxf"
+            )
+        })
+}
+
+fn compute_uploaded_content_signature(file_path: &Path, file_size_bytes: u64) -> Result<String, ApiError> {
+    const FULL_FINGERPRINT_LIMIT_BYTES: u64 = 8 * 1024 * 1024;
+    const MAX_SIGNATURE_SAMPLE_BYTES: usize = 1024 * 1024;
+    const FNV1A_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
+    const FNV1A_PRIME: u64 = 0x100000001b3;
+
+    fn hash_bytes(bytes: &[u8]) -> u64 {
+        let mut hash = FNV1A_OFFSET_BASIS;
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(FNV1A_PRIME);
+        }
+        hash
+    }
+
+    fn read_signature_chunk(file: &mut fs::File, offset: u64, length: usize) -> Result<Vec<u8>, ApiError> {
+        use std::io::{Read, Seek};
+
+        file.seek(std::io::SeekFrom::Start(offset))
+            .map_err(|error| ApiError::internal(format!("failed to seek while fingerprinting: {error}")))?;
+        let mut buffer = vec![0; length];
+        file.read_exact(&mut buffer)
+            .map_err(|error| ApiError::internal(format!("failed to read fingerprint chunk: {error}")))?;
+        Ok(buffer)
+    }
+
+    let mut file = fs::File::open(file_path)
+        .map_err(|error| ApiError::internal(format!("failed to open {} for fingerprinting: {error}", file_path.display())))?;
+
+    if file_size_bytes <= FULL_FINGERPRINT_LIMIT_BYTES {
+        use std::io::Read;
+
+        let mut bytes = Vec::with_capacity(file_size_bytes as usize);
+        file.read_to_end(&mut bytes)
+            .map_err(|error| ApiError::internal(format!("failed to read {} for fingerprinting: {error}", file_path.display())))?;
+        return Ok(format!("fp1:{file_size_bytes}:full:{:016x}", hash_bytes(&bytes)));
+    }
+
+    let sample_len = usize::try_from((file_size_bytes / 4).max(1))
+        .unwrap_or(MAX_SIGNATURE_SAMPLE_BYTES)
+        .min(MAX_SIGNATURE_SAMPLE_BYTES);
+    let sample_len_u64 = sample_len as u64;
+    let mid_offset = (file_size_bytes / 2).saturating_sub(sample_len_u64 / 2);
+    let tail_offset = file_size_bytes.saturating_sub(sample_len_u64);
+
+    let head = read_signature_chunk(&mut file, 0, sample_len)?;
+    let middle = read_signature_chunk(&mut file, mid_offset, sample_len)?;
+    let tail = read_signature_chunk(&mut file, tail_offset, sample_len)?;
+
+    Ok(format!(
+        "fp1:{file_size_bytes}:sample:{sample_len}:{:016x}:{:016x}:{:016x}",
+        hash_bytes(&head),
+        hash_bytes(&middle),
+        hash_bytes(&tail)
+    ))
+}
+
+fn queue_media_enrichment_job(
+    database: &SqliteDatabase,
+    asset_id: &VideoAssetId,
+    priority: i32,
+) -> Result<(), ApiError> {
+    let job = ghiaccio_core::domain::MediaEnrichmentJob {
+        id: ghiaccio_core::domain::MediaEnrichmentJobId(format!("media-{}", asset_id.0)),
+        asset_id: asset_id.clone(),
+        scan_session_id: None,
+        kind: ghiaccio_core::domain::MediaEnrichmentJobKind::HydrateAsset,
+        status: MediaEnrichmentJobStatus::Queued,
+        priority,
+        requested_at_epoch_ms: now_epoch_ms(),
+        started_at_epoch_ms: None,
+        completed_at_epoch_ms: None,
+        error_message: None,
+    };
+    database
+        .upsert_media_enrichment_job(&job)
+        .map_err(|error| ApiError::internal(format!("failed to enqueue media job: {error}")))?;
+    Ok(())
 }
 
 fn select_primary_thumbnail_internal(
