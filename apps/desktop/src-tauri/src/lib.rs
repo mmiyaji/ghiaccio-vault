@@ -15,7 +15,7 @@ use axum::{
     body::{to_bytes, Body},
     middleware,
     extract::{Request, State},
-    http::{header, HeaderMap, HeaderValue, StatusCode},
+    http::{header, HeaderValue, StatusCode},
     response::Response,
     routing::any,
     Router,
@@ -39,6 +39,8 @@ use ghiaccio_db::{
 };
 use ghiaccio_media::{FfmpegInspector, FfmpegPaths, MediaInspector, ProbeRequest, ThumbnailRequest};
 use ghiaccio_organizer::{plan_destination_relative_path, plan_organization};
+use rand::RngCore;
+use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tauri::Manager;
@@ -293,6 +295,7 @@ struct DesktopServiceStatus {
 struct WebProxyState {
     api_port: u16,
     index_html_path: PathBuf,
+    api_token: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -340,30 +343,6 @@ fn desktop_bind_host(config: &DesktopServiceConfig) -> &'static str {
 
 fn desktop_local_url(port: u16) -> String {
     format!("http://127.0.0.1:{port}")
-}
-
-fn desktop_runtime_api_base_url(state: &WebProxyState, headers: &HeaderMap) -> String {
-    let local_url = desktop_local_url(state.api_port);
-    let Some(host) = headers
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    else {
-        return local_url;
-    };
-
-    let hostname = host
-        .split_once(':')
-        .map(|(name, _)| name)
-        .unwrap_or(host)
-        .trim_matches('[')
-        .trim_matches(']');
-    if hostname.is_empty() {
-        return local_url;
-    }
-
-    format!("http://{hostname}:{}", state.api_port)
 }
 
 #[derive(Debug, Serialize)]
@@ -859,6 +838,36 @@ fn controller_settings_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     Ok(app_data_dir.join("desktop-controller.json"))
 }
 
+fn controller_api_token_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let app_data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| format!("failed to resolve app data dir: {error}"))?;
+    fs::create_dir_all(&app_data_dir)
+        .map_err(|error| format!("failed to create app data dir {}: {error}", app_data_dir.display()))?;
+    Ok(app_data_dir.join("desktop-controller-api.token"))
+}
+
+fn generate_api_token() -> String {
+    let mut bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn load_or_create_controller_api_token(app: &tauri::AppHandle) -> Result<String, String> {
+    let path = controller_api_token_path(app)?;
+    if let Ok(raw) = fs::read_to_string(&path) {
+        let token = raw.trim();
+        if !token.is_empty() {
+            return Ok(token.to_string());
+        }
+    }
+    let token = generate_api_token();
+    fs::write(&path, &token)
+        .map_err(|error| format!("failed to write API token {}: {error}", path.display()))?;
+    Ok(token)
+}
+
 fn controller_log_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     let app_data_dir = app
         .path()
@@ -1114,12 +1123,16 @@ async fn proxy_api_request(
 
     let mut upstream = client.request(method, target_url);
     for (name, value) in parts.headers.iter() {
-        if name.as_str().eq_ignore_ascii_case("host") {
+        if name.as_str().eq_ignore_ascii_case("host")
+            || name.as_str().eq_ignore_ascii_case("authorization")
+            || name.as_str().eq_ignore_ascii_case("x-ghiaccio-api-token")
+        {
             continue;
         }
         upstream = upstream.header(name, value);
     }
     let upstream_response = upstream
+        .bearer_auth(&state.api_token)
         .body(body_bytes)
         .send()
         .await
@@ -1145,10 +1158,17 @@ async fn proxy_api_request(
 }
 
 async fn desktop_runtime_config_js(
-    State(state): State<WebProxyState>,
+    State(_state): State<WebProxyState>,
     request: Request,
 ) -> Result<Response<Body>, StatusCode> {
-    let api_base_url = desktop_runtime_api_base_url(&state, request.headers());
+    let host = request
+        .headers()
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("127.0.0.1");
+    let api_base_url = format!("http://{host}");
     let payload = format!(
         "window.__GHIACCIO_API_BASE_URL__ = {};",
         serde_json::to_string(&api_base_url).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
@@ -1218,6 +1238,7 @@ fn start_web_server_internal(app: &tauri::AppHandle) -> Result<OperationResult, 
     }
 
     let web_root = resolve_web_dist_path(app)?;
+    let api_token = load_or_create_controller_api_token(app)?;
     let bind_host = desktop_bind_host(&config);
     let std_listener = TcpListener::bind((bind_host, config.web_port))
         .map_err(|error| format!("failed to bind web server on {bind_host}:{}: {error}", config.web_port))?;
@@ -1236,6 +1257,7 @@ fn start_web_server_internal(app: &tauri::AppHandle) -> Result<OperationResult, 
         .with_state(WebProxyState {
             api_port: config.api_port,
             index_html_path: index_file.clone(),
+            api_token,
         })
         .fallback_service(
             ServeDir::new(&web_root)
@@ -1336,11 +1358,18 @@ fn current_service_status(app: &tauri::AppHandle) -> Result<DesktopServiceStatus
     }
 
     let api_url = format!("http://127.0.0.1:{}", config.api_port);
+    let api_token = load_or_create_controller_api_token(app)?;
     let health_ok = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_millis(800))
         .build()
         .ok()
-        .and_then(|client| client.get(format!("{api_url}/health")).send().ok())
+        .and_then(|client| {
+            client
+                .get(format!("{api_url}/health"))
+                .bearer_auth(&api_token)
+                .send()
+                .ok()
+        })
         .map(|response| response.status().is_success())
         .unwrap_or(false);
     let web_url = format!("http://127.0.0.1:{}", config.web_port);
@@ -1453,6 +1482,7 @@ fn start_api_service_internal(app: &tauri::AppHandle) -> Result<OperationResult,
     }
 
     let api_exe = resolve_api_executable_path(app)?;
+    let api_token = load_or_create_controller_api_token(app)?;
     let working_dir = api_exe
         .parent()
         .map(Path::to_path_buf)
@@ -1464,6 +1494,7 @@ fn start_api_service_internal(app: &tauri::AppHandle) -> Result<OperationResult,
         .arg("--port")
         .arg(config.api_port.to_string())
         .current_dir(working_dir)
+        .env("GHIACCIO_API_TOKEN", &api_token)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());

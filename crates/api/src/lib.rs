@@ -16,8 +16,9 @@ use argon2::{
     password_hash::SaltString,
 };
 use axum::body::Body;
-use axum::extract::{Multipart, Path as AxumPath, Query, State};
+use axum::extract::{Multipart, Path as AxumPath, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
@@ -58,6 +59,7 @@ pub struct ApiServerConfig {
     pub app_data_dir: PathBuf,
     pub bind_addr: SocketAddr,
     pub desktop_worker_executable: PathBuf,
+    pub api_token: Option<String>,
 }
 
 #[derive(Clone)]
@@ -71,6 +73,7 @@ struct ApiState {
     scan_active: Arc<AtomicBool>,
     media_active: Arc<AtomicBool>,
     organization_active: Arc<AtomicBool>,
+    api_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -656,7 +659,42 @@ impl IntoResponse for ApiError {
     }
 }
 
+async fn require_api_auth(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    let Some(expected_token) = state.api_token.as_deref() else {
+        return Ok(next.run(request).await);
+    };
+    let authorized = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .is_some_and(|token| token == expected_token)
+        || headers
+            .get("x-ghiaccio-api-token")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|token| token == expected_token);
+
+    if authorized {
+        Ok(next.run(request).await)
+    } else {
+        Err(ApiError {
+            status: StatusCode::UNAUTHORIZED,
+            message: "API authentication is required".into(),
+        })
+    }
+}
+
 pub async fn run_server(config: ApiServerConfig) -> anyhow::Result<()> {
+    if !config.bind_addr.ip().is_loopback() && config.api_token.as_deref().is_none_or(str::is_empty) {
+        anyhow::bail!(
+            "GHIACCIO_API_TOKEN or --api-token is required when binding outside loopback"
+        );
+    }
+
     let profiles = prepare_profiles(&config.app_data_dir)?;
     let current_profile_dir = profile_app_data_dir(&config.app_data_dir, &profiles.current_profile_id);
     recover_stale_background_jobs(&current_profile_dir)?;
@@ -671,6 +709,7 @@ pub async fn run_server(config: ApiServerConfig) -> anyhow::Result<()> {
         scan_active: Arc::new(AtomicBool::new(false)),
         media_active: Arc::new(AtomicBool::new(false)),
         organization_active: Arc::new(AtomicBool::new(false)),
+        api_token: config.api_token.filter(|value| !value.trim().is_empty()),
     };
 
     let router = Router::new()
@@ -733,6 +772,7 @@ pub async fn run_server(config: ApiServerConfig) -> anyhow::Result<()> {
         .route("/api/v1/media-jobs/process-queue", post(start_media_job))
         .route("/api/v1/media-jobs/retry-failed", post(retry_failed_media_jobs))
         .route("/api/v1/media-jobs/{job_id}/retry", post(retry_media_job))
+        .layer(middleware::from_fn_with_state(state.clone(), require_api_auth))
         .layer(CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any))
         .with_state(state);
 
@@ -816,6 +856,10 @@ pub fn parse_config_from_env_and_args() -> anyhow::Result<ApiServerConfig> {
         .and_then(|value| value.parse::<u16>().ok())
         .unwrap_or(43121);
     let mut app_data_dir = default_app_data_dir()?;
+    let mut api_token = env::var("GHIACCIO_API_TOKEN")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -840,6 +884,12 @@ pub fn parse_config_from_env_and_args() -> anyhow::Result<ApiServerConfig> {
                 };
                 app_data_dir = PathBuf::from(value);
             }
+            "--api-token" => {
+                let Some(value) = args.next() else {
+                    return Err(anyhow::anyhow!("missing value for --api-token"));
+                };
+                api_token = Some(value.trim().to_string()).filter(|value| !value.is_empty());
+            }
             _ => {}
         }
     }
@@ -850,6 +900,7 @@ pub fn parse_config_from_env_and_args() -> anyhow::Result<ApiServerConfig> {
             .parse()
             .with_context(|| format!("invalid bind address: {host}:{port}"))?,
         desktop_worker_executable: resolve_desktop_worker_executable()?,
+        api_token,
     })
 }
 
