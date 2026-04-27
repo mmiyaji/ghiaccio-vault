@@ -2,7 +2,7 @@ use std::env;
 use std::fs;
 use std::io::SeekFrom;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -2723,17 +2723,13 @@ async fn storage_root_folder_tree(
 ) -> Result<Json<Vec<FolderTreeNodeResponse>>, ApiError> {
     let database = open_database_for_state(&state)?;
     let storage_root = find_storage_root(&database, &storage_root_id)?;
-    let relative_path = query
-        .relative_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty() && *value != ".");
-    let start_path = relative_path
-        .map(|value| storage_root.root_path.join(value))
-        .unwrap_or_else(|| storage_root.root_path.clone());
-    if !start_path.exists() {
+    let Some(start_path) = resolve_existing_child_path(
+        &storage_root.root_path,
+        query.relative_path.as_deref(),
+        "folder tree path",
+    )? else {
         return Ok(Json(Vec::new()));
-    }
+    };
     let max_depth = query.max_depth.unwrap_or(2).max(1);
     Ok(Json(collect_directory_tree(
         &storage_root.root_path,
@@ -2761,13 +2757,21 @@ async fn save_storage_root_folder_selection(
         .collect::<Vec<_>>();
 
     let desired_paths = if input.include_root {
-        vec![storage_root.root_path.clone()]
+        vec![resolve_existing_child_path(&storage_root.root_path, None, "folder selection")?
+            .ok_or_else(|| ApiError::bad_request("storage root path does not exist"))?]
     } else {
         input
             .selected_relative_paths
             .iter()
-            .map(|relative| storage_root.root_path.join(relative))
-            .collect::<Vec<_>>()
+            .map(|relative| {
+                resolve_existing_child_path(
+                    &storage_root.root_path,
+                    Some(relative.as_str()),
+                    "folder selection path",
+                )?
+                .ok_or_else(|| ApiError::bad_request(format!("folder selection path does not exist: {relative}")))
+            })
+            .collect::<Result<Vec<_>, _>>()?
     };
 
     for folder in &managed_watch_folders {
@@ -5043,6 +5047,11 @@ fn query_asset_list_rows(
         .query_row(&count_sql, params_from_iter(params.iter()), |row| row.get(0))
         .map_err(|error| ApiError::internal(format!("failed to count asset rows: {error}")))?;
 
+    let page_limit_sql = if use_seeded_random {
+        String::new()
+    } else {
+        format!(" LIMIT ?{} OFFSET ?{}", params.len() + 1, params.len() + 2)
+    };
     let page_sql = format!(
         "{preferred_instance_cte}
         SELECT
@@ -5074,15 +5083,20 @@ fn query_asset_list_rows(
         LEFT JOIN storage_roots sr ON sr.id = pi.storage_root_id
         LEFT JOIN duplicate_signatures ds ON ds.content_signature = pi.content_signature
         WHERE {where_sql}
-        ORDER BY {order_sql}"
+        ORDER BY {order_sql}{page_limit_sql}"
     );
 
+    let mut page_params = params.clone();
+    if !use_seeded_random {
+        page_params.push(limit.to_string());
+        page_params.push(offset.min(total).to_string());
+    }
     let mut statement = database
         .connection()
         .prepare(&page_sql)
         .map_err(|error| ApiError::internal(format!("failed to prepare asset list query: {error}")))?;
     let rows = statement
-        .query_map(params_from_iter(params.iter()), |row| {
+        .query_map(params_from_iter(page_params.iter()), |row| {
             Ok(AssetListSqlRow {
                 id: row.get("id")?,
                 path: row.get("path")?,
@@ -5116,11 +5130,15 @@ fn query_asset_list_rows(
     } else {
         rows
     };
-    let rows = rows
-        .into_iter()
-        .skip(offset.min(total))
-        .take(limit)
-        .collect::<Vec<_>>();
+    let rows = if use_seeded_random {
+        rows
+            .into_iter()
+            .skip(offset.min(total))
+            .take(limit)
+            .collect::<Vec<_>>()
+    } else {
+        rows
+    };
     let tag_map = load_tags_for_asset_ids(
         database,
         &rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
@@ -5394,6 +5412,51 @@ fn relative_label_from_root(root_path: &Path, target_path: &Path) -> String {
         .unwrap_or_else(|| ".".into())
 }
 
+fn resolve_existing_child_path(
+    root_path: &Path,
+    relative_path: Option<&str>,
+    label: &str,
+) -> Result<Option<PathBuf>, ApiError> {
+    let relative_path = relative_path
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && *value != ".");
+
+    if let Some(relative_path) = relative_path {
+        let relative = Path::new(relative_path);
+        if relative.is_absolute()
+            || relative.components().any(|component| {
+                matches!(
+                    component,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            })
+        {
+            return Err(ApiError::bad_request(format!(
+                "{label} must stay inside the storage root"
+            )));
+        }
+    }
+
+    let Ok(canonical_root) = root_path.canonicalize() else {
+        return Ok(None);
+    };
+    let candidate = relative_path
+        .map(|value| root_path.join(value))
+        .unwrap_or_else(|| root_path.to_path_buf());
+    if !candidate.exists() {
+        return Ok(None);
+    }
+    let canonical_candidate = candidate
+        .canonicalize()
+        .map_err(|error| ApiError::internal(format!("failed to resolve {label}: {error}")))?;
+    if !canonical_candidate.starts_with(&canonical_root) {
+        return Err(ApiError::bad_request(format!(
+            "{label} must stay inside the storage root"
+        )));
+    }
+    Ok(Some(candidate))
+}
+
 fn collect_directory_tree(
     root_path: &Path,
     current_path: &Path,
@@ -5578,7 +5641,7 @@ fn now_epoch_ms() -> u64 {
 mod tests {
     use super::{
         hash_profile_passcode, prepare_profiles, profile_app_data_dir, profile_summary,
-        profiles_metadata_path, verify_profile_passcode,
+        profiles_metadata_path, resolve_existing_child_path, verify_profile_passcode,
     };
     use std::fs;
     use std::path::PathBuf;
@@ -5639,6 +5702,31 @@ mod tests {
         let summary = profile_summary(&root, profile);
         assert!(summary.locked);
         assert!(summary.unlock_required);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn folder_path_resolution_rejects_parent_traversal() {
+        let root = unique_temp_dir("folder-traversal");
+        fs::create_dir_all(root.join("inside")).unwrap();
+
+        let error = resolve_existing_child_path(&root, Some("../outside"), "folder selection")
+            .expect_err("parent traversal should be rejected");
+        assert_eq!(error.status, axum::http::StatusCode::BAD_REQUEST);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn folder_path_resolution_allows_existing_child() {
+        let root = unique_temp_dir("folder-child");
+        fs::create_dir_all(root.join("inside")).unwrap();
+
+        let resolved = resolve_existing_child_path(&root, Some("inside"), "folder selection")
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved, root.join("inside"));
 
         let _ = fs::remove_dir_all(&root);
     }

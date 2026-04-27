@@ -1197,5 +1197,9 @@ export function resolveAssetImageSrc(path: string | null | undefined) {
   if (isBrowserMockMode()) {
     return path
   }
+  const normalizedPath = path.replace(/\\/g, '/').toLowerCase()
+  if (!normalizedPath.includes('/thumbnails/')) {
+    return null
+  }
   return convertFileSrc(path)
 }
