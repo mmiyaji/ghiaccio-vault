@@ -5,6 +5,12 @@ use anyhow::{Context, bail};
 use ghiaccio_core::domain::{ThumbnailArtifact, ThumbnailKind, ThumbnailSource, VideoMetadata};
 use serde::{Deserialize, Serialize};
 
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MediaBackend {
     Ffmpeg,
@@ -71,6 +77,7 @@ impl FfmpegInspector {
 
     pub fn ffprobe_command(&self, input_path: &Path) -> Command {
         let mut command = Command::new(self.ffprobe_bin());
+        configure_background_command(&mut command);
         command.args([
             "-v",
             "quiet",
@@ -85,6 +92,7 @@ impl FfmpegInspector {
 
     pub fn ffmpeg_thumbnail_command(&self, request: &ThumbnailRequest) -> Command {
         let mut command = Command::new(self.ffmpeg_bin());
+        configure_background_command(&mut command);
         command.arg("-y");
         if let Some(position_ms) = request.position_ms {
             command.args(["-ss", &format_seconds(position_ms)]);
@@ -181,6 +189,13 @@ impl FfmpegInspector {
                 position_ms: Some(position_ms),
             })
             .collect()
+    }
+}
+
+fn configure_background_command(command: &mut Command) {
+    #[cfg(windows)]
+    {
+        command.creation_flags(CREATE_NO_WINDOW);
     }
 }
 

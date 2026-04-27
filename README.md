@@ -169,14 +169,13 @@ pnpm.cmd desktop:dev
 Packaged desktop installer build:
 
 ```powershell
-pnpm.cmd desktop:build
+pnpm.cmd desktop:installer
 ```
 
 Equivalent explicit commands:
 
 ```powershell
-pnpm.cmd desktop:bundle-resources
-pnpm.cmd desktop:installer
+powershell -ExecutionPolicy Bypass -File scripts/build-installer.ps1
 ```
 
 ## Fixed runtime workflow on Windows
@@ -235,17 +234,48 @@ Primary package scripts:
 - `desktop:stop`
   - stop desktop shell processes
 - `desktop:bundle-resources`
-  - rebuild `apps/web` and refresh `apps/desktop/src-tauri/bundle-resources`
+  - cleanly rebuild `apps/web`, build release API / worker exes, and refresh `apps/desktop/src-tauri/bundle-resources`
 - `desktop:build`
-  - create MSI and NSIS installers
+  - create MSI and NSIS installers through the dedicated installer script
 - `desktop:installer`
   - alias for `desktop:build`
 
 Desktop build notes:
 
-- `desktop:build` now depends on a fresh `apps/web` production build
-- bundled web assets are staged under `apps/desktop/src-tauri/bundle-resources/`
+- use `desktop:installer` as the canonical installer build command
+- the installer build now performs a clean `apps/web` production rebuild before bundling
+- release `ghiaccio-api.exe` and `ghiaccio-desktop.exe` are rebuilt from `target/release` and copied into `apps/desktop/src-tauri/bundle-resources/api/`
+- bundled web assets are staged under `apps/desktop/src-tauri/bundle-resources/web/dist/`
 - that staging directory is generated and ignored by git
+
+### Reliable installer build
+
+Use this when preparing a distributable installer:
+
+```powershell
+pnpm.cmd desktop:installer
+```
+
+What it guarantees:
+
+1. Deletes the previous `apps/web/dist` bundle before rebuilding the web client
+2. Rebuilds release `ghiaccio-api.exe`
+3. Rebuilds release `ghiaccio-desktop.exe`
+4. Copies both executables into `apps/desktop/src-tauri/bundle-resources/api/`
+5. Copies the fresh web bundle into `apps/desktop/src-tauri/bundle-resources/web/dist/`
+6. Builds the desktop frontend and produces MSI + NSIS installers
+
+Generated installers:
+
+- [C:\Users\mail\Documents\git\ghiaccio-vault\target\release\bundle\msi\Ghiaccio Vault_0.1.0_x64_en-US.msi](C:\Users\mail\Documents\git\ghiaccio-vault\target\release\bundle\msi\Ghiaccio Vault_0.1.0_x64_en-US.msi)
+- [C:\Users\mail\Documents\git\ghiaccio-vault\target\release\bundle\nsis\Ghiaccio Vault_0.1.0_x64-setup.exe](C:\Users\mail\Documents\git\ghiaccio-vault\target\release\bundle\nsis\Ghiaccio Vault_0.1.0_x64-setup.exe)
+
+Verification checklist after `desktop:installer`:
+
+- `apps/desktop/src-tauri/bundle-resources/api/ghiaccio-api.exe` exists
+- `apps/desktop/src-tauri/bundle-resources/api/ghiaccio-desktop.exe` exists
+- `apps/desktop/src-tauri/bundle-resources/web/dist/index.html` exists
+- the installer timestamps under `target/release/bundle/` match the current build
 
 ## Running on another machine
 

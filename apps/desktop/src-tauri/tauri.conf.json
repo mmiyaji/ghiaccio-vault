@@ -7,7 +7,7 @@
     "frontendDist": "../dist",
     "devUrl": "http://localhost:1420",
     "beforeDevCommand": "pnpm dev",
-    "beforeBuildCommand": "powershell -ExecutionPolicy Bypass -Command \"& ../../scripts/prepare-desktop-bundle-resources.ps1; pnpm build\""
+    "beforeBuildCommand": "pnpm build"
   },
   "app": {
     "windows": [

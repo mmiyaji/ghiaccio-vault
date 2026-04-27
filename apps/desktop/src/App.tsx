@@ -98,19 +98,29 @@ export default function App() {
     () => connectionRows(serviceStatus, serviceConfig),
     [serviceConfig, serviceStatus],
   )
+  const servicesRunning = !!(serviceStatus?.running || serviceStatus?.webRunning)
+  const statusHeadline =
+    serviceStatus?.running && serviceStatus?.healthOk && serviceStatus?.webRunning && serviceStatus?.webHealthOk
+      ? 'Services are running normally.'
+      : servicesRunning
+        ? 'Services are running, but one or more health checks need attention.'
+        : 'Services are currently stopped.'
 
   return (
     <main className="controller-shell">
-      <header className="controller-hero panel">
-        <div className="controller-hero__copy">
-          <span className="panel-kicker">Desktop Controller</span>
+      <header className="controller-header">
+        <div>
+          <p className="panel-kicker">Desktop Controller</p>
           <h1>Ghiaccio Vault Service Control</h1>
-          <p className="controller-hero__lead">
-            This app only manages startup settings and the local API/browser services. Library
-            browsing, inbox review, and storage operations are handled in the browser UI.
+          <p className="controller-header__lead">
+            Use this app only for startup settings, LAN access, and service control. Actual library
+            work stays in the browser UI.
           </p>
         </div>
-        <div className="controller-hero__status">
+      </header>
+
+      <section className="status-banner panel">
+        <div className="status-banner__main">
           <span
             className={`chip-label ${
               serviceStatus?.running && serviceStatus?.webRunning
@@ -120,11 +130,63 @@ export default function App() {
                   : 'neutral'
             }`}
           >
-            {serviceStatus?.running || serviceStatus?.webRunning ? 'Services active' : 'Services stopped'}
+            {servicesRunning ? 'Services active' : 'Services stopped'}
           </span>
-          <p>{message}</p>
+          <div className="status-banner__copy">
+            <strong>{statusHeadline}</strong>
+            <p>{message}</p>
+          </div>
         </div>
-      </header>
+        <div className="status-banner__actions">
+          <button
+            type="button"
+            className="button primary"
+            onClick={() => void runCommand('start_desktop_service')}
+            disabled={submitting || !!serviceStatus?.running}
+          >
+            Start services
+          </button>
+          <button
+            type="button"
+            className="button secondary"
+            onClick={() => void runCommand('restart_desktop_service')}
+            disabled={submitting}
+          >
+            Restart
+          </button>
+          <button
+            type="button"
+            className="button secondary"
+            onClick={() => void runCommand('open_desktop_service_browser', 'Opened browser UI')}
+            disabled={submitting}
+          >
+            Open browser UI
+          </button>
+        </div>
+      </section>
+
+      <section className="summary-strip">
+        <article className="summary-tile">
+          <span className="summary-tile__label">Browser UI</span>
+          <strong>{serviceStatus?.webHealthOk ? 'Ready' : servicesRunning ? 'Check' : 'Stopped'}</strong>
+          <code>{connections.localWebUrl}</code>
+        </article>
+        <article className="summary-tile">
+          <span className="summary-tile__label">API</span>
+          <strong>{serviceStatus?.healthOk ? 'Ready' : servicesRunning ? 'Check' : 'Stopped'}</strong>
+          <code>{connections.localApiUrl}</code>
+        </article>
+        <article className="summary-tile">
+          <span className="summary-tile__label">LAN access</span>
+          <strong>{serviceStatus?.allowLanAccess ?? serviceConfig.allowLanAccess ? 'Enabled' : 'Disabled'}</strong>
+          <span>{connections.lanWebUrl ?? 'Turn on LAN access in settings'}</span>
+        </article>
+        <article className="summary-tile">
+          <span className="summary-tile__label">Startup mode</span>
+          <strong>{serviceConfig.autoLaunchAtLogin ? 'Automatic' : 'Manual'}</strong>
+          <span>{serviceConfig.startHiddenOnLaunch ? 'Starts hidden in tray' : 'Opens controller window'}</span>
+        </article>
+      </section>
 
       <section className="controller-grid">
         <ServiceSection
@@ -147,59 +209,50 @@ export default function App() {
           <div className="section-heading">
             <div>
               <span className="panel-kicker">Connect</span>
-              <h2>Access paths</h2>
+              <h2>Access and sharing guide</h2>
             </div>
           </div>
-          <div className="info-list">
-            <div className="info-row">
-              <strong>Local browser UI</strong>
+          <div className="step-list">
+            <div className="step-item">
+              <strong>1. Local use on this PC</strong>
+              <span>Open the browser UI with the local URL below.</span>
               <code>{connections.localWebUrl}</code>
             </div>
-            <div className="info-row">
-              <strong>Local API</strong>
-              <code>{connections.localApiUrl}</code>
+            <div className="step-item">
+              <strong>2. Allow LAN access if needed</strong>
+              <span>Turn on LAN access, save settings, then restart services.</span>
+              <code>{connections.lanWebUrl ?? 'Disabled until LAN access is enabled'}</code>
             </div>
-            <div className="info-row">
-              <strong>LAN browser UI</strong>
-              <code>{connections.lanWebUrl ?? 'Disabled'}</code>
+            <div className="step-item">
+              <strong>3. Check firewall if another device cannot connect</strong>
+              <span>Allow the browser and API ports through Windows Firewall.</span>
+              <code>{`Web ${serviceConfig.webPort} / API ${serviceConfig.apiPort}`}</code>
             </div>
-            <div className="info-row">
-              <strong>LAN API</strong>
-              <code>{connections.lanApiUrl ?? 'Disabled'}</code>
-            </div>
-            {serviceStatus?.logPath ? (
-              <div className="info-row">
-                <strong>Controller log</strong>
-                <code>{serviceStatus.logPath}</code>
-              </div>
-            ) : null}
           </div>
-          <p className="section-copy">
-            If LAN access is enabled, allow the configured ports through Windows Firewall and use
-            this PC&apos;s IP address or hostname from other devices.
-          </p>
         </article>
 
         <article className="panel">
           <div className="section-heading">
             <div>
-              <span className="panel-kicker">Scope</span>
-              <h2>What this app does</h2>
+              <span className="panel-kicker">Notes</span>
+              <h2>Controller scope</h2>
             </div>
           </div>
           <div className="info-list">
             <div className="info-row">
-              <strong>Included</strong>
-              <span>Start, stop, restart, ports, LAN access, auto launch, tray start mode</span>
+              <strong>This controller handles</strong>
+              <span>Service start and stop, ports, LAN exposure, auto launch, and tray launch mode.</span>
             </div>
             <div className="info-row">
-              <strong>Moved out</strong>
-              <span>Dashboard, Inbox, Review, Storage maintenance, preset editing</span>
+              <strong>Operational work happens elsewhere</strong>
+              <span>Inbox, review, storage maintenance, analytics, and profile work stay in the browser UI.</span>
             </div>
-            <div className="info-row">
-              <strong>Primary workflow</strong>
-              <span>Start services here, then work in the browser UI</span>
-            </div>
+            {serviceStatus?.logPath ? (
+              <div className="info-row">
+                <strong>Troubleshooting log</strong>
+                <code>{serviceStatus.logPath}</code>
+              </div>
+            ) : null}
           </div>
         </article>
 

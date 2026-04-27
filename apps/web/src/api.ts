@@ -484,8 +484,8 @@ export const api = {
     return requestFormData<FileImportResponse>('/api/v1/import/files', body)
   },
   tags: () => request<TagSuggestionsResponse>('/api/v1/tags'),
-  reviewQueue: (input?: AssetListQuery) =>
-    request<PagedAssetResponse>(withPaging('/api/v1/review-queue', input)),
+  reviewQueue: (input?: AssetListQuery, init?: RequestInit) =>
+    request<PagedAssetResponse>(withPaging('/api/v1/review-queue', input), init),
   assetDetail: (assetId: string) => request<AssetDetailResponse>(`/api/v1/assets/${assetId}`),
   selectPrimaryThumbnail: (assetId: string, thumbnailId: string) =>
     request<OperationResponse>(`/api/v1/assets/${assetId}/thumbnails/${thumbnailId}/primary`, {

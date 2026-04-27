@@ -1276,6 +1276,9 @@ export function App() {
   const inboxAbortControllerRef = useRef<AbortController | null>(null)
   const inboxRequestIdRef = useRef(0)
   const inboxRequestKeyRef = useRef<string | null>(null)
+  const reviewAbortControllerRef = useRef<AbortController | null>(null)
+  const reviewRequestIdRef = useRef(0)
+  const reviewRequestKeyRef = useRef<string | null>(null)
   const inboxSplitViewRef = useRef<HTMLDivElement | null>(null)
   const reviewSplitViewRef = useRef<HTMLDivElement | null>(null)
   const inboxListRef = useRef<HTMLDivElement | null>(null)
@@ -1379,36 +1382,84 @@ export function App() {
     }
   }
 
-  async function refreshCore() {
-    if (refreshInFlightRef.current) {
-      return
+  async function refreshHealthAndVersion(config: { silent?: boolean } = {}) {
+    const { silent = false } = config
+    if (!silent) {
+      setError(null)
     }
-    refreshInFlightRef.current = true
-    setIsRefreshing(true)
-    setError(null)
     try {
-      const [health, version, dashboard, profiles] = await Promise.allSettled([
-        api.health(),
-        api.version(),
-        api.dashboard(),
-        loadProfilesSafely(),
-      ])
+      const [health, version] = await Promise.allSettled([api.health(), api.version()])
       setState((current) => ({
         ...current,
         health: health.status === 'fulfilled' ? health.value : current.health,
         version: version.status === 'fulfilled' ? version.value : current.version,
-        dashboard: dashboard.status === 'fulfilled' ? dashboard.value : null,
-        profiles: profiles.status === 'fulfilled' ? profiles.value : current.profiles,
       }))
-      const firstError = [health, version, dashboard, profiles].find((result) => result.status === 'rejected')
-      if (firstError?.status === 'rejected') {
+      const firstError = [health, version].find((result) => result.status === 'rejected')
+      if (!silent && firstError?.status === 'rejected') {
         setError(firstError.reason instanceof Error ? firstError.reason.message : String(firstError.reason))
       }
     } catch (nextError) {
-      setError(nextError instanceof Error ? nextError.message : String(nextError))
+      if (!silent) {
+        setError(nextError instanceof Error ? nextError.message : String(nextError))
+      }
+    }
+  }
+
+  async function refreshDashboard(config: { silent?: boolean } = {}) {
+    const { silent = false } = config
+    if (!silent) {
+      setError(null)
+    }
+    try {
+      const dashboard = await api.dashboard()
+      setState((current) => ({ ...current, dashboard }))
+    } catch (nextError) {
+      if (!silent) {
+        setError(nextError instanceof Error ? nextError.message : String(nextError))
+      }
+    }
+  }
+
+  async function refreshProfiles(config: { silent?: boolean } = {}) {
+    const { silent = false } = config
+    if (!silent) {
+      setError(null)
+    }
+    try {
+      const profiles = await loadProfilesSafely()
+      setState((current) => ({ ...current, profiles: profiles ?? current.profiles }))
+    } catch (nextError) {
+      if (!silent) {
+        setError(nextError instanceof Error ? nextError.message : String(nextError))
+      }
+    }
+  }
+
+  async function refreshCore(config: { silent?: boolean; includeProfiles?: boolean } = {}) {
+    const { silent = false, includeProfiles = true } = config
+    if (refreshInFlightRef.current) {
+      return
+    }
+    refreshInFlightRef.current = true
+    if (!silent) {
+      setIsRefreshing(true)
+      setError(null)
+    }
+    try {
+      await Promise.all([
+        refreshHealthAndVersion({ silent: true }),
+        refreshDashboard({ silent: true }),
+        includeProfiles ? refreshProfiles({ silent: true }) : Promise.resolve(),
+      ])
+    } catch (nextError) {
+      if (!silent) {
+        setError(nextError instanceof Error ? nextError.message : String(nextError))
+      }
     } finally {
       refreshInFlightRef.current = false
-      setIsRefreshing(false)
+      if (!silent) {
+        setIsRefreshing(false)
+      }
     }
   }
 
@@ -1436,7 +1487,7 @@ export function App() {
       if (uploadInputRef.current) {
         uploadInputRef.current.value = ''
       }
-      await Promise.all([refreshCore(), loadStorage(), loadInbox(0, state.inbox.limit)])
+      await Promise.all([refreshDashboard(), loadStorage(), loadInbox(0, state.inbox.limit)])
     } catch (nextError) {
       setError(nextError instanceof Error ? nextError.message : String(nextError))
     } finally {
@@ -1486,7 +1537,7 @@ export function App() {
         disableRootId: candidate.recommendedDisableRootId,
       })
       setMessage(result.message)
-      await Promise.all([loadStorage(), runStorageAliasAnalysis(), refreshCore()])
+      await Promise.all([loadStorage(), runStorageAliasAnalysis(), refreshDashboard()])
     } catch (nextError) {
       setError(nextError instanceof Error ? nextError.message : String(nextError))
     } finally {
@@ -1709,7 +1760,7 @@ export function App() {
         )
       }
       closeProfilePasscodeDialog()
-      await refreshCore()
+      await refreshProfiles()
     } catch (nextError) {
       setError(nextError instanceof Error ? nextError.message : String(nextError))
       setProfilePasscodeDialog((current) => ({ ...current, submitting: false }))
@@ -1777,9 +1828,23 @@ export function App() {
     offset = state.review.offset,
     limit = state.review.limit,
     options: AssetListViewOptions = { ...reviewViewOptions, search: deferredReviewSearch },
-    config: { randomNonce?: number } = {},
+    config: { force?: boolean; randomNonce?: number } = {},
   ) {
     const randomNonce = config.randomNonce ?? reviewRandomNonce
+    const requestKey = JSON.stringify({
+      offset,
+      limit,
+      ...options,
+      randomNonce: options.sort === 'random' ? randomNonce : 0,
+    })
+    if (!config.force && reviewRequestKeyRef.current === requestKey) {
+      return
+    }
+    reviewRequestKeyRef.current = requestKey
+    reviewAbortControllerRef.current?.abort()
+    const controller = new AbortController()
+    reviewAbortControllerRef.current = controller
+    const requestId = ++reviewRequestIdRef.current
     setSectionLoading((current) => ({ ...current, review: true }))
     try {
       const review = await api.reviewQueue({
@@ -1794,49 +1859,80 @@ export function App() {
         metadataStatus: options.metadataStatus || undefined,
         thumbnailStatus: options.thumbnailStatus || undefined,
         mediaHealthStatus: options.mediaHealthStatus || undefined,
-      })
+      }, { signal: controller.signal })
+      if (requestId !== reviewRequestIdRef.current) {
+        return
+      }
       setState((current) => ({ ...current, review }))
       setLoadedSections((current) => ({ ...current, review: true }))
     } catch (nextError) {
+      if (controller.signal.aborted) {
+        return
+      }
       setError(nextError instanceof Error ? nextError.message : String(nextError))
     } finally {
-      setSectionLoading((current) => ({ ...current, review: false }))
+      if (requestId === reviewRequestIdRef.current) {
+        reviewRequestKeyRef.current = null
+        setSectionLoading((current) => ({ ...current, review: false }))
+      }
     }
   }
 
-  async function loadJobs() {
-    setSectionLoading((current) => ({ ...current, jobs: true }))
+  async function loadJobs(config: { silent?: boolean } = {}) {
+    const { silent = false } = config
+    if (!silent) {
+      setSectionLoading((current) => ({ ...current, jobs: true }))
+    }
     try {
       const jobs = await api.jobs()
       setState((current) => ({ ...current, jobs }))
       setLoadedSections((current) => ({ ...current, jobs: true }))
     } catch (nextError) {
-      setError(nextError instanceof Error ? nextError.message : String(nextError))
+      if (!silent) {
+        setError(nextError instanceof Error ? nextError.message : String(nextError))
+      }
     } finally {
-      setSectionLoading((current) => ({ ...current, jobs: false }))
+      if (!silent) {
+        setSectionLoading((current) => ({ ...current, jobs: false }))
+      }
     }
   }
 
+  async function refreshLivePanels() {
+    await Promise.all([
+      refreshHealthAndVersion({ silent: true }),
+      refreshDashboard({ silent: true }),
+      section === 'jobs' || hasActiveWork ? loadJobs({ silent: true }) : Promise.resolve(),
+    ])
+  }
+
   async function refreshCurrentSection() {
-    await refreshCore()
-    if (section === 'analytics') {
-      await loadAnalytics()
-      return
-    }
-    if (section === 'storage') {
-      await loadStorage()
-      return
-    }
-    if (section === 'inbox') {
-      await loadInbox()
-      return
-    }
-    if (section === 'review') {
-      await Promise.all([loadedSections.storage ? Promise.resolve() : loadStorage(), loadReview()])
-      return
-    }
-    if (section === 'jobs') {
-      await loadJobs()
+    switch (section) {
+      case 'overview':
+        await Promise.all([refreshHealthAndVersion(), refreshDashboard()])
+        return
+      case 'analytics':
+        await Promise.all([refreshHealthAndVersion(), refreshDashboard(), loadAnalytics()])
+        return
+      case 'profiles':
+        await Promise.all([refreshHealthAndVersion(), refreshProfiles()])
+        return
+      case 'storage':
+        await Promise.all([refreshHealthAndVersion(), refreshDashboard(), loadStorage()])
+        return
+      case 'inbox':
+        await Promise.all([refreshHealthAndVersion(), refreshDashboard(), loadInbox()])
+        return
+      case 'review':
+        await Promise.all([
+          refreshHealthAndVersion(),
+          refreshDashboard(),
+          loadedSections.storage ? Promise.resolve() : loadStorage(),
+          loadReview(),
+        ])
+        return
+      case 'jobs':
+        await Promise.all([refreshHealthAndVersion(), refreshDashboard(), loadJobs()])
     }
   }
 
@@ -1943,6 +2039,10 @@ export function App() {
   }, [])
 
   useEffect(() => {
+    return () => reviewAbortControllerRef.current?.abort()
+  }, [])
+
+  useEffect(() => {
     function handleKeyDown(event: KeyboardEvent) {
       if (event.key !== 'Escape') {
         return
@@ -1955,14 +2055,28 @@ export function App() {
   }, [])
 
   useEffect(() => {
-    if (!(isStartingScan || isStartingMedia || isStartingOrganization || hasActiveWork)) {
+    if (!(isStartingScan || isStartingMedia || isStartingOrganization || hasActiveWork || section === 'jobs' || section === 'overview')) {
       return
     }
     const interval = window.setInterval(() => {
-      void refreshCore()
+      if (document.visibilityState === 'hidden') {
+        return
+      }
+      void refreshLivePanels()
     }, 4000)
     return () => window.clearInterval(interval)
-  }, [hasActiveWork, isStartingMedia, isStartingOrganization, isStartingScan])
+  }, [hasActiveWork, isStartingMedia, isStartingOrganization, isStartingScan, section])
+
+  useEffect(() => {
+    function handleVisibilityChange() {
+      if (document.visibilityState !== 'visible') {
+        return
+      }
+      void refreshCurrentSection()
+    }
+    document.addEventListener('visibilitychange', handleVisibilityChange)
+    return () => document.removeEventListener('visibilitychange', handleVisibilityChange)
+  }, [section, loadedSections, state.inbox.limit, state.review.limit])
 
   useEffect(() => {
     if (!isMediaRunning) {
@@ -2427,7 +2541,7 @@ export function App() {
     try {
       const result = await api.startScan()
       setMessage(result.message)
-      await refreshCurrentSection()
+      await Promise.all([refreshDashboard(), section === 'jobs' ? loadJobs() : Promise.resolve()])
     } catch (nextError) {
       setError(nextError instanceof Error ? nextError.message : String(nextError))
     } finally {
@@ -2440,7 +2554,7 @@ export function App() {
     try {
       const result = await api.startMediaQueue()
       setMessage(result.message)
-      await refreshCurrentSection()
+      await Promise.all([refreshDashboard(), loadJobs({ silent: section !== 'jobs' })])
     } catch (nextError) {
       setError(nextError instanceof Error ? nextError.message : String(nextError))
     } finally {
@@ -2453,7 +2567,7 @@ export function App() {
     try {
       const result = await api.startOrganizationQueue()
       setMessage(result.message)
-      await Promise.all([refreshCurrentSection(), loadJobs()])
+      await Promise.all([refreshDashboard(), loadJobs({ silent: section !== 'jobs' })])
     } catch (nextError) {
       setError(nextError instanceof Error ? nextError.message : String(nextError))
     } finally {
@@ -2465,7 +2579,7 @@ export function App() {
     try {
       const result = await api.retryFailedOrganizationJobs()
       setMessage(result.message)
-      await Promise.all([refreshCore(), loadJobs()])
+      await Promise.all([refreshDashboard(), loadJobs({ silent: section !== 'jobs' })])
     } catch (nextError) {
       setError(nextError instanceof Error ? nextError.message : String(nextError))
     }
@@ -2475,7 +2589,7 @@ export function App() {
     try {
       const result = await api.retryOrganizationJob(jobId)
       setMessage(result.message)
-      await Promise.all([refreshCore(), loadJobs()])
+      await Promise.all([refreshDashboard(), loadJobs({ silent: section !== 'jobs' })])
     } catch (nextError) {
       setError(nextError instanceof Error ? nextError.message : String(nextError))
     }
@@ -2485,7 +2599,7 @@ export function App() {
     try {
       const result = await api.retryFailedMediaJobs()
       setMessage(result.message)
-      await Promise.all([refreshCore(), loadJobs()])
+      await Promise.all([refreshDashboard(), loadJobs({ silent: section !== 'jobs' })])
     } catch (nextError) {
       setError(nextError instanceof Error ? nextError.message : String(nextError))
     }
@@ -2495,7 +2609,7 @@ export function App() {
     try {
       const result = await api.retryMediaJob(jobId)
       setMessage(result.message)
-      await Promise.all([refreshCore(), loadJobs()])
+      await Promise.all([refreshDashboard(), loadJobs({ silent: section !== 'jobs' })])
     } catch (nextError) {
       setError(nextError instanceof Error ? nextError.message : String(nextError))
     }
@@ -2518,7 +2632,7 @@ export function App() {
         setSelectedReviewAssetId(null)
         setSelectedReviewAssetDetail(null)
       }
-      await Promise.all([refreshCore(), loadJobs()])
+      await Promise.all([refreshDashboard(), loadJobs()])
     } catch (nextError) {
       setError(nextError instanceof Error ? nextError.message : String(nextError))
     } finally {
@@ -2539,7 +2653,7 @@ export function App() {
         setSelectedReviewAssetId(null)
         setSelectedReviewAssetDetail(null)
       }
-      await refreshCore()
+      await refreshDashboard()
     } catch (nextError) {
       setError(nextError instanceof Error ? nextError.message : String(nextError))
     } finally {
@@ -2774,7 +2888,7 @@ export function App() {
         setSelectedInboxAssetId(null)
         setSelectedAssetDetail(null)
       }
-      await refreshCore()
+      await refreshDashboard()
     } catch (nextError) {
       setError(nextError instanceof Error ? nextError.message : String(nextError))
     } finally {
@@ -2813,7 +2927,7 @@ export function App() {
         setSelectedReviewAssetId(null)
         setSelectedReviewAssetDetail(null)
       }
-      await refreshCore()
+      await refreshDashboard()
     } catch (nextError) {
       setError(nextError instanceof Error ? nextError.message : String(nextError))
     } finally {
@@ -2918,7 +3032,7 @@ export function App() {
           current && current.assetId === selectedInboxAssetId ? { ...current, thumbnailStatus: 'Queued' } : current,
         )
       }
-      await refreshCore()
+      await refreshDashboard()
     } catch (nextError) {
       setError(nextError instanceof Error ? nextError.message : String(nextError))
     } finally {
@@ -2949,7 +3063,7 @@ export function App() {
           current && current.assetId === selectedReviewAssetId ? { ...current, thumbnailStatus: 'Queued' } : current,
         )
       }
-      await refreshCore()
+      await refreshDashboard()
     } catch (nextError) {
       setError(nextError instanceof Error ? nextError.message : String(nextError))
     } finally {
@@ -3087,7 +3201,7 @@ export function App() {
         ...storageRootForm,
       })
       setMessage(result.message)
-      await Promise.all([refreshCore(), loadStorage()])
+      await Promise.all([refreshDashboard(), loadStorage()])
       beginCreateStorageRoot()
     } catch (nextError) {
       setError(nextError instanceof Error ? nextError.message : String(nextError))
@@ -3102,7 +3216,7 @@ export function App() {
     try {
       const result = await api.deleteStorageRoot(storageRootId)
       setMessage(result.message)
-      await Promise.all([refreshCore(), loadStorage()])
+      await Promise.all([refreshDashboard(), loadStorage()])
       if (editingStorageRootId === storageRootId) {
         beginCreateStorageRoot()
       }

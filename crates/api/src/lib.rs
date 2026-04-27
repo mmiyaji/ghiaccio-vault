@@ -45,6 +45,12 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 use tower_http::cors::{Any, CorsLayer};
 
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
 const API_VERSION: &str = "v1";
 
 #[derive(Clone)]
@@ -1087,6 +1093,156 @@ fn check_unlock_throttle(state: &ApiState, profile_id: &str) -> Result<(), ApiEr
 
 fn current_app_data_dir(state: &ApiState) -> PathBuf {
     profile_app_data_dir(&state.app_root_dir, &current_profile_id(state))
+}
+
+fn resolve_media_tool_path(app_data_dir: &Path, configured_path: &str) -> Option<PathBuf> {
+    let trimmed = configured_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let configured = PathBuf::from(trimmed);
+    if configured.exists() {
+        return Some(configured);
+    }
+
+    let components = configured
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy().to_string())
+        .collect::<Vec<_>>();
+    let third_party_index = components
+        .iter()
+        .position(|component| component.eq_ignore_ascii_case("third-party"))?;
+
+    let mut rebased = app_data_dir.join("third-party");
+    for component in components.iter().skip(third_party_index + 1) {
+        rebased.push(component);
+    }
+
+    rebased.exists().then_some(rebased)
+}
+
+fn ffmpeg_path_for_state(state: &ApiState, database: &SqliteDatabase) -> Option<PathBuf> {
+    let app_data_dir = current_app_data_dir(state);
+    database
+        .get_setting("media.ffmpeg_path")
+        .ok()
+        .flatten()
+        .and_then(|value| resolve_media_tool_path(&app_data_dir, &value))
+}
+
+fn needs_browser_compat_video(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|value| value.to_str())
+            .map(|value| value.to_ascii_lowercase())
+            .as_deref(),
+        Some("wmv" | "asf")
+    )
+}
+
+fn browser_compat_video_cache_path(
+    app_data_dir: &Path,
+    asset_id: &str,
+    source_path: &Path,
+    metadata: &std::fs::Metadata,
+) -> PathBuf {
+    let modified_epoch_ms = metadata
+        .modified()
+        .ok()
+        .and_then(|value| value.duration_since(UNIX_EPOCH).ok())
+        .map(|value| value.as_millis())
+        .unwrap_or(0);
+    let extension = source_path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("video")
+        .to_ascii_lowercase();
+    app_data_dir
+        .join("transcodes")
+        .join("browser-compat")
+        .join(format!(
+            "{asset_id}-{extension}-{}-{modified_epoch_ms}.mp4",
+            metadata.len()
+        ))
+}
+
+async fn ensure_browser_compat_video(
+    state: &ApiState,
+    ffmpeg_path: Option<PathBuf>,
+    asset_id: &str,
+    source_path: &Path,
+) -> Result<Option<PathBuf>, ApiError> {
+    if !needs_browser_compat_video(source_path) {
+        return Ok(None);
+    }
+
+    let source_metadata = tokio::fs::metadata(source_path)
+        .await
+        .map_err(|error| api_error_for_media_access("read media metadata", &error))?;
+    let app_data_dir = current_app_data_dir(state);
+    let output_path = browser_compat_video_cache_path(&app_data_dir, asset_id, source_path, &source_metadata);
+    if output_path.exists() {
+        return Ok(Some(output_path));
+    }
+
+    let ffmpeg_path = ffmpeg_path.ok_or_else(|| ApiError {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        message: "ffmpeg is not configured for browser-compatible WMV playback".into(),
+    })?;
+    if let Some(parent) = output_path.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|error| ApiError::internal(format!("failed to create transcode dir: {error}")))?;
+    }
+
+    let temp_output = output_path.with_extension("tmp.mp4");
+    let ffmpeg_path_cloned = ffmpeg_path.clone();
+    let source_path_cloned = source_path.to_path_buf();
+    let temp_output_cloned = temp_output.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut command = Command::new(&ffmpeg_path_cloned);
+        configure_background_command(&mut command);
+        let output = command
+            .args([
+                "-y",
+                "-i",
+                &source_path_cloned.to_string_lossy(),
+                "-movflags",
+                "+faststart",
+                "-vf",
+                "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                "-c:v",
+                "libopenh264",
+                "-pix_fmt",
+                "yuv420p",
+                "-b:v",
+                "1800k",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "160k",
+                &temp_output_cloned.to_string_lossy(),
+            ])
+            .output()
+            .map_err(|error| format!("failed to run ffmpeg: {error}"))?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "ffmpeg transcoding failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ))
+        }
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("failed to join transcode task: {error}")))?
+    .map_err(ApiError::internal)?;
+
+    tokio::fs::rename(&temp_output, &output_path)
+        .await
+        .map_err(|error| ApiError::internal(format!("failed to finalize transcoded video: {error}")))?;
+    Ok(Some(output_path))
 }
 
 fn resolve_thumbnail_path(state: &ApiState, original: &Path) -> PathBuf {
@@ -3123,7 +3279,11 @@ async fn asset_detail(
             .into_iter()
             .map(|thumbnail| SceneThumbnailResponse {
                 id: thumbnail.id.clone(),
-                image_url: format!("/api/v1/assets/{asset_id}/thumbnails/{}", thumbnail.id),
+                image_url: versioned_thumbnail_url(
+                    &asset_id,
+                    &thumbnail.id,
+                    thumbnail.generated_at_epoch_ms,
+                ),
                 time_ms: thumbnail.time_ms,
                 is_primary: thumbnail.kind == ThumbnailKind::Primary,
                 pinned: thumbnail.pinned,
@@ -3218,10 +3378,15 @@ async fn asset_video(
     let instances = database
         .list_instances_for_asset(&asset_key)
         .map_err(|error| ApiError::internal(format!("failed to load asset instances: {error}")))?;
-    let media_path = choose_asset_media_path(&instances).ok_or_else(|| ApiError {
+    let ffmpeg_path = ffmpeg_path_for_state(&state, &database);
+    let original_media_path = choose_asset_media_path(&instances).ok_or_else(|| ApiError {
         status: StatusCode::NOT_FOUND,
         message: format!("media file was not found for asset: {asset_id}"),
     })?;
+    drop(database);
+    let media_path = ensure_browser_compat_video(&state, ffmpeg_path, &asset_id, &original_media_path)
+        .await?
+        .unwrap_or(original_media_path);
 
     let metadata = tokio::fs::metadata(&media_path)
         .await
@@ -3342,7 +3507,9 @@ async fn regenerate_non_primary_thumbnails(
     let asset_id_for_worker = asset_id.clone();
 
     tokio::task::spawn_blocking(move || {
-        let output = Command::new(&executable)
+        let mut command = Command::new(&executable);
+        configure_background_command(&mut command);
+        let output = command
             .args([
                 "--worker-mode",
                 "regenerate-thumbnails",
@@ -3421,7 +3588,9 @@ async fn generate_thumbnail_at_current(
     let time_seconds = input.time_seconds;
 
     tokio::task::spawn_blocking(move || {
-        let output = Command::new(&executable)
+        let mut command = Command::new(&executable);
+        configure_background_command(&mut command);
+        let output = command
             .args([
                 "--worker-mode",
                 "thumbnail-at",
@@ -3811,7 +3980,9 @@ fn spawn_worker(
     }
 
     let app_data_dir = current_app_data_dir(state);
-    let mut child = Command::new(&state.desktop_worker_executable)
+    let mut child_command = Command::new(&state.desktop_worker_executable);
+    configure_background_command(&mut child_command);
+    let mut child = child_command
         .args([
             "--worker-mode",
             mode,
@@ -3838,6 +4009,13 @@ fn find_asset(database: &SqliteDatabase, asset_id: &str) -> Result<VideoAsset, A
         return Err(ApiError::bad_request(format!("asset was deleted: {asset_id}")));
     }
     Ok(asset)
+}
+
+fn configure_background_command(command: &mut Command) {
+    #[cfg(windows)]
+    {
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
 }
 
 fn delete_asset_internal(database: &SqliteDatabase, asset_id: &str) -> Result<OperationResponse, ApiError> {
@@ -4581,6 +4759,10 @@ fn versioned_primary_thumbnail_url(
     )))
 }
 
+fn versioned_thumbnail_url(asset_id: &str, thumbnail_id: &str, generated_at_epoch_ms: u64) -> String {
+    format!("/api/v1/assets/{asset_id}/thumbnails/{thumbnail_id}?v={generated_at_epoch_ms}")
+}
+
 fn build_asset_detail(
     database: &SqliteDatabase,
     asset: &VideoAsset,
@@ -4971,7 +5153,9 @@ fn asset_list_item_from_sql_row(
         .map_err(|error| ApiError::internal(format!("failed to load preview thumbnails for {asset_id}: {error}")))?
         .into_iter()
         .take(6)
-        .map(|thumbnail| format!("/api/v1/assets/{asset_id}/thumbnails/{}", thumbnail.id))
+        .map(|thumbnail| {
+            versioned_thumbnail_url(&asset_id, &thumbnail.id, thumbnail.generated_at_epoch_ms)
+        })
         .collect::<Vec<_>>();
 
     Ok(AssetListItemResponse {
