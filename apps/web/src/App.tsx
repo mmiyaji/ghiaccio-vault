@@ -67,7 +67,7 @@ type AssetListViewOptions = {
   mediaHealthStatus: string
 }
 
-type AssetViewMode = 'list' | 'grid'
+type AssetViewMode = 'list' | 'compact' | 'grid'
 type BulkAssetAction = '' | 'regenerateThumbnails' | 'deleteSelected'
 type SelectionToolPanel = 'tags' | 'actions'
 
@@ -136,6 +136,8 @@ const REVIEW_VIEW_OPTIONS_KEY = 'ghiaccio-review-view-options'
 const INBOX_PAGE_SIZE_KEY = 'ghiaccio-inbox-page-size'
 const REVIEW_PAGE_SIZE_KEY = 'ghiaccio-review-page-size'
 const INBOX_THUMBNAIL_SIZE_KEY = 'ghiaccio-inbox-thumbnail-size'
+const INBOX_VIEW_MODE_KEY = 'ghiaccio-inbox-view-mode'
+const REVIEW_VIEW_MODE_KEY = 'ghiaccio-review-view-mode'
 const MIN_INBOX_THUMBNAIL_SIZE = 72
 const MAX_INBOX_THUMBNAIL_SIZE = 132
 
@@ -174,6 +176,12 @@ function loadSessionNumber(key: string, fallback: number) {
   return Number.isFinite(parsed) ? parsed : fallback
 }
 
+function loadSessionAssetViewMode(key: string, fallback: AssetViewMode): AssetViewMode {
+  if (typeof window === 'undefined') return fallback
+  const raw = window.sessionStorage.getItem(key)
+  return raw === 'list' || raw === 'compact' || raw === 'grid' ? raw : fallback
+}
+
 const initialState: LoadState = {
   health: null,
   version: null,
@@ -206,6 +214,28 @@ function formatPercent(value: number) {
   if (!Number.isFinite(value) || value <= 0) return '0%'
   if (value >= 99.95) return '100%'
   return `${value.toFixed(value >= 10 ? 1 : 2)}%`
+}
+
+function confirmAssetOperation(input: {
+  title: string
+  assetIds: string[]
+  consequence: string
+  reversible: string
+  sampleTitles?: string[]
+}) {
+  const sampleTitles = input.sampleTitles?.filter(Boolean).slice(0, 5) ?? []
+  return window.confirm(
+    [
+      input.title,
+      '',
+      `Assets affected: ${input.assetIds.length}`,
+      sampleTitles.length ? `Sample: ${sampleTitles.join(', ')}` : null,
+      input.consequence,
+      input.reversible,
+    ]
+      .filter(Boolean)
+      .join('\n'),
+  )
 }
 
 function sectionTitle(section: Section) {
@@ -711,6 +741,7 @@ function AssetRow({
     .map((path) => resolveApiUrl(path))
     .filter((value): value is string => Boolean(value))
     .slice(0, 6)
+  const compact = mode === 'compact'
 
   return (
     <div
@@ -742,6 +773,8 @@ function AssetRow({
       <div className={`asset-list-row__thumbs asset-list-row__thumbs--${mode}`}>
         {mode === 'grid' ? (
           <AssetThumbnail asset={asset} compact={false} />
+        ) : compact ? (
+          <AssetThumbnail asset={asset} compact />
         ) : previewImages.length ? (
           <>
             <div className="asset-thumb-stack-list">
@@ -763,9 +796,17 @@ function AssetRow({
       </div>
       <div className="asset-list-row__body">
         <strong className="asset-title asset-title--truncate">{asset.title}</strong>
-        {asset.seriesName ? <span className="asset-series">{asset.seriesName}</span> : null}
-        <span>{asset.sourceName ?? '-'}</span>
-        <span>{asset.importedAt}</span>
+        {compact ? (
+          <span className="asset-list-row__compact-line">
+            {asset.sourceName ?? '-'} / {asset.duration || '--:--'} / {asset.importedAt}
+          </span>
+        ) : (
+          <>
+            {asset.seriesName ? <span className="asset-series">{asset.seriesName}</span> : null}
+            <span>{asset.sourceName ?? '-'}</span>
+            <span>{asset.importedAt}</span>
+          </>
+        )}
       </div>
       <div className="asset-list-row__meta">
         {asset.duplicateCount > 0 ? <span className="pill pill--warning">Dup {asset.duplicateCount}</span> : null}
@@ -776,9 +817,85 @@ function AssetRow({
           </span>
         ))}
         <span>{asset.reviewStatus}</span>
-        <span>{asset.metadataStatus}</span>
+        {!compact ? <span>{asset.metadataStatus}</span> : null}
       </div>
     </div>
+  )
+}
+
+function QueueStatusPanel({
+  collapsed,
+  scanStatus,
+  scanFiles,
+  mediaRunning,
+  mediaQueued,
+  mediaFailed,
+  organizationRunning,
+  organizationQueued,
+  organizationFailed,
+  etaSeconds,
+  onOpenJobs,
+}: {
+  collapsed: boolean
+  scanStatus: string
+  scanFiles: number
+  mediaRunning: number
+  mediaQueued: number
+  mediaFailed: number
+  organizationRunning: number
+  organizationQueued: number
+  organizationFailed: number
+  etaSeconds: number | null
+  onOpenJobs: () => void
+}) {
+  const hasProblems = mediaFailed > 0 || organizationFailed > 0
+  const hasWork = scanStatus === 'Running' || mediaRunning > 0 || mediaQueued > 0 || organizationRunning > 0 || organizationQueued > 0
+  const statusLabel = hasProblems ? 'Attention' : hasWork ? 'Working' : 'Idle'
+
+  if (collapsed) {
+    return (
+      <button
+        type="button"
+        className={`queue-status queue-status--collapsed ${hasProblems ? 'queue-status--warning' : ''}`}
+        onClick={onOpenJobs}
+        title={`${statusLabel}: scan ${scanStatus}, media ${mediaRunning}/${mediaQueued}, sort ${organizationRunning}/${organizationQueued}`}
+        aria-label="Open job status"
+      >
+        <Activity aria-hidden="true" />
+        {hasProblems ? <span className="queue-status__dot" /> : null}
+      </button>
+    )
+  }
+
+  return (
+    <button
+      type="button"
+      className={`queue-status ${hasProblems ? 'queue-status--warning' : ''}`}
+      onClick={onOpenJobs}
+    >
+      <span className="queue-status__header">
+        <span>{statusLabel}</span>
+        <span>{etaSeconds != null ? formatEta(etaSeconds) : scanStatus}</span>
+      </span>
+      <span className="queue-status__row">
+        <span>Scan</span>
+        <strong>{scanStatus === 'Running' ? `${formatCount(scanFiles)} files` : scanStatus}</strong>
+      </span>
+      <span className="queue-status__row">
+        <span>Media</span>
+        <strong>{formatCount(mediaRunning)} running / {formatCount(mediaQueued)} queued</strong>
+      </span>
+      <span className="queue-status__row">
+        <span>Sort</span>
+        <strong>{formatCount(organizationRunning)} running / {formatCount(organizationQueued)} queued</strong>
+      </span>
+      {hasProblems ? (
+        <span className="queue-status__row queue-status__row--warning">
+          <span>Failed</span>
+          <strong>{formatCount(mediaFailed + organizationFailed)}</strong>
+        </span>
+      ) : null}
+    </button>
   )
 }
 
@@ -1179,8 +1296,8 @@ export function App() {
   const deferredReviewSearch = useDeferredValue(reviewViewOptions.search)
   const [isInboxViewOptionsOpen, setIsInboxViewOptionsOpen] = useState(false)
   const [isReviewViewOptionsOpen, setIsReviewViewOptionsOpen] = useState(false)
-  const [inboxViewMode, setInboxViewMode] = useState<AssetViewMode>('list')
-  const [reviewViewMode, setReviewViewMode] = useState<AssetViewMode>('list')
+  const [inboxViewMode, setInboxViewMode] = useState<AssetViewMode>(() => loadSessionAssetViewMode(INBOX_VIEW_MODE_KEY, 'list'))
+  const [reviewViewMode, setReviewViewMode] = useState<AssetViewMode>(() => loadSessionAssetViewMode(REVIEW_VIEW_MODE_KEY, 'list'))
   const [inboxThumbnailSize, setInboxThumbnailSize] = useState(() =>
     clampInboxThumbnailSize(loadSessionNumber(INBOX_THUMBNAIL_SIZE_KEY, 84)),
   )
@@ -1969,10 +2086,12 @@ export function App() {
   const isScanRunning = scanStatus === 'Running'
   const organizationRunningCount = state.dashboard?.organizationSummary?.running ?? 0
   const organizationQueuedCount = state.dashboard?.organizationSummary?.queued ?? 0
+  const organizationFailedCount = state.dashboard?.organizationSummary?.failed ?? 0
   const isOrganizationRunning = organizationRunningCount > 0
   const mediaRunningCount = state.dashboard?.mediaSummary.running ?? 0
   const mediaQueuedCount = state.dashboard?.mediaSummary.queued ?? 0
   const mediaSucceededCount = state.dashboard?.mediaSummary.succeeded ?? 0
+  const mediaFailedCount = state.dashboard?.mediaSummary.failed ?? 0
   const isMediaRunning = mediaRunningCount > 0
   const hasActiveWork = isScanRunning || isMediaRunning || isOrganizationRunning
   const headerActivityLabel = isScanRunning
@@ -2021,6 +2140,14 @@ export function App() {
   useEffect(() => {
     window.sessionStorage.setItem(REVIEW_VIEW_OPTIONS_KEY, JSON.stringify(reviewViewOptions))
   }, [reviewViewOptions])
+
+  useEffect(() => {
+    window.sessionStorage.setItem(INBOX_VIEW_MODE_KEY, inboxViewMode)
+  }, [inboxViewMode])
+
+  useEffect(() => {
+    window.sessionStorage.setItem(REVIEW_VIEW_MODE_KEY, reviewViewMode)
+  }, [reviewViewMode])
 
   useEffect(() => {
     window.sessionStorage.setItem(INBOX_PAGE_SIZE_KEY, String(state.inbox.limit))
@@ -2859,11 +2986,13 @@ export function App() {
 
   async function deleteInboxAssets(assetIds: string[]) {
     if (assetIds.length === 0) return
-    const confirmed = window.confirm(
-      assetIds.length === 1
-        ? 'Delete this asset from the app list? The file stays on disk and the asset will be hidden.'
-        : `Delete ${assetIds.length} assets from the app list? Files stay on disk and the assets will be hidden.`,
-    )
+    const confirmed = confirmAssetOperation({
+      title: assetIds.length === 1 ? 'Delete this asset from the app list?' : 'Delete selected assets from the app list?',
+      assetIds,
+      sampleTitles: state.inbox.assets.filter((asset) => assetIds.includes(asset.id)).map((asset) => asset.title),
+      consequence: 'The selected records will be hidden from Inbox and Review.',
+      reversible: 'Files on disk are not deleted by this action.',
+    })
     if (!confirmed) return
 
     setIsInboxSubmitting(true)
@@ -2898,11 +3027,13 @@ export function App() {
 
   async function deleteReviewAssets(assetIds: string[]) {
     if (assetIds.length === 0) return
-    const confirmed = window.confirm(
-      assetIds.length === 1
-        ? 'Delete this asset from the app list? The file stays on disk and the asset will be hidden.'
-        : `Delete ${assetIds.length} assets from the app list? Files stay on disk and the assets will be hidden.`,
-    )
+    const confirmed = confirmAssetOperation({
+      title: assetIds.length === 1 ? 'Delete this asset from the app list?' : 'Delete selected assets from the app list?',
+      assetIds,
+      sampleTitles: state.review.assets.filter((asset) => assetIds.includes(asset.id)).map((asset) => asset.title),
+      consequence: 'The selected records will be hidden from Inbox and Review.',
+      reversible: 'Files on disk are not deleted by this action.',
+    })
     if (!confirmed) return
 
     setIsReviewSubmitting(true)
@@ -2944,9 +3075,13 @@ export function App() {
       return
     }
     const assetCount = selectedInboxAssetIds.size
-    const confirmed = window.confirm(
-      `Apply ${tags.length} tag(s) to ${assetCount} selected asset(s)?\n\nTags: ${tags.join(', ')}`,
-    )
+    const confirmed = confirmAssetOperation({
+      title: `Apply ${tags.length} tag(s)?`,
+      assetIds: Array.from(selectedInboxAssetIds),
+      sampleTitles: state.inbox.assets.filter((asset) => selectedInboxAssetIds.has(asset.id)).map((asset) => asset.title),
+      consequence: `Tags to add: ${tags.join(', ')}`,
+      reversible: `This updates ${assetCount} selected asset record(s).`,
+    })
     if (!confirmed) return
     setIsInboxSubmitting(true)
     setError(null)
@@ -2981,9 +3116,13 @@ export function App() {
       return
     }
     const assetCount = selectedReviewAssetIds.size
-    const confirmed = window.confirm(
-      `Apply ${tags.length} tag(s) to ${assetCount} selected asset(s)?\n\nTags: ${tags.join(', ')}`,
-    )
+    const confirmed = confirmAssetOperation({
+      title: `Apply ${tags.length} tag(s)?`,
+      assetIds: Array.from(selectedReviewAssetIds),
+      sampleTitles: state.review.assets.filter((asset) => selectedReviewAssetIds.has(asset.id)).map((asset) => asset.title),
+      consequence: `Tags to add: ${tags.join(', ')}`,
+      reversible: `This updates ${assetCount} selected asset record(s).`,
+    })
     if (!confirmed) return
     setIsReviewSubmitting(true)
     setError(null)
@@ -3011,9 +3150,13 @@ export function App() {
 
   async function regenerateInboxAssetsThumbnails(assetIds: string[]) {
     if (assetIds.length === 0) return
-    const confirmed = window.confirm(
-      `Regenerate non-primary thumbnails for ${assetIds.length} selected asset(s)?\n\nThe screen will stay locked until the requests are queued.`,
-    )
+    const confirmed = confirmAssetOperation({
+      title: 'Regenerate non-primary thumbnails?',
+      assetIds,
+      sampleTitles: state.inbox.assets.filter((asset) => assetIds.includes(asset.id)).map((asset) => asset.title),
+      consequence: 'Existing non-primary, unpinned scene thumbnails may be replaced.',
+      reversible: 'Primary and pinned thumbnails are kept. The screen stays locked until requests are queued.',
+    })
     if (!confirmed) return
 
     setIsInboxSubmitting(true)
@@ -3042,9 +3185,13 @@ export function App() {
 
   async function regenerateReviewAssetsThumbnails(assetIds: string[]) {
     if (assetIds.length === 0) return
-    const confirmed = window.confirm(
-      `Regenerate non-primary thumbnails for ${assetIds.length} selected asset(s)?\n\nThe screen will stay locked until the requests are queued.`,
-    )
+    const confirmed = confirmAssetOperation({
+      title: 'Regenerate non-primary thumbnails?',
+      assetIds,
+      sampleTitles: state.review.assets.filter((asset) => assetIds.includes(asset.id)).map((asset) => asset.title),
+      consequence: 'Existing non-primary, unpinned scene thumbnails may be replaced.',
+      reversible: 'Primary and pinned thumbnails are kept. The screen stays locked until requests are queued.',
+    })
     if (!confirmed) return
 
     setIsReviewSubmitting(true)
@@ -3490,6 +3637,19 @@ export function App() {
             </button>
           ))}
         </nav>
+        <QueueStatusPanel
+          collapsed={isSidebarCollapsed}
+          scanStatus={scanStatus}
+          scanFiles={state.dashboard?.scanSummary.filesScanned ?? 0}
+          mediaRunning={mediaRunningCount}
+          mediaQueued={mediaQueuedCount}
+          mediaFailed={mediaFailedCount}
+          organizationRunning={organizationRunningCount}
+          organizationQueued={organizationQueuedCount}
+          organizationFailed={organizationFailedCount}
+          etaSeconds={mediaEtaSeconds}
+          onOpenJobs={() => setSection('jobs')}
+        />
         <div className="sidebar-actions">
           <button
             type="button"
@@ -4145,6 +4305,17 @@ export function App() {
                       </button>
                       <button
                         type="button"
+                        className={`secondary-button icon-only-button ${inboxViewMode === 'compact' ? 'is-active' : ''}`}
+                        onClick={() => setInboxViewMode('compact')}
+                        aria-label="Compact view"
+                        title="Compact view"
+                      >
+                        <span className="button-icon">
+                          <ListChecks aria-hidden="true" />
+                        </span>
+                      </button>
+                      <button
+                        type="button"
                         className={`secondary-button icon-only-button ${inboxViewMode === 'grid' ? 'is-active' : ''}`}
                         onClick={() => setInboxViewMode('grid')}
                         aria-label="Grid view"
@@ -4611,6 +4782,17 @@ export function App() {
                     >
                       <span className="button-icon">
                         <List aria-hidden="true" />
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`secondary-button icon-only-button ${reviewViewMode === 'compact' ? 'is-active' : ''}`}
+                      onClick={() => setReviewViewMode('compact')}
+                      aria-label="Compact view"
+                      title="Compact view"
+                    >
+                      <span className="button-icon">
+                        <ListChecks aria-hidden="true" />
                       </span>
                     </button>
                     <button
