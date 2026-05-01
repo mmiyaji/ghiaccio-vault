@@ -2296,7 +2296,7 @@ export function App() {
     const timeout = window.setTimeout(() => {
       setSelectedInboxAssetId(null)
       setSelectedAssetDetail(null)
-      void loadInbox(0, state.inbox.limit)
+      void loadInbox(0, state.inbox.limit, undefined, { resetScroll: true })
     }, 250)
     return () => window.clearTimeout(timeout)
   }, [
@@ -2321,7 +2321,7 @@ export function App() {
     const timeout = window.setTimeout(() => {
       setSelectedReviewAssetId(null)
       setSelectedReviewAssetDetail(null)
-      void loadReview(0, state.review.limit)
+      void loadReview(0, state.review.limit, undefined, { resetScroll: true })
     }, 250)
     return () => window.clearTimeout(timeout)
   }, [
@@ -3327,7 +3327,7 @@ export function App() {
     setSelectedAssetDetail(null)
     setInboxViewOptions((current) => ({ ...current, sort: 'random' }))
     inboxRequestKeyRef.current = null
-    void loadInbox(0, state.inbox.limit, { ...inboxViewOptions, search: deferredInboxSearch, sort: 'random' }, { force: true, randomNonce: nextNonce })
+    void loadInbox(0, state.inbox.limit, { ...inboxViewOptions, search: deferredInboxSearch, sort: 'random' }, { force: true, randomNonce: nextNonce, resetScroll: true })
   }
 
   function triggerReviewRandom() {
@@ -3336,7 +3336,7 @@ export function App() {
     setSelectedReviewAssetId(null)
     setSelectedReviewAssetDetail(null)
     setReviewViewOptions((current) => ({ ...current, sort: 'random' }))
-    void loadReview(0, state.review.limit, { ...reviewViewOptions, search: deferredReviewSearch, sort: 'random' }, { randomNonce: nextNonce })
+    void loadReview(0, state.review.limit, { ...reviewViewOptions, search: deferredReviewSearch, sort: 'random' }, { randomNonce: nextNonce, resetScroll: true })
   }
 
   function beginInboxDetailResize(event: ReactPointerEvent<HTMLDivElement>) {
