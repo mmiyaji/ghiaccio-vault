@@ -192,6 +192,14 @@ function loadInitialInboxViewOptions(): AssetListViewOptions {
   return stored
 }
 
+function resetAssetListScroll(listElement: HTMLElement | null) {
+  if (typeof window === 'undefined') return
+  window.requestAnimationFrame(() => {
+    listElement?.scrollTo({ top: 0, left: 0 })
+    listElement?.closest('.panel')?.scrollIntoView({ block: 'start' })
+  })
+}
+
 function loadSessionNumber(key: string, fallback: number) {
   if (typeof window === 'undefined') return fallback
   const raw = window.sessionStorage.getItem(key)
@@ -1909,7 +1917,7 @@ export function App() {
     offset = state.inbox.offset,
     limit = state.inbox.limit,
     options: AssetListViewOptions = { ...inboxViewOptions, search: deferredInboxSearch },
-    config: { force?: boolean; randomNonce?: number } = {},
+    config: { force?: boolean; randomNonce?: number; resetScroll?: boolean } = {},
   ) {
     const randomNonce = config.randomNonce ?? inboxRandomNonce
     const requestKey = JSON.stringify({
@@ -1949,6 +1957,9 @@ export function App() {
       }
       setState((current) => ({ ...current, inbox }))
       setLoadedSections((current) => ({ ...current, inbox: true }))
+      if (config.resetScroll) {
+        resetAssetListScroll(inboxListRef.current)
+      }
     } catch (nextError) {
       if (controller.signal.aborted) {
         return
@@ -1966,7 +1977,7 @@ export function App() {
     offset = state.review.offset,
     limit = state.review.limit,
     options: AssetListViewOptions = { ...reviewViewOptions, search: deferredReviewSearch },
-    config: { force?: boolean; randomNonce?: number } = {},
+    config: { force?: boolean; randomNonce?: number; resetScroll?: boolean } = {},
   ) {
     const randomNonce = config.randomNonce ?? reviewRandomNonce
     const requestKey = JSON.stringify({
@@ -2003,6 +2014,9 @@ export function App() {
       }
       setState((current) => ({ ...current, review }))
       setLoadedSections((current) => ({ ...current, review: true }))
+      if (config.resetScroll) {
+        resetAssetListScroll(reviewListRef.current)
+      }
     } catch (nextError) {
       if (controller.signal.aborted) {
         return
@@ -3267,19 +3281,19 @@ export function App() {
   }
 
   function loadPreviousInboxPage() {
-    void loadInbox(Math.max(0, state.inbox.offset - state.inbox.limit), state.inbox.limit)
+    void loadInbox(Math.max(0, state.inbox.offset - state.inbox.limit), state.inbox.limit, undefined, { resetScroll: true })
   }
 
   function loadNextInboxPage() {
-    void loadInbox(state.inbox.offset + state.inbox.limit, state.inbox.limit)
+    void loadInbox(state.inbox.offset + state.inbox.limit, state.inbox.limit, undefined, { resetScroll: true })
   }
 
   function loadPreviousReviewPage() {
-    void loadReview(Math.max(0, state.review.offset - state.review.limit), state.review.limit)
+    void loadReview(Math.max(0, state.review.offset - state.review.limit), state.review.limit, undefined, { resetScroll: true })
   }
 
   function loadNextReviewPage() {
-    void loadReview(state.review.offset + state.review.limit, state.review.limit)
+    void loadReview(state.review.offset + state.review.limit, state.review.limit, undefined, { resetScroll: true })
   }
 
   function updateInboxViewOptions(key: keyof AssetListViewOptions, nextValue: string) {
@@ -3298,12 +3312,12 @@ export function App() {
 
   function updateInboxPageSize(limit: number) {
     setState((current) => ({ ...current, inbox: { ...current.inbox, limit, offset: 0 } }))
-    void loadInbox(0, limit)
+    void loadInbox(0, limit, undefined, { resetScroll: true })
   }
 
   function updateReviewPageSize(limit: number) {
     setState((current) => ({ ...current, review: { ...current.review, limit, offset: 0 } }))
-    void loadReview(0, limit)
+    void loadReview(0, limit, undefined, { resetScroll: true })
   }
 
   function triggerInboxRandom() {
