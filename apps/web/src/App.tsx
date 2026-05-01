@@ -138,6 +138,7 @@ const REVIEW_PAGE_SIZE_KEY = 'ghiaccio-review-page-size'
 const INBOX_THUMBNAIL_SIZE_KEY = 'ghiaccio-inbox-thumbnail-size'
 const INBOX_VIEW_MODE_KEY = 'ghiaccio-inbox-view-mode'
 const REVIEW_VIEW_MODE_KEY = 'ghiaccio-review-view-mode'
+const INBOX_LAST_SORT_KEY = 'ghiaccio-inbox-last-sort'
 const MIN_INBOX_THUMBNAIL_SIZE = 72
 const MAX_INBOX_THUMBNAIL_SIZE = 132
 
@@ -167,6 +168,28 @@ function loadSessionJson<T>(key: string, fallback: T): T {
   } catch {
     return fallback
   }
+}
+
+function readLocalString(key: string) {
+  if (typeof window === 'undefined') return null
+  try {
+    return window.localStorage.getItem(key)
+  } catch {
+    return null
+  }
+}
+
+function loadInitialInboxViewOptions(): AssetListViewOptions {
+  const fallback = defaultAssetListViewOptions()
+  const stored = loadSessionJson(INBOX_VIEW_OPTIONS_KEY, fallback)
+  if (stored.sort === 'random') {
+    const previousSort = readLocalString(INBOX_LAST_SORT_KEY)
+    return {
+      ...stored,
+      sort: previousSort && previousSort !== 'random' ? previousSort : fallback.sort,
+    }
+  }
+  return stored
 }
 
 function loadSessionNumber(key: string, fallback: number) {
@@ -1287,7 +1310,7 @@ export function App() {
   const [isInboxSubmitting, setIsInboxSubmitting] = useState(false)
   const [isReviewSubmitting, setIsReviewSubmitting] = useState(false)
   const [inboxViewOptions, setInboxViewOptions] = useState<AssetListViewOptions>(() =>
-    loadSessionJson(INBOX_VIEW_OPTIONS_KEY, defaultAssetListViewOptions()),
+    loadInitialInboxViewOptions(),
   )
   const [reviewViewOptions, setReviewViewOptions] = useState<AssetListViewOptions>(() =>
     loadSessionJson(REVIEW_VIEW_OPTIONS_KEY, { ...defaultAssetListViewOptions(), reviewStatus: 'New' }),
@@ -1301,9 +1324,7 @@ export function App() {
   const [inboxThumbnailSize, setInboxThumbnailSize] = useState(() =>
     clampInboxThumbnailSize(loadSessionNumber(INBOX_THUMBNAIL_SIZE_KEY, 84)),
   )
-  const [inboxRandomNonce, setInboxRandomNonce] = useState(() =>
-    loadSessionJson(INBOX_VIEW_OPTIONS_KEY, defaultAssetListViewOptions()).sort === 'random' ? nextRandomSeed() : 0,
-  )
+  const [inboxRandomNonce, setInboxRandomNonce] = useState(0)
   const [reviewRandomNonce, setReviewRandomNonce] = useState(() =>
     loadSessionJson(REVIEW_VIEW_OPTIONS_KEY, { ...defaultAssetListViewOptions(), reviewStatus: 'New' }).sort === 'random'
       ? nextRandomSeed()
@@ -2135,6 +2156,9 @@ export function App() {
 
   useEffect(() => {
     window.sessionStorage.setItem(INBOX_VIEW_OPTIONS_KEY, JSON.stringify(inboxViewOptions))
+    if (inboxViewOptions.sort !== 'random') {
+      window.localStorage.setItem(INBOX_LAST_SORT_KEY, inboxViewOptions.sort)
+    }
   }, [inboxViewOptions])
 
   useEffect(() => {
