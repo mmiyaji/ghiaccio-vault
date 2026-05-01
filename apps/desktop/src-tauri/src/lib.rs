@@ -3092,8 +3092,18 @@ fn queue_media_enrichment_job(
     scan_session_id: &ScanSessionId,
     priority: i32,
 ) -> Result<(), String> {
+    let job_id = format!("media-{}", asset_id.0);
+    let is_excluded = database
+        .list_all_media_enrichment_jobs()
+        .map_err(|error| format!("failed to load media enrichment jobs: {error}"))?
+        .into_iter()
+        .any(|job| job.id.0 == job_id && job.status == MediaEnrichmentJobStatus::Cancelled);
+    if is_excluded {
+        return Ok(());
+    }
+
     let job = MediaEnrichmentJob {
-        id: MediaEnrichmentJobId(format!("media-{}", asset_id.0)),
+        id: MediaEnrichmentJobId(job_id),
         asset_id: asset_id.clone(),
         scan_session_id: Some(scan_session_id.clone()),
         kind: MediaEnrichmentJobKind::HydrateAsset,

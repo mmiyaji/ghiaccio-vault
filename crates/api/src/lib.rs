@@ -650,6 +650,13 @@ impl ApiError {
             message: message.into(),
         }
     }
+
+    fn not_found(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::NOT_FOUND,
+            message: message.into(),
+        }
+    }
 }
 
 impl IntoResponse for ApiError {
@@ -772,6 +779,7 @@ pub async fn run_server(config: ApiServerConfig) -> anyhow::Result<()> {
         .route("/api/v1/media-jobs/process-queue", post(start_media_job))
         .route("/api/v1/media-jobs/retry-failed", post(retry_failed_media_jobs))
         .route("/api/v1/media-jobs/{job_id}/retry", post(retry_media_job))
+        .route("/api/v1/media-jobs/{job_id}/exclude", post(exclude_media_job))
         .layer(middleware::from_fn_with_state(state.clone(), require_api_auth))
         .layer(CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any))
         .with_state(state);
@@ -4021,6 +4029,21 @@ async fn retry_media_job(
     ))
 }
 
+async fn exclude_media_job(
+    State(state): State<ApiState>,
+    AxumPath(job_id): AxumPath<String>,
+) -> Result<(StatusCode, Json<OperationResponse>), ApiError> {
+    let database = open_database_for_state(&state)?;
+    exclude_media_job_internal(&database, job_id.as_str())?;
+    Ok((
+        StatusCode::OK,
+        Json(OperationResponse {
+            accepted: true,
+            message: "Excluded media job from automatic retries".into(),
+        }),
+    ))
+}
+
 fn spawn_worker(
     state: &ApiState,
     mode: &'static str,
@@ -4428,8 +4451,18 @@ fn queue_media_enrichment_job(
     asset_id: &VideoAssetId,
     priority: i32,
 ) -> Result<(), ApiError> {
+    let job_id = format!("media-{}", asset_id.0);
+    let is_excluded = database
+        .list_all_media_enrichment_jobs()
+        .map_err(|error| ApiError::internal(format!("failed to load media jobs: {error}")))?
+        .into_iter()
+        .any(|job| job.id.0 == job_id && job.status == MediaEnrichmentJobStatus::Cancelled);
+    if is_excluded {
+        return Ok(());
+    }
+
     let job = ghiaccio_core::domain::MediaEnrichmentJob {
-        id: ghiaccio_core::domain::MediaEnrichmentJobId(format!("media-{}", asset_id.0)),
+        id: ghiaccio_core::domain::MediaEnrichmentJobId(job_id),
         asset_id: asset_id.clone(),
         scan_session_id: None,
         kind: ghiaccio_core::domain::MediaEnrichmentJobKind::HydrateAsset,
@@ -4741,7 +4774,9 @@ fn retry_failed_media_jobs_internal(
     let now = now_epoch_ms();
 
     for job in &mut jobs {
-        if job.status != MediaEnrichmentJobStatus::Failed {
+        if job.status != MediaEnrichmentJobStatus::Failed
+            && !(job_id.is_some() && job.status == MediaEnrichmentJobStatus::Cancelled)
+        {
             continue;
         }
         if let Some(target_job_id) = job_id {
@@ -4764,6 +4799,27 @@ fn retry_failed_media_jobs_internal(
         return Err(ApiError::bad_request("no failed media jobs matched for retry"));
     }
     Ok(retried)
+}
+
+fn exclude_media_job_internal(database: &SqliteDatabase, job_id: &str) -> Result<(), ApiError> {
+    let mut jobs = database
+        .list_all_media_enrichment_jobs()
+        .map_err(|error| ApiError::internal(format!("failed to load media jobs: {error}")))?;
+    let Some(job) = jobs.iter_mut().find(|job| job.id.0 == job_id) else {
+        return Err(ApiError::not_found("media job not found"));
+    };
+    if job.status == MediaEnrichmentJobStatus::Running {
+        return Err(ApiError::conflict("running media jobs cannot be excluded"));
+    }
+
+    job.status = MediaEnrichmentJobStatus::Cancelled;
+    job.completed_at_epoch_ms = Some(now_epoch_ms());
+    job.started_at_epoch_ms = None;
+    job.error_message = Some("Excluded from automatic media processing".into());
+    database
+        .upsert_media_enrichment_job(job)
+        .map_err(|error| ApiError::internal(format!("failed to exclude media job: {error}")))?;
+    Ok(())
 }
 
 struct AssetSummaryView {

@@ -539,6 +539,8 @@ export const api = {
     request<OperationResponse>('/api/v1/media-jobs/retry-failed', { method: 'POST' }),
   retryMediaJob: (jobId: string) =>
     request<OperationResponse>(`/api/v1/media-jobs/${jobId}/retry`, { method: 'POST' }),
+  excludeMediaJob: (jobId: string) =>
+    request<OperationResponse>(`/api/v1/media-jobs/${jobId}/exclude`, { method: 'POST' }),
   startOrganizationQueue: () =>
     request<OperationResponse>('/api/v1/organization-jobs/process-queue', { method: 'POST' }),
   retryFailedOrganizationJobs: () =>

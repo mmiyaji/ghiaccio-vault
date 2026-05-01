@@ -383,7 +383,7 @@ function nextRandomSeed() {
 }
 
 function countJobStatuses<T extends { status: string }>(jobs: T[] | null | undefined) {
-  const summary = { queued: 0, running: 0, completed: 0, failed: 0 }
+  const summary = { queued: 0, running: 0, completed: 0, failed: 0, excluded: 0 }
   for (const job of jobs ?? []) {
     const status = job.status.toLowerCase()
     if (status.includes('queue')) {
@@ -392,6 +392,8 @@ function countJobStatuses<T extends { status: string }>(jobs: T[] | null | undef
       summary.running += 1
     } else if (status.includes('fail') || status.includes('error')) {
       summary.failed += 1
+    } else if (status.includes('cancel')) {
+      summary.excluded += 1
     } else {
       summary.completed += 1
     }
@@ -404,6 +406,7 @@ function jobStatusPillClass(status: string) {
   if (value.includes('fail') || value.includes('error')) return 'pill pill--failed'
   if (value.includes('run')) return 'pill pill--running'
   if (value.includes('queue')) return 'pill'
+  if (value.includes('cancel')) return 'pill'
   return 'pill pill--completed'
 }
 
@@ -2773,6 +2776,25 @@ export function App() {
   async function retryMediaJob(jobId: string) {
     try {
       const result = await api.retryMediaJob(jobId)
+      setMessage(result.message)
+      await Promise.all([refreshDashboard(), loadJobs({ silent: section !== 'jobs' })])
+    } catch (nextError) {
+      setError(nextError instanceof Error ? nextError.message : String(nextError))
+    }
+  }
+
+  async function excludeMediaJob(jobId: string) {
+    const confirmed = window.confirm(
+      [
+        'Exclude this media job from automatic processing?',
+        '',
+        'The file will stay in the library, but scan and queue processing will not retry media generation for it.',
+        'You can re-enable it later with Retry on the excluded job.',
+      ].join('\n'),
+    )
+    if (!confirmed) return
+    try {
+      const result = await api.excludeMediaJob(jobId)
       setMessage(result.message)
       await Promise.all([refreshDashboard(), loadJobs({ silent: section !== 'jobs' })])
     } catch (nextError) {
@@ -6001,6 +6023,7 @@ export function App() {
                       <div><dt>Running</dt><dd>{formatCount(mediaJobSummary.running)}</dd></div>
                       <div><dt>Completed</dt><dd>{formatCount(mediaJobSummary.completed)}</dd></div>
                       <div><dt>Failed</dt><dd>{formatCount(mediaJobSummary.failed)}</dd></div>
+                      <div><dt>Excluded</dt><dd>{formatCount(mediaJobSummary.excluded)}</dd></div>
                     </dl>
                   </div>
                 </div>
@@ -6043,6 +6066,15 @@ export function App() {
                           >
                             Retry
                           </button>
+                          {job.queue === 'Media' ? (
+                            <button
+                              type="button"
+                              className="secondary-button"
+                              onClick={() => void excludeMediaJob(job.id)}
+                            >
+                              Exclude
+                            </button>
+                          ) : null}
                         </div>
                         <span className="summary-label">
                           {formatEpochMs(job.completedAtEpochMs ?? job.requestedAtEpochMs)}
@@ -6149,13 +6181,22 @@ export function App() {
                               >
                                 Open asset
                               </button>
-                              {job.status === 'Failed' ? (
+                              {job.status === 'Failed' || job.status === 'Cancelled' ? (
                                 <button
                                   type="button"
                                   className="secondary-button"
                                   onClick={() => void retryMediaJob(job.id)}
                                 >
                                   Retry
+                                </button>
+                              ) : null}
+                              {job.status === 'Failed' ? (
+                                <button
+                                  type="button"
+                                  className="secondary-button"
+                                  onClick={() => void excludeMediaJob(job.id)}
+                                >
+                                  Exclude
                                 </button>
                               ) : null}
                             </div>
