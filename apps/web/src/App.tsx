@@ -3807,10 +3807,6 @@ export function App() {
                 {theme === 'dark' ? <Sun aria-hidden="true" /> : <Moon aria-hidden="true" />}
               </span>
             </button>
-            <span className="status-pill" title={`Profile ${activeProfile?.label ?? activeProfileId}`}>
-              <UserCircle2 aria-hidden="true" size={15} />
-              <span>{activeProfile?.label ?? activeProfileId}</span>
-            </span>
             <span className="status-pill" title={`API ${isRefreshing ? 'refreshing' : state.health?.status ?? 'connecting'}`}>
               <Server aria-hidden="true" size={15} />
               <span>{isRefreshing ? 'Refreshing' : normalizeStatusLabel(state.health?.status ?? 'Connecting')}</span>
